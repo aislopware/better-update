@@ -36,7 +36,7 @@
     },
     "apps/cli": {
       "name": "@better-update/cli",
-      "version": "0.89.1",
+      "version": "0.90.0",
       "dependencies": {
         "@better-update/bsdiff": "workspace:*",
         "@effect/platform-bun": "4.1.0",
@@ -80,7 +80,7 @@
     },
     "apps/server": {
       "name": "@better-update/server",
-      "version": "0.71.0",
+      "version": "0.72.0",
       "dependencies": {
         "@better-auth/passkey": "^1.7.14",
         "@better-update/api": "workspace:*",

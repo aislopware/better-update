@@ -3,6 +3,13 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.72.0](https://github.com/aislopware/better-update/compare/%40better-update%2Fserver%400.71.0...%40better-update%2Fserver%400.72.0) (2026-11-30)
+
+### Features
+
+* keep a critical desktop release required in electron-updater feeds ([0965d3a](https://github.com/aislopware/better-update/commit/0965d3a9b5508d7d9a3772e408c2a381de2d59e1))
+* **server:** serve the newest submitted store build as a mobile store feed ([38a7069](https://github.com/aislopware/better-update/commit/38a706953ac4e58891ccd8cdfa63fe0de2f09544))
+
 ## [0.71.0](https://github.com/aislopware/better-update/compare/%40better-update%2Fserver%400.70.1...%40better-update%2Fserver%400.71.0) (2026-11-11)
 
 ### Features

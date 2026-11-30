@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.90.0](https://github.com/aislopware/better-update/compare/%40better-update%2Fcli%400.89.1...%40better-update%2Fcli%400.90.0) (2026-11-30)
+
+### Features
+
+* keep a critical desktop release required in electron-updater feeds ([0965d3a](https://github.com/aislopware/better-update/commit/0965d3a9b5508d7d9a3772e408c2a381de2d59e1))
+
 ## [0.89.1](https://github.com/aislopware/better-update/compare/%40better-update%2Fcli%400.89.0...%40better-update%2Fcli%400.89.1) (2026-11-11)
 
 **Note:** Version bump only for package @better-update/cli
