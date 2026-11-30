@@ -165,7 +165,9 @@ const createCommand = (platform: DesktopPlatform) =>
         optionalFlag,
       ),
       critical: Flag.Boolean("critical").pipe(
-        Flag.withDescription("Mark as a critical update (Sparkle sparkle:criticalUpdate)"),
+        Flag.withDescription(
+          "Mark as a critical update (Sparkle sparkle:criticalUpdate; electron-updater feeds name its version as minimumSupportedVersion)",
+        ),
         Flag.withDefault(false),
       ),
       rollout: Flag.String("rollout").pipe(
@@ -350,6 +352,35 @@ const resumeCommand = (platform: DesktopPlatform) =>
     ),
   ).pipe(Command.withDescription("Offer a halted release in the update feeds again"));
 
+const criticalCommand = (platform: DesktopPlatform) =>
+  Command.make(
+    "critical",
+    {
+      releaseId: releaseIdArgument(platform),
+      off: Flag.Boolean("off").pipe(Flag.withDescription("Make the release an ordinary one again")),
+    },
+    Effect.fn(
+      function* (args) {
+        const api = yield* apiClient;
+        const release = yield* api.desktopReleases.update({
+          params: { id: args.releaseId },
+          payload: { critical: !args.off },
+        });
+        yield* printHuman(
+          release.critical
+            ? `Release ${release.id} is critical: installs older than ${release.appVersion ?? "it"} are asked to update.`
+            : `Release ${release.id} is no longer critical.`,
+        );
+        return release;
+      },
+      runCommand({ json: "value" }),
+    ),
+  ).pipe(
+    Command.withDescription(
+      "Mark a published release critical, or lift that with --off (see `release create --critical`)",
+    ),
+  );
+
 const rolloutCommand = (platform: DesktopPlatform) =>
   Command.make(
     "rollout",
@@ -417,6 +448,7 @@ export const desktopReleaseCommand = (platform: DesktopPlatform) =>
       listCommand(platform),
       haltCommand(platform),
       resumeCommand(platform),
+      criticalCommand(platform),
       rolloutCommand(platform),
       deleteCommand(platform),
     ]),

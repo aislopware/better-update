@@ -604,6 +604,7 @@ better-update macos release create [<buildId>…] [--channel <name>=latest] [--n
 better-update macos release list [--channel <name>] [--limit <n>=20]
 better-update macos release rollout <releaseId> [--percentage <1-100>] [--phased-rollout-hours <0-720>]
 better-update macos release halt|resume|delete <releaseId>
+better-update macos release critical <releaseId> [--off]
 ```
 
 Signs, packages and notarizes macOS apps distributed **outside** the Mac App Store, using the vault
@@ -667,6 +668,7 @@ better-update linux release create [<buildId>…] [--channel <name>=latest] [--n
 better-update windows|linux release list [--channel <name>] [--limit <n>=20]
 better-update windows|linux release rollout <releaseId> [--percentage <1-100>]
 better-update windows|linux release halt|resume|delete <releaseId>
+better-update windows|linux release critical <releaseId> [--off]
 ```
 
 The `macos release` model for Windows installers and Linux packages (built with `build --platform

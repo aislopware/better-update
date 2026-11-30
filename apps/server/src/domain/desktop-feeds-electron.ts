@@ -12,6 +12,11 @@
  *
  * Staged rollout is the client-side `stagingPercentage`; `minimumSystemVersion`
  * is the kernel version the updater compares `os.release()` with.
+ *
+ * `minimumSupportedVersion` is ours, not electron-updater's (which passes
+ * unknown keys through to the app): the newest critical release's version. An
+ * app older than it treats the update as required, so a critical release stays
+ * required after later, non-critical ones replace it at the top of the file.
  */
 import type { DesktopArch, DesktopArtifactFormat, DesktopPlatform } from "@better-update/api";
 
@@ -75,6 +80,8 @@ export interface ElectronRelease {
   readonly version: string;
   /** The version's newest file per format and architecture set, newest first. */
   readonly files: readonly [DesktopFeedEntry, ...DesktopFeedEntry[]];
+  /** The newest critical release's version, when the file's releases have one. */
+  readonly minimumSupportedVersion?: string;
 }
 
 /**
@@ -117,13 +124,22 @@ export const pickElectronRelease = (
         picked.some((chosen) => fileKey(chosen) === fileKey(entry)) ? picked : [...picked, entry],
       [],
     );
-  return { version, files: [newest, ...files.filter((entry) => entry !== newest)] };
+  const minimumSupportedVersion = candidates.find((entry) => entry.critical)?.appVersion;
+  return {
+    version,
+    files: [newest, ...files.filter((entry) => entry !== newest)],
+    ...(typeof minimumSupportedVersion === "string" ? { minimumSupportedVersion } : {}),
+  };
 };
 
 /** YAML is a superset of JSON, so JSON string literals are valid scalars. */
 const yamlString = (value: string): string => JSON.stringify(value);
 
-export const renderElectronYml = ({ version, files }: ElectronRelease): string => {
+export const renderElectronYml = ({
+  version,
+  files,
+  minimumSupportedVersion,
+}: ElectronRelease): string => {
   const [newest] = files;
   // Files of one version share one minimum; whichever build recorded it.
   const minimumSystemVersion = files
@@ -152,6 +168,9 @@ export const renderElectronYml = ({ version, files }: ElectronRelease): string =
     ...(newest.rolloutPercentage < 100
       ? [`stagingPercentage: ${String(newest.rolloutPercentage)}`]
       : []),
+    ...(minimumSupportedVersion === undefined
+      ? []
+      : [`minimumSupportedVersion: ${yamlString(minimumSupportedVersion)}`]),
     "",
   ].join("\n");
 };

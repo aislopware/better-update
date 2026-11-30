@@ -257,6 +257,22 @@ describe(pickElectronRelease, () => {
     ).toStrictEqual({ version: "1.4.0", files: [zip] });
   });
 
+  it("names the newest critical release's version, however many releases followed it", () => {
+    const newest = entry({ id: "newest", artifactFormat: "zip", appVersion: "1.5.0" });
+    const critical = entry({ id: "critical", artifactFormat: "zip", critical: true });
+    const olderCritical = entry({
+      id: "older-critical",
+      artifactFormat: "zip",
+      appVersion: "1.2.0",
+      critical: true,
+    });
+    expect(pickElectronRelease([newest, critical, olderCritical], MAC_ZIP)).toStrictEqual({
+      version: "1.5.0",
+      files: [newest],
+      minimumSupportedVersion: "1.4.0",
+    });
+  });
+
   it("has nothing without a versioned zip", () => {
     expect(
       pickElectronRelease([entry({ artifactFormat: "zip", appVersion: null })], MAC_ZIP),
@@ -289,6 +305,15 @@ describe(renderElectronYml, () => {
         "",
       ].join("\n"),
     );
+  });
+
+  it("tells apps older than the minimum supported version that the update is required", () => {
+    const yml = renderElectronYml({
+      version: "1.5.0",
+      files: [entry({ artifactFormat: "zip", appVersion: "1.5.0" })],
+      minimumSupportedVersion: "1.4.0",
+    });
+    expect(yml.split("\n").at(-2)).toBe('minimumSupportedVersion: "1.4.0"');
   });
 
   it("lists one file per architecture, the newest first at the top level", () => {

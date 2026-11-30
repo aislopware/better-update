@@ -473,8 +473,10 @@ better-update macos release halt|resume|delete <releaseId>
     it is published (all of them after 6·H). Critical updates and "Check for Updates…" skip it.
     `release rollout <id> --phased-rollout-hours 0` turns it off.
 - **Halt** stops offering a release (Macs that installed it keep it); the previous live release
-  becomes the newest item again. `--critical` sets `sparkle:criticalUpdate`. `minimumSystemVersion`
-  comes from the app's `LSMinimumSystemVersion`.
+  becomes the newest item again. `--critical` sets `sparkle:criticalUpdate`; electron-updater channel
+  files name the newest critical release's version as `minimumSupportedVersion`, a key the updater
+  passes through for the app to act on. `minimumSystemVersion` comes from the app's
+  `LSMinimumSystemVersion`.
 - Releasing needs the `developer` role (same as creating a build); deleting needs `maintainer`.
   Released builds are never garbage-collected.
 

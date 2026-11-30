@@ -290,6 +290,7 @@ describe("desktop releases + update feeds flow", () => {
     expect(yml).toContain(`path: "download/${zipReleaseId}/Example-Desktop-1.5.0-arm64.zip"`);
     expect(yml).toContain(`sha512: "${sha512}"`);
     expect(yml).toContain("stagingPercentage: 30");
+    expect(yml).toContain('minimumSupportedVersion: "1.5.0"');
     // Nothing for Intel Macs yet: electron-updater gives them non-arm64 files only.
     expect(yml).not.toContain("-x64.zip");
 
@@ -360,6 +361,25 @@ describe("desktop releases + update feeds flow", () => {
     const yml = await feedText("beta-mac.yml");
     expect(yml).not.toContain("stagingPercentage");
     await expect(feedText("appcast.xml")).resolves.toContain("1.5.0");
+  });
+
+  it("marks a release critical and lifts it again", async () => {
+    const lifted = await patch(
+      `/api/desktop-releases/${zipReleaseId}`,
+      { critical: false },
+      { cookie: cookies },
+    );
+    expect(lifted.status).toBe(200);
+    await expect(lifted.json()).resolves.toMatchObject({ critical: false });
+    await expect(feedText("beta-mac.yml")).resolves.not.toContain("minimumSupportedVersion");
+
+    const marked = await patch(
+      `/api/desktop-releases/${zipReleaseId}`,
+      { critical: true },
+      { cookie: cookies },
+    );
+    await expect(marked.json()).resolves.toMatchObject({ critical: true });
+    await expect(feedText("beta-mac.yml")).resolves.toContain('minimumSupportedVersion: "1.5.0"');
   });
 
   it("turns Sparkle phasing on and off", async () => {
