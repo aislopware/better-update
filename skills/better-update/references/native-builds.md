@@ -614,6 +614,28 @@ passed, precedence is `--path` > `--url` > `--id` > `--latest`. `--what-to-test`
 returns without blocking until a terminal status. (`build --auto-submit` runs build → submit in one
 step, with the same iOS uploader selection.) Note: this performs the _upload/submission_ — it does not poll store **review**.
 
+### Store feed — tell installed apps a newer binary exists
+
+A public, unauthenticated, read-only feed names the newest store build a project released, so an
+installed app can tell its user that a newer binary is in TestFlight / Google Play:
+
+```
+GET /feeds/<projectId>/ios/store.json[?profile=production]
+GET /feeds/<projectId>/android/store.json[?profile=production]
+```
+
+```json
+{ "version": "0.5.0", "buildNumber": "500", "runtimeVersion": "0.5.0" }
+```
+
+It describes the newest build (by upload time) of that platform and profile (default `production`)
+with distribution `app-store` (iOS) or `play-store` (Android), an app version, and at least one
+recorded submission. Only submissions of an uploaded build (`submit --latest` / `--id`, or
+`build --auto-submit`) count; `--path` / `--url` submissions name no build. `buildNumber` and
+`runtimeVersion` are `null` when the build has none. 404 when nothing qualifies; cached for 60 s;
+CORS-open. The app compares `version` / `buildNumber` with its own — the feed does not know which
+build is live in the store or has passed review.
+
 ## `fingerprint` — runtime compatibility check
 
 better-update uses Expo's fingerprint to decide whether a build and an update are compatible. Two runs

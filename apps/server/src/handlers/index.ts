@@ -39,6 +39,7 @@ export { OrganizationGroupLive } from "./organization";
 export { SubmissionsGroupLive } from "./submissions";
 export { DesktopReleasesGroupLive } from "./desktop-releases";
 export { matchDesktopFeedRoute } from "./desktop-feeds";
+export { matchStoreFeedRoute } from "./store-feeds";
 export { serveManifest } from "./manifest";
 export { MeGroupLive } from "./me";
 export { OrgVaultGroupLive } from "./org-vault";

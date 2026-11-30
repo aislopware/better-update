@@ -84,7 +84,7 @@ const DESKTOP_PLATFORMS: readonly DesktopPlatform[] = ["macos", "windows", "linu
 /** The Linux feed directory's APT repository. */
 const APT_PREFIX = "apt/";
 
-const runFeedEffect = async <Success>(
+export const runFeedEffect = async <Success>(
   effect: Effect.Effect<Success, never, ServerInfrastructure>,
   env: Env,
 ) =>
@@ -94,9 +94,10 @@ const runFeedEffect = async <Success>(
     ),
   );
 
-const notFound = () => Response.json({ code: "NOT_FOUND", message: "Not found" }, { status: 404 });
+export const notFound = () =>
+  Response.json({ code: "NOT_FOUND", message: "Not found" }, { status: 404 });
 
-const badRequest = (message: string) =>
+export const badRequest = (message: string) =>
   Response.json({ code: "BAD_REQUEST", message }, { status: 400 });
 
 const inRollout = (entry: DesktopFeedEntry, installId: string | null) =>

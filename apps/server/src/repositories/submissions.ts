@@ -65,6 +65,20 @@ export interface SubmissionsRepository {
   readonly findById: (params: { readonly id: string }) => Effect.Effect<SubmissionModel, NotFound>;
 
   readonly delete: (params: { readonly id: string }) => Effect.Effect<void>;
+
+  /**
+   * The newest store build (`app-store` / `play-store`) of a project, platform
+   * and profile that has an app version and at least one submission, or null.
+   */
+  readonly findLatestSubmittedStoreBuild: (params: {
+    readonly projectId: string;
+    readonly platform: Platform;
+    readonly profile: string;
+  }) => Effect.Effect<{
+    readonly appVersion: string;
+    readonly buildNumber: string | null;
+    readonly runtimeVersion: string | null;
+  } | null>;
 }
 
 export class SubmissionsRepo extends Context.Service<SubmissionsRepo, SubmissionsRepository>()(
@@ -201,5 +215,40 @@ export const SubmissionsRepoLive = Layer.succeed(SubmissionsRepo, {
       yield* Effect.promise(async () =>
         db.deleteFrom("submissions").where("id", "=", params.id).execute(),
       );
+    }),
+
+  findLatestSubmittedStoreBuild: (params) =>
+    Effect.gen(function* () {
+      const db = yield* kyselyDb;
+      const row = yield* Effect.promise(async () =>
+        db
+          .selectFrom("builds as b")
+          .select((eb) => [
+            eb.ref("b.app_version").$castTo<string>().as("app_version"),
+            "b.build_number",
+            "b.runtime_version",
+          ])
+          .where("b.project_id", "=", params.projectId)
+          .where("b.platform", "=", params.platform)
+          .where("b.profile", "=", params.profile)
+          .where("b.distribution", "=", params.platform === "ios" ? "app-store" : "play-store")
+          .where("b.app_version", "is not", null)
+          .where((eb) =>
+            eb.exists(
+              eb.selectFrom("submissions as s").select("s.id").whereRef("s.build_id", "=", "b.id"),
+            ),
+          )
+          .orderBy("b.created_at", "desc")
+          .orderBy("b.id", "desc")
+          .limit(1)
+          .executeTakeFirst(),
+      );
+      return row === undefined
+        ? null
+        : {
+            appVersion: row.app_version,
+            buildNumber: row.build_number,
+            runtimeVersion: row.runtime_version,
+          };
     }),
 });

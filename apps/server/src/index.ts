@@ -8,6 +8,7 @@ import {
   matchBuildRoute,
   matchDesktopFeedRoute,
   matchDeviceRegistrationRoute,
+  matchStoreFeedRoute,
   serveManifest,
 } from "./handlers";
 import { structuredLog } from "./middleware/logging";
@@ -156,9 +157,10 @@ const routeRequest = async (
   }
 
   // Build routes — artifact download + iOS install plist — and the public
-  // macOS update feeds (Sparkle / electron-updater) serving released builds.
+  // update feeds (desktop updaters, mobile store build) serving released builds.
   const buildResponse =
     (await matchDesktopFeedRoute(request, env, url)) ??
+    (await matchStoreFeedRoute(request, env, url)) ??
     (await matchBuildRoute(request, env, url.pathname));
   if (buildResponse) {
     return buildResponse;
