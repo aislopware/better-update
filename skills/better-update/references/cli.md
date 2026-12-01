@@ -11,7 +11,7 @@ powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/ais
 Conventions below: `<x>` = required positional, `[x]` = optional, `--flag` defaults noted inline.
 Every boolean flag is negatable — `--no-foo` turns `foo` off (useful for the ones that default on); `--yes` has the alias `-y`. Numeric flags (`--limit`, `--page`, …) are validated by the parser (a bad value is a usage error, exit 2; negatives need `--limit=-1`). `--completions <shell>` / `--log-level` are built-in global flags on every command (there is no `--wizard`: it would prompt before the CI / `--json` gates).
 
-Global `--json` keeps stdout machine-clean end to end: help and usage rendering go to stderr and a usage error (unknown flag, missing required flag/arg, bad value) is itself an error envelope `{ ok: false, error: { code: 2, tag: "UsageError" } }` on stdout. Repeating a single-valued flag is a usage error (exit 2), and `--json` / `--no-json` count as the same flag, so pass at most one of them; on such a repeat the first one only picks whether the error comes as an envelope or as text.
+Global `--json` keeps stdout machine-clean end to end: help and usage rendering go to stderr and a usage error (unknown flag, missing required flag/arg, bad value) is itself an error envelope `{ ok: false, error: { code: 2, tag: "UsageError" } }` on stdout. Repeating a single-valued flag is a usage error (exit 2), and `--json` / `--no-json` count as the same flag, so pass at most one of them; on such a repeat the first one only picks whether the error comes as an envelope or as text. An error envelope may also carry a top-level `data` with what the command did before it failed (today: the already-live updates of a partial `update publish`).
 
 ## Table of contents
 
@@ -185,6 +185,14 @@ better-update update publish [flags]
 
 Calls `expo export` internally unless `--skip-bundler` — you do NOT need to export first.
 
+Platforms publish one after another, and each update is live as soon as it is created. If a later
+platform fails (iOS published, then Android's export fails), the command exits 7 with
+`UpdatePublishError`, the message lists the updates that are already live, and the `--json` error
+envelope carries them in `data`:
+`{ ok: false, error: { code: 7, tag: "UpdatePublishError", … }, data: { published: [{ platform, updateId, groupId }], failedPlatform } }`.
+Re-run with `--platform <failedPlatform>` to publish the rest (it becomes a new group), or revert
+the live update(s). A failure on the first platform leaves nothing live and keeps its own tag/exit code.
+
 ### Other update subcommands
 
 ```bash
@@ -201,8 +209,8 @@ better-update update rollback --branch <name> [--platform <ios|android|all>=all]
                               [--environment <name>=production] [--commit-time <ISO>] \
                               [--directive-body-file …] [--signature-file …] [--certificate-chain-file …] [--private-key-path <path>]
 better-update update roll-back-to-embedded …                 # EAS-parity alias of `update rollback` (same flags)
-better-update update revert [--branch <name>] [--platform <ios|android|all>=all] [--type <published|embedded>] [--message <text>] [--environment <name>=production]
-better-update update revert --group <groupId> [--platform …] [--message …]   # non-interactive; group must be the LATEST for its branch+runtime (EAS update:rollback parity)
+better-update update revert [--branch <name>] [--platform <ios|android|all>=all] [--type <published|embedded>] [--runtime-version <v>] [--message <text>] [--environment <name>=production]
+better-update update revert --group <groupId> [--platform …] [--message …]   # non-interactive; group must be the LATEST for its branch+runtime (EAS update:rollback parity); no --branch/--type/--runtime-version
 better-update update revert-rollout <groupId>                # revert the in-progress rollout for EVERY update in a group
 better-update update rollout set <updateId> <percentage>     # percentage 1–100, positional
 better-update update rollout complete <updateId>             # → 100%
@@ -225,6 +233,13 @@ better-update update insights <groupId> [--period <1d|7d|30d|90d>]   # traffic/a
 > Three different "revert" verbs: **`update rollout revert <updateId>`** drops one update to 0%;
 > **`update revert-rollout <groupId>`** does that for a whole group; **`update revert`** undoes the
 > latest _update_ on a branch (republish previous, or rollback-to-embedded).
+
+`update revert --branch` works per runtime version: it republishes the group before the latest one
+**on the same runtime**, so two app versions sharing a branch (5.1.8 and 5.1.9) never get each
+other's update. The runtime comes from `--runtime-version`, else from the app config (resolved like
+`update publish`, with `--environment`'s env vars). When neither works and the branch holds updates
+for several runtimes, it refuses (exit 2) and asks for `--runtime-version`. `--runtime-version` also
+picks the runtime of a `--type embedded` rollback directive.
 
 ## channels
 

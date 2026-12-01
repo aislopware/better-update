@@ -95,6 +95,29 @@ Policies:
 better-update update publish --branch main --platform ios --message "iOS-only WebView fix"
 ```
 
+### When one platform fails
+
+With `--platform all`, platforms publish one after another and each update is live as soon as it is
+created. If iOS publishes and then Android fails (export error, upload error, …), iOS stays live: the
+command exits 7 (`UpdatePublishError`) and lists the live updates. Under `--json` they ride in the
+error envelope's `data`:
+
+```json
+{
+  "schemaVersion": 1,
+  "ok": false,
+  "command": "update.publish",
+  "error": { "code": 7, "tag": "UpdatePublishError", "message": "Publishing android failed: …" },
+  "data": {
+    "published": [{ "platform": "ios", "updateId": "<updateId>", "groupId": "<groupId>" }],
+    "failedPlatform": "android"
+  }
+}
+```
+
+Finish with `update publish --platform android` (a new group), or undo the live iOS update. A
+failure on the first platform leaves nothing live and keeps its own error tag and exit code.
+
 ## Promote an update across channels
 
 Publish once to staging, promote to production after QA — no re-export, no second upload:

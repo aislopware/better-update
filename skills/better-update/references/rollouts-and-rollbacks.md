@@ -85,12 +85,27 @@ Defaults to `--platform all`. `rollback` also takes `--environment <name>` (defa
 
 Don't confuse them:
 
-| Command                                                        | Scope                     | Effect                                                                                                                                                                                                                                                                             |
-| -------------------------------------------------------------- | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `update rollout revert <updateId>`                             | one update                | sets that update's rollout to 0%                                                                                                                                                                                                                                                   |
-| `update revert-rollout <groupId>`                              | one group                 | sets every update in the group to 0%                                                                                                                                                                                                                                               |
-| `update revert [--branch <name>] [--type published\|embedded]` | latest update on a branch | undoes the most recent update — `published` republishes the previous group, `embedded` publishes a rollback-to-embedded directive (interactive when flags omitted)                                                                                                                 |
-| `update revert --group <groupId>`                              | one group (by id)         | non-interactive (EAS `update:rollback [GROUP_ID]` parity): the group must be the **latest** for its branch + runtime version; republishes the group before it, or publishes a rollback-to-embedded directive when it is the only one. Cannot be combined with `--branch`/`--type`. |
+| Command                                                                                | Scope                                          | Effect                                                                                                                                                                                                                                                                                                                                   |
+| -------------------------------------------------------------------------------------- | ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `update rollout revert <updateId>`                                                     | one update                                     | sets that update's rollout to 0%                                                                                                                                                                                                                                                                                                         |
+| `update revert-rollout <groupId>`                                                      | one group                                      | sets every update in the group to 0%                                                                                                                                                                                                                                                                                                     |
+| `update revert [--branch <name>] [--type published\|embedded] [--runtime-version <v>]` | latest update on a branch, per runtime version | undoes the most recent update of one runtime version — `published` republishes the previous group **on that runtime**, `embedded` publishes a rollback-to-embedded directive (interactive when flags omitted). Runtime = `--runtime-version`, else the app config; refuses when neither resolves and the branch carries several runtimes |
+| `update revert --group <groupId>`                                                      | one group (by id)                              | non-interactive (EAS `update:rollback [GROUP_ID]` parity): the group must be the **latest** for its branch + runtime version; republishes the group before it, or publishes a rollback-to-embedded directive for the group's runtime when it is the only one. Cannot be combined with `--branch`/`--type`/`--runtime-version`.           |
+
+### Several app versions on one branch
+
+When builds of two runtime versions (say app 5.1.8 and 5.1.9) both follow the same branch, their
+update groups interleave. `update revert --branch` reverts per runtime: it republishes the group
+before the latest one on the reverted runtime, never the other runtime's group. Run it from the
+checkout of the app version you are reverting (the runtime is resolved from its app config, like
+`update publish`), or say which runtime explicitly:
+
+```bash
+better-update update revert --branch production --type published --runtime-version 5.1.8
+```
+
+Without `--runtime-version`, a branch carrying several runtimes and an app config that does not
+resolve one makes the command refuse (exit 2) instead of guessing.
 
 ## Decision table: symptom → action
 
