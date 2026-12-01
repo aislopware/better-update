@@ -180,11 +180,9 @@ export BETTER_UPDATE_ASSET_CDN_URL=https://updates.example.com
   `cf deploy --prebuilt`, so a changed id can never ship from a stale build.
 - **D1 read replication.** Safe to turn on (D1 > database > Settings, or
   `PUT /accounts/{account_id}/d1/database/{database_id}` with
-  `{"read_replication":{"mode":"auto"}}`). Every request starts its D1 session
-  on the primary, so the CLI's multi-request flows and the publish coordinator
-  always read what was just written. Only the manifest route starts on the
-  nearest replica: after a publish, rollback or delete a device can see the
-  previous state for as long as its replica lags, which D1 does not bound
-  (usually well under a second). The bundle route stays on the primary: its
-  responses live in the edge cache, and a lagging replica could re-store a
-  deleted update after its purge.
+  `{"read_replication":{"mode":"auto"}}`). Every request, the device routes
+  included, starts its D1 session on the primary, so the CLI's multi-request
+  flows, the publish coordinator and a rollback or delete are seen at once.
+  Later queries in the same session may run on the nearest replica that has
+  caught up with that first read, so a manifest cache miss pays one round
+  trip to the primary and reads the rest nearby.

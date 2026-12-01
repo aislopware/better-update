@@ -5,7 +5,6 @@ import {
   cloudflareEnv,
   cloudflareRequest,
   makeD1Session,
-  makeReplicaD1Session,
   provideCloudflareRequestContext,
 } from "./context";
 
@@ -56,11 +55,5 @@ describe("D1 session constraints", () => {
     const { env, constraints } = recordingEnv();
     makeD1Session(env, "bookmark-123");
     expect(constraints).toStrictEqual(["bookmark-123"]);
-  });
-
-  it("lets only the lag-tolerant device routes start on a replica", () => {
-    const { env, constraints } = recordingEnv();
-    makeReplicaD1Session(env);
-    expect(constraints).toStrictEqual(["first-unconstrained"]);
   });
 });

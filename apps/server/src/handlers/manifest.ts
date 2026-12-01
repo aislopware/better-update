@@ -2,7 +2,7 @@ import { Effect, Match } from "effect";
 
 import type { BadRequest, NotFound } from "@better-update/api";
 
-import { makeReplicaD1Session, provideCloudflareRequestContext } from "../cloudflare/context";
+import { makeD1Session, provideCloudflareRequestContext } from "../cloudflare/context";
 import { manifestRuntime } from "../cloudflare/manifest-runtime";
 import { matchesFilters, skipFailedUpdates } from "../domain/manifest-filters";
 import { deriveScopeKey } from "../domain/scope-key";
@@ -10,6 +10,7 @@ import {
   dropUnsignedWhenExpected,
   isUnsignedButSignatureExpected,
 } from "../domain/signature-policy";
+import { runtimeVersionError } from "../domain/update-publish-validation";
 import { resolveUpdateRollout } from "../domain/update-rollout";
 import { parseProtocolHeaders } from "../protocol/headers";
 import { parseManifestFiltersJson } from "../protocol/sfv";
@@ -152,8 +153,13 @@ const handleCacheMiss = (params: {
 
     // EXISTING guard: nothing for this (branch, platform, runtime) at all.
     // Cached, so the next poll skips this query (see storeNoUpdate).
+    // Not stored for a runtime version publish refuses (runtimeVersionError):
+    // nothing can ever be published for it, and a header of junk values must
+    // not fill the Cache API with entries.
     if (candidates.length === 0) {
-      yield* storeNoUpdate(cacheKey);
+      if (runtimeVersionError(ph.runtimeVersion) === undefined) {
+        yield* storeNoUpdate(cacheKey);
+      }
       return trackNoUpdate(resolvedBranchId, track);
     }
 
@@ -427,7 +433,10 @@ export const serveManifest = async (
       env,
       ctx,
       request,
-      // Replica lag only delays a new update: the device keeps what it runs.
-      makeReplicaD1Session(env),
+      // First query on the PRIMARY: a replica that lags a rollback or delete
+      // would keep serving the bad update (its bundle row still exists) and
+      // could cache it under the new cache_version. Later queries in the
+      // session may use a replica that has seen at least that first read.
+      makeD1Session(env),
     ),
   );

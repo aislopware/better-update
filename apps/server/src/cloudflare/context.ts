@@ -60,8 +60,8 @@ export const d1Session: Effect.Effect<D1DatabaseSession> = fromFiberContext(
  * starts on a replica may be "arbitrarily out of date" (D1 docs). A request
  * that reads what an EARLIER request wrote (the CLI's multi-request publish,
  * the publish coordinator's read-then-insert guards, GC sweeps) must not start
- * there. Only routes that tolerate replica lag opt into
- * {@link makeReplicaD1Session}.
+ * there. That includes the manifest route: a rollback or delete must take
+ * effect on the next poll, not once the device's replica catches up.
  */
 export const makeD1Session = (
   env: Env,
@@ -70,15 +70,6 @@ export const makeD1Session = (
   // D1, so the parameter is typed as the bookmark alias.
   constraintOrBookmark?: D1SessionBookmark,
 ): D1DatabaseSession => env.DB.withSession(constraintOrBookmark ?? "first-primary");
-
-/**
- * A session whose first query may run on the nearest read replica. For the
- * public, read-only device routes (manifest, bundle) where a few seconds of
- * replica lag after a publish only delays an update, and every query saved a
- * round trip to the primary's region is device-launch latency.
- */
-export const makeReplicaD1Session = (env: Env): D1DatabaseSession =>
-  env.DB.withSession("first-unconstrained");
 
 export const makeCloudflareRequestContext = (
   env: Env,

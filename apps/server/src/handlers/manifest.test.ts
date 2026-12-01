@@ -10,7 +10,7 @@ import { ManifestRepo } from "../repositories/manifest";
 import { ProjectProtocolMetadataRepo } from "../repositories/project-protocol-metadata";
 import { MANIFEST_DEADLINE_MS, serve } from "./manifest";
 
-import type { ManifestRepository } from "../repositories/manifest";
+import type { ChannelRow, ManifestRepository } from "../repositories/manifest";
 
 const env = {
   DB: { withSession: () => ({}) },
@@ -22,12 +22,12 @@ const ctx = {
   passThroughOnException: () => {},
 } as unknown as ExecutionContext;
 
-const manifestRequest = () =>
+const manifestRequest = (runtimeVersion = "1.0.0") =>
   new Request("https://updates.example.com/manifest/proj-1", {
     headers: {
       "expo-protocol-version": "1",
       "expo-platform": "ios",
-      "expo-runtime-version": "1.0.0",
+      "expo-runtime-version": runtimeVersion,
       "expo-channel-name": "production",
       accept: "multipart/mixed",
     },
@@ -72,6 +72,60 @@ describe("manifest deadline", () => {
       const fiber = yield* Effect.forkChild(serveWith(slowNotFound));
       yield* TestClock.adjust(MANIFEST_DEADLINE_MS);
       expect((yield* Fiber.join(fiber)).status).toBe(404);
+    }),
+  );
+});
+
+describe("no-update caching", () => {
+  const channel: ChannelRow = {
+    id: "chan-1",
+    branch_id: "branch-1",
+    branch_mapping_json: null,
+    cache_version: 0,
+    is_paused: 0,
+    scope_key: "https://updates.example.com",
+    manifest_filters_json: null,
+  };
+
+  /** Serve a poll that finds nothing published; returns the cache keys written. */
+  const pollNothingPublished = (runtimeVersion: string) =>
+    Effect.gen(function* () {
+      const stored: string[] = [];
+      const request = manifestRequest(runtimeVersion);
+      const response = yield* provideCloudflareRequestContext(
+        serve(request, "proj-1").pipe(
+          Effect.provideService(ManifestRepo, {
+            resolveChannel: () => Effect.succeed(channel),
+            resolveUpdates: () => Effect.succeed([]),
+          } as unknown as ManifestRepository),
+          Effect.provideService(ManifestCacheStorage, {
+            match: () => Effect.succeed(null),
+            put: (cacheKey) => Effect.sync(() => stored.push(cacheKey)),
+          }),
+          Effect.provideService(CryptoService, {} as never),
+          Effect.provideService(ProjectProtocolMetadataRepo, {} as never),
+        ),
+        env,
+        ctx,
+        request,
+      );
+      return { status: response.status, stored };
+    });
+
+  it.effect("caches the answer for a runtime version publish accepts", () =>
+    Effect.gen(function* () {
+      const { status, stored } = yield* pollNothingPublished("1.0.0");
+      expect(status).toBe(204);
+      expect(stored).toHaveLength(1);
+    }),
+  );
+
+  // Nothing can be published for it, so a cache entry would only take space.
+  it.effect("does not cache it for a runtime version publish refuses", () =>
+    Effect.gen(function* () {
+      const { status, stored } = yield* pollNothingPublished("x".repeat(300));
+      expect(status).toBe(204);
+      expect(stored).toStrictEqual([]);
     }),
   );
 });

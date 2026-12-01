@@ -15,7 +15,7 @@ const projectId = `nu-${suffix}`;
 const branchId = `branch-nu-${suffix}`;
 const updateId = crypto.randomUUID();
 
-const poll = async (forProject = projectId): Promise<Response> => {
+const poll = async (forProject = projectId, workerEnv: Env = env): Promise<Response> => {
   const ctx = createExecutionContext();
   const response = await worker.fetch(
     incomingRequest(`${BASE}/manifest/${forProject}`, {
@@ -27,7 +27,7 @@ const poll = async (forProject = projectId): Promise<Response> => {
         accept: "multipart/mixed",
       },
     }),
-    env,
+    workerEnv,
     ctx,
   );
   // Let the background cache write land before the next poll.
@@ -141,5 +141,33 @@ describe("caching across a re-created channel", () => {
     const after = await poll(recreatedProject);
     expect(after.status).toBe(200);
     await expect(after.text()).resolves.toContain(recreatedUpdate);
+  });
+});
+
+// A rollback or delete must reach the next poll even with read replication on:
+// a session that starts on a lagging replica would keep serving the bad update.
+describe("D1 session of the manifest route", () => {
+  it("starts on the primary", async () => {
+    const constraints: string[] = [];
+    const recordingDb = new Proxy(env.DB, {
+      get: (target, property) => {
+        if (property === "withSession") {
+          return (constraint: string) => {
+            constraints.push(constraint);
+            return target.withSession(constraint);
+          };
+        }
+        const value: unknown = Reflect.get(target, property);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const response = await poll(projectId, { ...env, DB: recordingDb });
+
+    expect(response.status).toBe(200);
+    // The router opens one session and the manifest handler its own; neither
+    // may start on a replica.
+    expect(constraints.length).toBeGreaterThan(0);
+    expect(constraints.filter((constraint) => constraint !== "first-primary")).toStrictEqual([]);
   });
 });
