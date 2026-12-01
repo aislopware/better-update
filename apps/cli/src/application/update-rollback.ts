@@ -7,17 +7,16 @@ import { FileSystem, Effect } from "effect";
 
 import type { ChildProcessSpawner } from "effect/process";
 
-import { readRuntimeVersionMeta } from "../lib/build-profile";
 import { pullEnvVars } from "../lib/env-exporter";
 import { UpdateRollbackError } from "../lib/exit-codes";
 import { extractCodeSigningConfig, extractSlug, readExpoConfig } from "../lib/expo-config";
 import { formatCause } from "../lib/format-error";
 import { signDirectiveBody } from "../lib/manifest-signing";
 import { readProjectId } from "../lib/project-link";
-import { resolveRuntimeVersion } from "../lib/runtime-version";
 import { resolveUpdatePlatforms } from "../lib/update-platforms";
 import { apiClient } from "../services/api-client";
 import { CliRuntime } from "../services/cli-runtime";
+import { resolveConfigRuntimeVersion } from "./config-runtime-versions";
 
 import type { Platform } from "../lib/build-profile";
 import type {
@@ -30,6 +29,7 @@ import type {
 import type { ExpoConfig } from "../lib/expo-config";
 import type { OutputMode } from "../lib/output-mode";
 import type { PromptServices } from "../lib/prompts";
+import type { PlatformRuntimeVersions } from "../lib/revert-target";
 import type { UpdatePlatformOption } from "../lib/update-platforms";
 import type { ApiClientService } from "../services/api-client";
 import type { DeviceUnlockMemo } from "../services/device-unlock-memo";
@@ -68,6 +68,10 @@ export interface RunUpdateRollbackOptions {
   // app.json (parity with `update publish --private-key-path`). Mutually
   // exclusive with the --*-file escape hatch above.
   readonly privateKeyPath: string | undefined;
+  // Runtime version per platform to roll back, overriding the one resolved
+  // from the Expo config (a platform absent here still resolves from config).
+  // `update revert` passes the reverted group's runtime, or --runtime-version.
+  readonly runtimeVersions: PlatformRuntimeVersions | undefined;
 }
 
 export interface UpdateRollbackResult {
@@ -398,15 +402,9 @@ export const runUpdateRollback = (
           // yields `version(buildNumber)` where buildNumber is ios.buildNumber
           // for iOS and android.versionCode for Android, so the value differs by
           // platform and must be recomputed for each rollback target.
-          const meta = readRuntimeVersionMeta(config, platform);
-          const runtimeVersion = yield* resolveRuntimeVersion({
-            raw: meta.rawRuntimeVersion,
-            appVersion: meta.appVersion,
-            projectRoot,
-            platform,
-            buildNumber: meta.buildNumber,
-            sdkVersion: meta.sdkVersion,
-          });
+          const runtimeVersion =
+            options.runtimeVersions?.[platform] ??
+            (yield* resolveConfigRuntimeVersion({ config, platform, projectRoot }));
           return yield* createRollbackForPlatform({
             branch: options.branch,
             projectId,

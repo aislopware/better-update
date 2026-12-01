@@ -1,4 +1,7 @@
+import { randomUUID } from "node:crypto";
 import path from "node:path";
+
+import { buildRollbackDirectiveBody } from "@better-update/expo-protocol";
 
 import { setupCliE2E } from "../helpers/cli-e2e";
 
@@ -301,5 +304,108 @@ describe("update revert --group (non-interactive by group id)", () => {
     const directivePart = findPart(parts, "directive");
     expect(directivePart).toBeDefined();
     expect((JSON.parse(directivePart!.body) as { type: string }).type).toBe("rollBackToEmbedded");
+  });
+});
+
+// Two runtime versions sharing one branch: their groups interleave, so "the
+// second-newest group on the branch" may belong to the other runtime. Seeded as
+// rollback-directive groups straight through the API (no bundle upload), which
+// the server refuses to republish — so these tests pin the PICK (what the CLI
+// announces or refuses) rather than a served manifest.
+describe("update revert --branch with several runtime versions on the branch", () => {
+  const branch = "revert-multi-runtime";
+  const groups = { fixtureRuntime: "", otherOlder: "", otherNewer: "" };
+
+  const seedRollbackGroup = async (runtimeVersion: string): Promise<string> => {
+    const groupId = randomUUID();
+    const response = await cli.postAuthorized("/api/updates", {
+      branch,
+      projectId: cli.getProjectId(),
+      slug: revertAppJsonTemplate.expo.slug,
+      runtimeVersion,
+      platform: "ios",
+      message: `seed ${runtimeVersion}`,
+      groupId,
+      metadata: {},
+      assets: [],
+      isRollback: true,
+      directiveBody: buildRollbackDirectiveBody(new Date().toISOString()),
+    });
+    expect(response.ok).toBe(true);
+    // Keep created_at strictly increasing so "newest first" is unambiguous.
+    await new Promise((resolve) => {
+      setTimeout(resolve, 1100);
+    });
+    return groupId;
+  };
+
+  it("seeds groups for the fixture's runtime (1.0.0) and another runtime (9.9.9)", async () => {
+    const created = await cli.postAuthorized("/api/branches", {
+      projectId: cli.getProjectId(),
+      name: branch,
+    });
+    expect(created.status).toBe(201);
+    // Newest first afterwards: otherNewer (9.9.9) → otherOlder (9.9.9) → fixtureRuntime (1.0.0).
+    groups.fixtureRuntime = await seedRollbackGroup("1.0.0");
+    groups.otherOlder = await seedRollbackGroup("9.9.9");
+    groups.otherNewer = await seedRollbackGroup("9.9.9");
+  });
+
+  it("never reverts onto another runtime's group: 1.0.0 has nothing before its latest", () => {
+    // The app config resolves runtime 1.0.0. The branch's second-newest group is
+    // 9.9.9's, which the runtime-blind pick used to republish.
+    const result = cli.runCli(
+      "update",
+      "revert",
+      "--branch",
+      branch,
+      "--platform",
+      "ios",
+      "--type",
+      "published",
+      "--message",
+      "revert",
+    );
+    expect(result.exitCode).toBe(2);
+    const output = result.stderr + result.stdout;
+    expect(output).toContain(
+      `Branch "${branch}" does not have a previous update group for runtime version 1.0.0`,
+    );
+    expect(output).not.toContain(`Republishing previous group ${groups.otherOlder}`);
+  });
+
+  it("--runtime-version picks the previous group on that runtime", () => {
+    const result = cli.runCli(
+      "update",
+      "revert",
+      "--branch",
+      branch,
+      "--platform",
+      "ios",
+      "--type",
+      "published",
+      "--runtime-version",
+      "9.9.9",
+      "--message",
+      "revert",
+    );
+    expect(result.stdout).toContain(`Republishing previous group ${groups.otherOlder}`);
+    // The seeded groups are rollback directives, which the server will not
+    // republish; the pick above is what this test is about.
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr + result.stdout).toContain("Cannot republish a rollback directive");
+  });
+
+  it("refuses --runtime-version together with --group", () => {
+    const result = cli.runCli(
+      "update",
+      "revert",
+      "--group",
+      groups.otherNewer,
+      "--runtime-version",
+      "9.9.9",
+    );
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr + result.stdout).toContain("--group cannot be combined");
   });
 });
