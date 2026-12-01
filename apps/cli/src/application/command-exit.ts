@@ -12,6 +12,8 @@ export interface ExitFailure {
   readonly message: string;
   /** Optional actionable remediation hint. */
   readonly hint?: string | undefined;
+  /** Optional machine-readable state left behind; the JSON envelope's `data`. */
+  readonly data?: unknown;
 }
 
 /**
@@ -38,6 +40,7 @@ export const exitWith = (
         tag: failure.tag,
         message: failure.message,
         hint: failure.hint,
+        data: failure.data,
       });
       yield* Console.log(serializeEnvelope(envelope));
     } else {

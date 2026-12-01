@@ -76,6 +76,19 @@ describe("error envelope", () => {
     expect("hint" in env.error).toBe(false);
   });
 
+  it("carries data beside error only when the failure provides it", () => {
+    const published = [{ platform: "ios", updateId: "upd_1", groupId: "grp_1" }];
+    const env = makeErrorEnvelope("update.publish", {
+      code: 7,
+      tag: "UpdatePublishError",
+      message: "Publishing android failed",
+      data: { published },
+    });
+    expect(env.data).toStrictEqual({ published });
+    expect(Object.keys(env.error).toSorted()).toStrictEqual(["code", "message", "tag"]);
+    expect("data" in makeErrorEnvelope("x", { code: 1, tag: "Unknown", message: "m" })).toBe(false);
+  });
+
   it("key set is exactly the documented shape", () => {
     const env = makeErrorEnvelope("x", { code: 1, tag: "Unknown", message: "m" });
     expect(Object.keys(env).toSorted()).toStrictEqual(["command", "error", "ok", "schemaVersion"]);

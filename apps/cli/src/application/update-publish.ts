@@ -33,6 +33,7 @@ import {
   resolveBranchAndMessage,
   warnOnSlugDivergence,
 } from "./update-publish-helpers";
+import { publishPlatformsInOrder } from "./update-publish-partial";
 import { publishPlatform } from "./update-publish-platform";
 
 import type { Platform } from "../lib/build-profile";
@@ -329,9 +330,12 @@ export const runUpdatePublish = (
         serverBaseUrl: codeSigningServerBaseUrl,
       });
 
-      const results = yield* Effect.forEach(
+      // One platform at a time; a failure after an earlier platform went live
+      // reports what is already published (the error envelope's data.published).
+      const results = yield* publishPlatformsInOrder({
         platforms,
-        (platform) =>
+        groupId,
+        publishOne: (platform) =>
           publishPlatform({
             projectRoot,
             exportDir: sharedExportDir ?? path.join(tempDir, `export-${platform}`),
@@ -362,8 +366,7 @@ export const runUpdatePublish = (
             // via resolveBranchAndMessage.
             gitContext: gitCtx,
           }),
-        { concurrency: 1 },
-      );
+      });
 
       if (options.emitMetadata) {
         const dir = sharedExportDir ?? tempDir;

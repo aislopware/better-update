@@ -73,8 +73,20 @@ export class EnvExportError extends Data.TaggedError("EnvExportError")<{
   readonly message: string;
 }> {}
 
+/** An update that went live before a later platform of the same publish failed. */
+export interface PublishedUpdateRef {
+  readonly platform: "ios" | "android";
+  readonly updateId: string;
+  readonly groupId: string;
+}
+
 export class UpdatePublishError extends Data.TaggedError("UpdatePublishError")<{
   readonly message: string;
+  /** Set on a partial publish; rendered as the `--json` error envelope's `data`. */
+  readonly data?: {
+    readonly published: readonly PublishedUpdateRef[];
+    readonly failedPlatform: "ios" | "android";
+  };
 }> {}
 
 export class UpdateRollbackError extends Data.TaggedError("UpdateRollbackError")<{

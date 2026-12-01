@@ -104,6 +104,8 @@ interface TaggedFailure {
   readonly _tag: string;
   readonly message: string;
   readonly hint?: unknown;
+  /** Machine-readable state the failure left behind; becomes the envelope `data`. */
+  readonly data?: unknown;
 }
 
 const isTaggedFailure = (error: unknown): error is TaggedFailure =>
@@ -140,6 +142,7 @@ export const handleCommandErrors = <Requirements>(
           tag: error._tag,
           message: format ? format(error) : error.message,
           hint: typeof error.hint === "string" ? error.hint : undefined,
+          data: error.data,
         });
       }),
     );

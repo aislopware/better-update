@@ -33,6 +33,8 @@ export interface EnvelopeErrorInput {
   readonly message: string;
   /** Optional actionable remediation hint. */
   readonly hint?: string | undefined;
+  /** Optional machine-readable state the failure left behind (the failed error's `data`). */
+  readonly data?: unknown;
 }
 
 /** The emitted error shape: `hint` is exact-optional (omitted entirely when absent). */
@@ -49,6 +51,11 @@ export interface ErrorEnvelope {
   /** Dotted command path, e.g. `devices.list`. */
   readonly command: string;
   readonly error: EnvelopeError;
+  /**
+   * What the command did before it failed, when the caller must act on it
+   * (`update publish`'s already-live updates). Omitted entirely when absent.
+   */
+  readonly data?: unknown;
 }
 
 export type CliEnvelope = SuccessEnvelope | ErrorEnvelope;
@@ -61,7 +68,7 @@ export const makeSuccessEnvelope = (command: string, data: unknown): SuccessEnve
   data,
 });
 
-/** Build an error envelope from the resolved exit code, tag, message, and optional hint. */
+/** Build an error envelope from the resolved exit code, tag, message, optional hint and data. */
 export const makeErrorEnvelope = (command: string, error: EnvelopeErrorInput): ErrorEnvelope => ({
   schemaVersion: CLI_ENVELOPE_VERSION,
   ok: false,
@@ -70,6 +77,7 @@ export const makeErrorEnvelope = (command: string, error: EnvelopeErrorInput): E
     error.hint === undefined
       ? { code: error.code, tag: error.tag, message: error.message }
       : { code: error.code, tag: error.tag, message: error.message, hint: error.hint },
+  ...(error.data === undefined ? {} : { data: error.data }),
 });
 
 /** Serialize an envelope to a single-line compact JSON string for stdout. */
