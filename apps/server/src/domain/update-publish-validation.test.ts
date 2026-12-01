@@ -1,14 +1,14 @@
 import { Effect } from "effect";
 
-import { validateUpdatePublishInput } from "./update-publish-validation";
+import { runtimeVersionError, validateUpdatePublishInput } from "./update-publish-validation";
 
 const regularAssets = [
   { hash: "launch-hash", key: "bundles/app.js", isLaunch: true },
   { hash: "asset-hash", key: "assets/logo.png", isLaunch: false },
 ] as const;
 
-const matchingManifestBody = JSON.stringify({
-  id: "update-1",
+const matchingManifest = {
+  id: "5c1f9a2e-7d3b-4e8a-9b6c-2f4d8e1a3c5b",
   createdAt: "2026-04-13T10:00:00.000Z",
   runtimeVersion: "1.0.0",
   launchAsset: {
@@ -32,7 +32,8 @@ const matchingManifestBody = JSON.stringify({
     eas: { projectId: "project-1" },
     expoClient: { name: "My App" },
   },
-});
+};
+const matchingManifestBody = JSON.stringify(matchingManifest);
 
 const expectBadRequest = async (effect: Effect.Effect<void, unknown>, message: string) => {
   const error = await Effect.runPromise(Effect.flip(effect));
@@ -167,5 +168,58 @@ describe(validateUpdatePublishInput, () => {
       }),
       'directiveBody.type must be "rollBackToEmbedded"',
     );
+  });
+});
+
+describe("refusing manifests and runtime versions a device cannot load", () => {
+  const signedInput = (manifest: Record<string, unknown>, runtimeVersion = "1.0.0") => ({
+    runtimeVersion,
+    assets: regularAssets,
+    extra: undefined,
+    isRollback: false,
+    manifestBody: JSON.stringify(manifest),
+    directiveBody: null,
+  });
+
+  it("rejects a signed manifest body iOS would crash on (non-UUID id)", async () => {
+    await expectBadRequest(
+      validateUpdatePublishInput(signedInput({ ...matchingManifest, id: "update-1" })),
+      "manifestBody is not a valid Expo manifest: manifest.id must be a UUID",
+    );
+  });
+
+  it("rejects a signed manifest body whose asset lacks a fileExtension", async () => {
+    const [asset] = matchingManifest.assets;
+    await expectBadRequest(
+      validateUpdatePublishInput(
+        signedInput({ ...matchingManifest, assets: [{ ...asset, fileExtension: undefined }] }),
+      ),
+      "manifestBody is not a valid Expo manifest: manifest.assets[0].fileExtension must be a string",
+    );
+  });
+
+  it("rejects a runtime version no request header can match", async () => {
+    await expectBadRequest(
+      validateUpdatePublishInput({ ...signedInput(matchingManifest), runtimeVersion: "1.0.0\n" }),
+      "runtimeVersion must not start or end with whitespace",
+    );
+  });
+});
+
+describe(runtimeVersionError, () => {
+  it.each(["1.0.0", "exposdk:52.0.0", "1.0.0(12)", "a1b2c3d4e5f6", "5.1.9-hotfix+2"])(
+    "accepts the runtime version %s",
+    (runtimeVersion) => {
+      expect(runtimeVersionError(runtimeVersion)).toBeUndefined();
+    },
+  );
+
+  it.each([
+    ["", "runtimeVersion must be 1-255 characters"],
+    ["x".repeat(256), "runtimeVersion must be 1-255 characters"],
+    [" 1.0.0", "runtimeVersion must not start or end with whitespace"],
+    ["1.0\u00000", "runtimeVersion must not contain control characters"],
+  ])("rejects %j", (runtimeVersion, message) => {
+    expect(runtimeVersionError(runtimeVersion)).toBe(message);
   });
 });

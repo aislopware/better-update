@@ -1,3 +1,4 @@
+import { manifestShapeError } from "@better-update/expo-protocol";
 import { isRecord } from "@better-update/type-guards";
 import { Effect } from "effect";
 
@@ -173,6 +174,12 @@ const assertManifestBodyMatchesRequest = (
     const manifest = yield* parseJsonBody(manifestBody, "manifestBody").pipe(
       Effect.flatMap((value) => expectRecord(value, "manifestBody must decode to a JSON object")),
     );
+    // Stored bytes are served verbatim, and expo-updates on iOS crashes natively
+    // on a missing required field: refuse them here, not on every device.
+    const shapeError = manifestShapeError(manifest);
+    if (shapeError !== undefined) {
+      return yield* fail(`manifestBody is not a valid Expo manifest: ${shapeError}`);
+    }
     const { runtimeVersion } = manifest;
     if (runtimeVersion !== input.runtimeVersion) {
       return yield* fail("manifestBody.runtimeVersion must match the request runtimeVersion");
@@ -233,10 +240,36 @@ const assertDirectiveBodyMatchesRequest = (
     }
   });
 
+const MAX_RUNTIME_VERSION_LENGTH = 255;
+
+/**
+ * Why a runtime version cannot be published, or `undefined`. Runtime versions
+ * come from app config policies (`1.0.0`, `exposdk:52.0.0`, `1.0.0(12)`, a
+ * fingerprint hash) and are matched byte-for-byte against the device's
+ * `expo-runtime-version` header, so only what no header can carry is refused:
+ * control characters, surrounding whitespace, and absurd lengths.
+ */
+export const runtimeVersionError = (runtimeVersion: string): string | undefined => {
+  if (runtimeVersion.length === 0 || runtimeVersion.length > MAX_RUNTIME_VERSION_LENGTH) {
+    return `runtimeVersion must be 1-${String(MAX_RUNTIME_VERSION_LENGTH)} characters`;
+  }
+  if (runtimeVersion.trim() !== runtimeVersion) {
+    return "runtimeVersion must not start or end with whitespace";
+  }
+  // eslint-disable-next-line no-control-regex -- the point is to reject control characters
+  return /[\u0000-\u001F\u007F]/u.test(runtimeVersion)
+    ? "runtimeVersion must not contain control characters"
+    : undefined;
+};
+
 export const validateUpdatePublishInput = (
   input: UpdatePublishValidationInput,
 ): Effect.Effect<void, BadRequest> =>
   Effect.gen(function* () {
+    const runtimeError = runtimeVersionError(input.runtimeVersion);
+    if (runtimeError !== undefined) {
+      return yield* fail(runtimeError);
+    }
     yield* assertLaunchAssetSemantics(input);
 
     if (input.manifestBody !== null) {

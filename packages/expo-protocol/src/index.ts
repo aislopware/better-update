@@ -213,5 +213,6 @@ export const buildExtensions = (): object => ({
 // scopeKey derivation is shared by the server (manifest cache + per-tenant state)
 // and the CLI (it injects extra.scopeKey into the rendered manifest). Re-exported
 // here so both ends derive the device-identical origin from one pure source.
+export { manifestShapeError } from "./manifest-shape";
 export { deriveScopeKey, normalizedURLOrigin } from "./scope-key";
 export type { DeriveScopeKeyInput } from "./scope-key";
