@@ -403,6 +403,11 @@ export const createAuth = (env: AuthEnv, ctx?: ExecutionContext) => {
 
     advanced: {
       useSecureCookies: true,
+      // D1 migrations own the schema. Left on, better-auth introspects every
+      // table (sqlite_master + pragma_table_info + index_list per table) on
+      // each auth instance, which is one per request here, and auth requests
+      // wait for it: round trips to the primary on every authenticated call.
+      database: { validateSchema: false },
       // Share the session cookie across the dashboard + vault sibling origins so
       // the vault origin (which calls /api same-origin) carries the dashboard
       // session. Only when WEBAUTHN_COOKIE_DOMAIN is set — host-only otherwise, so
