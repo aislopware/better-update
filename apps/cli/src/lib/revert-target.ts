@@ -6,6 +6,12 @@ export interface RevertCandidate {
   readonly groupId: string;
   readonly platform: Platform;
   readonly runtimeVersion: string;
+  /** A rollback-to-embedded directive (never republishable). */
+  readonly isRollback: boolean;
+  readonly rolloutPercentage: number;
+  readonly signature: string | null;
+  readonly certificateChain: string | null;
+  readonly manifestBody: string | null;
 }
 
 /**
@@ -174,4 +180,98 @@ export const describeRuntimeVersions = (runtimeVersions: PlatformRuntimeVersions
   return values.length === 1
     ? values.join("")
     : entries.map(([platform, value]) => `${platform} ${value}`).join(", ");
+};
+
+/** One server call of a revert, in execution order. */
+export type RevertAction<Candidate extends RevertCandidate> =
+  | { readonly _tag: "RepublishGroup"; readonly groupId: string }
+  | { readonly _tag: "RepublishUpdate"; readonly update: Candidate }
+  /**
+   * The update before the latest one is a rollback directive, which the
+   * server will not republish; restoring that state means publishing a new
+   * rollback-to-embedded directive for those platforms and runtimes.
+   */
+  | { readonly _tag: "RollBackToEmbedded"; readonly targets: PlatformRuntimeVersions };
+
+/**
+ * Turn the planned steps into server calls: republish the previous updates
+ * (as their group when it matches exactly, else one by one), and replace every
+ * previous rollback directive with a fresh rollback-to-embedded directive.
+ */
+export const revertActions = <Candidate extends RevertCandidate>(
+  updates: readonly Candidate[],
+  steps: readonly RevertStep<Candidate>[],
+): readonly RevertAction<Candidate>[] => {
+  const republish = steps.filter((step) => !step.previous.isRollback);
+  const directives = steps.filter((step) => step.previous.isRollback);
+  const toActions = (
+    source: ReturnType<typeof republishSources<Candidate>>,
+  ): readonly RevertAction<Candidate>[] =>
+    source._tag === "Group"
+      ? [{ _tag: "RepublishGroup", groupId: source.groupId }]
+      : source.updates.map((update) => ({ _tag: "RepublishUpdate", update }));
+  const republishActions =
+    republish.length === 0 ? [] : toActions(republishSources(updates, republish));
+  return directives.length === 0
+    ? republishActions
+    : [
+        ...republishActions,
+        {
+          _tag: "RollBackToEmbedded",
+          targets: runtimeVersionsOf(directives.map((step) => step.latest)),
+        },
+      ];
+};
+
+/**
+ * The updates being reverted that are mid-rollout (0 < % < 100). The server
+ * refuses to publish onto such a (platform, runtime) track, so a multi-call
+ * revert could put one platform live and then stop on the other — and a
+ * re-run would then revert the update it just republished. Refuse before the
+ * first call. A 0% update (a reverted rollout) does not block publishing.
+ */
+export const midRollout = <Candidate extends RevertCandidate>(
+  latest: readonly Candidate[],
+): readonly Candidate[] =>
+  latest.filter((update) => update.rolloutPercentage > 0 && update.rolloutPercentage < 100);
+
+/**
+ * Steps `revert` cannot carry out without a signing key: a previous update
+ * that is code-signed or carries a precomputed manifest (the server requires a
+ * replacement signed manifest to republish it), or a previous rollback
+ * directive that was signed (an unsigned replacement would be rejected by
+ * devices that enforce code signing).
+ */
+export const signedSteps = <Candidate extends RevertCandidate>(
+  steps: readonly RevertStep<Candidate>[],
+): readonly RevertStep<Candidate>[] =>
+  steps.filter(({ previous }) =>
+    previous.isRollback
+      ? previous.signature !== null
+      : previous.signature !== null ||
+        previous.certificateChain !== null ||
+        previous.manifestBody !== null,
+  );
+
+/**
+ * Why one `--runtime-version` cannot be applied to every platform of a
+ * rollback, or `undefined` when it can: the platforms must resolve to one and
+ * the same runtime (not so under `nativeVersion`), and that must be known.
+ */
+export const runtimeOverrideConflict = (
+  resolved: readonly { readonly platform: Platform; readonly runtimeVersion: string | undefined }[],
+): string | undefined => {
+  if (resolved.length < 2) {
+    return undefined;
+  }
+  const platforms = resolved.map((entry) => entry.platform).join(" and ");
+  const known = resolved.flatMap((entry) =>
+    entry.runtimeVersion === undefined ? [] : [[entry.platform, entry.runtimeVersion] as const],
+  );
+  if (known.length < resolved.length) {
+    return `--runtime-version names one runtime version, but this project's app config could not confirm that ${platforms} share one. Pass --platform to roll back a single platform.`;
+  }
+  return distinct(known.map(([, value]) => value)).length === 1
+    ? undefined
+    : `--runtime-version names one runtime version, but ${platforms} resolve different ones (${describeRuntimeVersions(Object.fromEntries(known))}). Pass --platform to roll back a single platform.`;
 };

@@ -1,24 +1,25 @@
-import { compact } from "@better-update/type-guards";
 import { Effect } from "effect";
 
 import type { Update } from "@better-update/api";
 
 import { drainPages } from "../../lib/drain-cursor";
-import { printHuman, printHumanTable } from "../../lib/output";
+import { printHuman } from "../../lib/output";
 import {
   branchHasSeveralRuntimes,
   compareWithConfig,
   describeRuntimeVersions,
   latestGroupItems,
   planRevert,
-  republishSources,
+  revertActions,
   runtimeVersionsOf,
 } from "../../lib/revert-target";
 import { UpdateCommandError } from "./helpers";
+import { executeRevert } from "./revert-execute";
 
 import type { ConfigRuntimeResolution } from "../../application/config-runtime-versions";
-import type { PlatformRuntimeVersions, RevertPlan, RevertStep } from "../../lib/revert-target";
+import type { RevertPlan } from "../../lib/revert-target";
 import type { ApiClient } from "../../services/api-client";
+import type { RollbackToEmbedded } from "./revert-execute";
 
 type PlatformOption = "ios" | "android" | "all";
 
@@ -30,49 +31,6 @@ const listBranchUpdates = (api: ApiClient, projectId: string, branchId: string) 
   drainPages((page) =>
     api.updates.list({ query: { projectId, branchId: [branchId], limit: 100, page } }),
   );
-
-/**
- * Republish the planned previous updates onto the branch: the whole previous
- * group when the plan is exactly that group, else each update on its own.
- */
-const republishSteps = (params: {
-  readonly api: ApiClient;
-  readonly branchUpdates: readonly Update[];
-  readonly steps: readonly RevertStep<Update>[];
-  readonly branchId: string;
-  readonly branchName: string;
-  readonly message: string | undefined;
-}) =>
-  Effect.gen(function* () {
-    const { api, branchId, branchName, message } = params;
-    const source = republishSources(params.branchUpdates, params.steps);
-    yield* printHuman(
-      source._tag === "Group"
-        ? `Republishing previous group ${source.groupId} onto branch "${branchName}".`
-        : `Republishing previous update(s) ${source.updates
-            .map((update) => `${update.id} (${update.platform}, group ${update.groupId})`)
-            .join(", ")} onto branch "${branchName}".`,
-    );
-    const payloads =
-      source._tag === "Group"
-        ? [{ sourceGroupId: source.groupId }]
-        : source.updates.map((update) => ({ sourceUpdateId: update.id }));
-    const results = yield* Effect.forEach(
-      payloads,
-      (payload) =>
-        api.updates.republish({
-          payload: { ...payload, destinationBranchId: branchId, ...compact({ message }) },
-        }),
-      { concurrency: 1 },
-    );
-    const updates = results.flatMap((result) => result.updates);
-    yield* printHuman(`Republished ${String(updates.length)} update(s).`);
-    yield* printHumanTable(
-      ["ID", "Platform", "Runtime version", "Group ID"],
-      updates.map((update) => [update.id, update.platform, update.runtimeVersion, update.groupId]),
-    );
-    return { type: "published" as const, updates };
-  });
 
 const mixedMessage = (plan: Extract<RevertPlan<Update>, { _tag: "Mixed" }>, subject: string) =>
   `${subject}: ${plan.withPrevious.join(", ")} has an earlier update on its runtime version but ${plan.withoutPrevious.join(", ")} does not. Revert them one at a time with --platform.`;
@@ -114,16 +72,23 @@ const resolveBranchItems = <R>(params: {
     });
   });
 
-/** `update revert --branch X --type published`. */
-export const revertBranchToPublished = <R>(params: {
+/**
+ * `update revert --branch X --type published`. Each platform of the newest
+ * group (on the chosen runtime) is undone with the update before it on its own
+ * (platform, runtime) track: republished, or — when that update is a rollback
+ * directive, which the server never republishes — replaced by a fresh
+ * rollback-to-embedded directive.
+ */
+export const revertBranchToPublished = <Value, Err, R, ConfigR>(params: {
   readonly api: ApiClient;
   readonly projectId: string;
   readonly branchId: string;
   readonly branchName: string;
   readonly platform: PlatformOption;
   readonly runtimeVersion: string | undefined;
-  readonly configRuntime: Effect.Effect<ConfigRuntimeResolution, never, R>;
+  readonly configRuntime: Effect.Effect<ConfigRuntimeResolution, never, ConfigR>;
   readonly message: string | undefined;
+  readonly rollbackToEmbedded: RollbackToEmbedded<Value, Err, R>;
 }) =>
   Effect.gen(function* () {
     const { api, branchId, branchName, runtimeVersion } = params;
@@ -152,13 +117,15 @@ export const revertBranchToPublished = <R>(params: {
     yield* printHuman(
       `Reverting the latest update for runtime version ${describeRuntimeVersions(runtimeVersionsOf(items))}.`,
     );
-    return yield* republishSteps({
+    return yield* executeRevert({
       api,
-      branchUpdates,
+      actions: revertActions(branchUpdates, plan.steps),
       steps: plan.steps,
+      latest: items,
       branchId,
       branchName,
       message: params.message,
+      rollbackToEmbedded: params.rollbackToEmbedded,
     });
   });
 
@@ -175,11 +142,7 @@ export const revertGroup = <Value, Err, R>(params: {
   readonly groupId: string;
   readonly platform: PlatformOption;
   readonly message: string | undefined;
-  readonly rollbackToEmbedded: (options: {
-    readonly branchName: string;
-    readonly targets: PlatformRuntimeVersions;
-    readonly message: string;
-  }) => Effect.Effect<Value, Err, R>;
+  readonly rollbackToEmbedded: RollbackToEmbedded<Value, Err, R>;
 }) =>
   Effect.gen(function* () {
     const { api, groupId, message } = params;
@@ -217,10 +180,15 @@ export const revertGroup = <Value, Err, R>(params: {
       yield* printHuman(
         `No previous update group on branch "${branch.name}" for runtime version ${describeRuntimeVersions(targets)}; publishing a rollback-to-embedded directive instead.`,
       );
-      return yield* params.rollbackToEmbedded({
+      return yield* executeRevert({
+        api,
+        actions: [{ _tag: "RollBackToEmbedded", targets }],
+        steps: [],
+        latest: items,
+        branchId: branch.id,
         branchName: branch.name,
-        targets,
-        message: message ?? "Roll back to embedded",
+        message,
+        rollbackToEmbedded: params.rollbackToEmbedded,
       });
     }
     const [first] = plan.steps;
@@ -228,12 +196,14 @@ export const revertGroup = <Value, Err, R>(params: {
       first === undefined
         ? undefined
         : `Roll back to "${first.previous.message}" (group: ${first.previous.groupId})`;
-    return yield* republishSteps({
+    return yield* executeRevert({
       api,
-      branchUpdates,
+      actions: revertActions(branchUpdates, plan.steps),
       steps: plan.steps,
+      latest: items,
       branchId: branch.id,
       branchName: branch.name,
       message: message ?? defaultMessage,
+      rollbackToEmbedded: params.rollbackToEmbedded,
     });
   });

@@ -32,6 +32,7 @@ const buildRollbackRun = (args: RollbackParsedArgs) =>
       privateKeyPath: args["private-key-path"],
       runtimeVersion: undefined,
       targets: undefined,
+      onCreated: undefined,
     });
 
     yield* printHuman(

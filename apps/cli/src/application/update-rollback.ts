@@ -13,6 +13,7 @@ import { extractCodeSigningConfig, extractSlug, readExpoConfig } from "../lib/ex
 import { formatCause } from "../lib/format-error";
 import { signDirectiveBody } from "../lib/manifest-signing";
 import { readProjectId } from "../lib/project-link";
+import { runtimeOverrideConflict } from "../lib/revert-target";
 import { resolveUpdatePlatforms } from "../lib/update-platforms";
 import { apiClient } from "../services/api-client";
 import { CliRuntime } from "../services/cli-runtime";
@@ -68,13 +69,25 @@ export interface RunUpdateRollbackOptions {
   // app.json (parity with `update publish --private-key-path`). Mutually
   // exclusive with the --*-file escape hatch above.
   readonly privateKeyPath: string | undefined;
-  // Runtime version to roll back on every platform the config publishes,
-  // instead of the one the config resolves (`update revert --runtime-version`).
+  // Runtime version to roll back instead of the one the config resolves
+  // (`update revert --runtime-version`). Refused across several platforms
+  // unless they all resolve that same runtime (one value cannot fit
+  // `nativeVersion`'s per-platform runtimes).
   readonly runtimeVersion: string | undefined;
   // Exact targets: roll back ONLY these platforms (∩ `platform`), each at its
-  // runtime; the config decides neither. `update revert --group` passes the
-  // reverted group's items so no other platform or runtime gets a directive.
+  // runtime; the config decides neither. `update revert` passes the reverted
+  // updates' own platforms and runtimes so nothing else gets a directive.
   readonly targets: PlatformRuntimeVersions | undefined;
+  // Called as each platform's directive is created (it is live from then on),
+  // so a caller can report it if a later platform fails.
+  readonly onCreated: ((created: RollbackCreated) => Effect.Effect<void>) | undefined;
+}
+
+/** A rollback directive that now exists on the server. */
+export interface RollbackCreated {
+  readonly platform: Platform;
+  readonly updateId: string;
+  readonly groupId: string;
 }
 
 export interface UpdateRollbackResult {
@@ -365,6 +378,26 @@ export const runUpdateRollback = (
           'No publishable platforms found in your Expo config. Add an "ios" or "android" section, or pass --platform explicitly.',
       });
     }
+    // One --runtime-version across several platforms is only safe when they all
+    // resolve that same runtime (under `nativeVersion` they never do).
+    const overrideConflict =
+      options.runtimeVersion === undefined || targets !== undefined
+        ? undefined
+        : runtimeOverrideConflict(
+            yield* Effect.forEach(
+              platforms,
+              (platform) =>
+                resolveConfigRuntimeVersion({ config, platform, projectRoot }).pipe(
+                  Effect.map((runtimeVersion): string | undefined => runtimeVersion),
+                  Effect.orElseSucceed(() => undefined),
+                  Effect.map((runtimeVersion) => ({ platform, runtimeVersion })),
+                ),
+              { concurrency: 1 },
+            ),
+          );
+    if (overrideConflict !== undefined) {
+      return yield* new UpdateRollbackError({ message: overrideConflict });
+    }
 
     const fileSignedPayload = yield* loadOptionalSignedRollbackPayload(options);
     // --private-key-path (auto-sign) and the --*-file escape hatch both produce a
@@ -417,7 +450,7 @@ export const runUpdateRollback = (
             targets?.[platform] ??
             options.runtimeVersion ??
             (yield* resolveConfigRuntimeVersion({ config, platform, projectRoot }));
-          return yield* createRollbackForPlatform({
+          const created = yield* createRollbackForPlatform({
             branch: options.branch,
             projectId,
             projectSlug,
@@ -429,6 +462,10 @@ export const runUpdateRollback = (
             signature: signedPayload?.signature,
             certificateChain: signedPayload?.certificateChain,
           });
+          yield* options.onCreated === undefined
+            ? Effect.void
+            : options.onCreated({ platform, updateId: created.updateId, groupId });
+          return created;
         }),
       { concurrency: 1 },
     );

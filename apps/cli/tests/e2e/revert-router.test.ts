@@ -399,7 +399,7 @@ describe("update revert --branch with several runtime versions on the branch", (
     expect(output).not.toContain("Republishing");
   });
 
-  it("--runtime-version picks the previous group on that runtime", () => {
+  it("--runtime-version picks the update before on that runtime (a directive: rolls back again)", () => {
     const result = cli.runCli(
       "update",
       "revert",
@@ -414,11 +414,15 @@ describe("update revert --branch with several runtime versions on the branch", (
       "--message",
       "revert",
     );
-    expect(result.stdout).toContain(`Republishing previous group ${groups.otherOlder}`);
-    // The seeded groups are rollback directives, which the server will not
-    // republish; the pick above is what this test is about.
-    expect(result.exitCode).not.toBe(0);
-    expect(result.stderr + result.stdout).toContain("Cannot republish a rollback directive");
+    // The update before 9.9.9's latest is a rollback directive, which the server
+    // never republishes; the CLI restores that state with a fresh directive for
+    // exactly that platform and runtime instead.
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain(
+      `Publishing a rollback-to-embedded directive on branch "${branch}" for runtime version 9.9.9`,
+    );
+    expect(result.stdout).toMatch(/ios\s+\S+\s+9\.9\.9/u);
+    expect(result.stdout).not.toContain("Republishing");
   });
 
   it("refuses --runtime-version together with --group", () => {

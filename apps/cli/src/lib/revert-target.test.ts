@@ -3,9 +3,13 @@ import {
   compareWithConfig,
   describeRuntimeVersions,
   latestGroupItems,
+  midRollout,
   planRevert,
   republishSources,
+  revertActions,
+  runtimeOverrideConflict,
   runtimeVersionsOf,
+  signedSteps,
 } from "./revert-target";
 
 import type { RevertCandidate } from "./revert-target";
@@ -14,7 +18,19 @@ const update = (
   groupId: string,
   runtimeVersion: string,
   platform: RevertCandidate["platform"] = "ios",
-): RevertCandidate => ({ id: `${groupId}_${platform}`, groupId, platform, runtimeVersion });
+  extra: Partial<RevertCandidate> = {},
+): RevertCandidate => ({
+  id: `${groupId}_${platform}`,
+  groupId,
+  platform,
+  runtimeVersion,
+  isRollback: false,
+  rolloutPercentage: 100,
+  signature: null,
+  certificateChain: null,
+  manifestBody: null,
+  ...extra,
+});
 
 // Newest first: app 5.1.9 and app 5.1.8 publish to one branch in turn.
 const interleaved = [
@@ -144,5 +160,104 @@ describe("runtime checks", () => {
         runtimeVersionsOf([update("g", "1.0.0(2)", "ios"), update("g", "1.0.0(20)", "android")]),
       ),
     ).toBe("ios 1.0.0(2), android 1.0.0(20)");
+  });
+});
+
+describe(revertActions, () => {
+  it("replaces a previous rollback directive with a new rollback-to-embedded", () => {
+    const branch = [
+      update("grp_b", "1.0.0", "ios"),
+      update("grp_b", "1.0.0", "android"),
+      update("grp_dir", "1.0.0", "ios", { isRollback: true }),
+      update("grp_dir", "1.0.0", "android", { isRollback: true }),
+    ];
+    const plan = planRevert(branch, branch.slice(0, 2));
+    expect(plan._tag).toBe("Republish");
+    expect(plan._tag === "Republish" && revertActions(branch, plan.steps)).toStrictEqual([
+      { _tag: "RollBackToEmbedded", targets: { ios: "1.0.0", android: "1.0.0" } },
+    ]);
+  });
+
+  it("republishes the non-directive platforms and rolls back the rest", () => {
+    const branch = [
+      update("grp_b", "1.0.0", "ios"),
+      update("grp_b", "1.0.0", "android"),
+      update("grp_ios_prev", "1.0.0", "ios"),
+      update("grp_dir", "1.0.0", "android", { isRollback: true }),
+    ];
+    const plan = planRevert(branch, branch.slice(0, 2));
+    expect(plan._tag === "Republish" && revertActions(branch, plan.steps)).toStrictEqual([
+      { _tag: "RepublishGroup", groupId: "grp_ios_prev" },
+      { _tag: "RollBackToEmbedded", targets: { android: "1.0.0" } },
+    ]);
+  });
+
+  it("republishes one update at a time when the previous updates are in different groups", () => {
+    const branch = [
+      update("grp_b", "1.0.0", "ios"),
+      update("grp_b", "1.0.0", "android"),
+      update("grp_ios_prev", "1.0.0", "ios"),
+      update("grp_android_prev", "1.0.0", "android"),
+    ];
+    const plan = planRevert(branch, branch.slice(0, 2));
+    expect(
+      plan._tag === "Republish" && revertActions(branch, plan.steps).map((action) => action._tag),
+    ).toStrictEqual(["RepublishUpdate", "RepublishUpdate"]);
+  });
+});
+
+describe(midRollout, () => {
+  it("flags only partial rollouts (0 < % < 100)", () => {
+    const items = [
+      update("grp_full", "1.0.0", "ios"),
+      update("grp_half", "1.0.0", "android", { rolloutPercentage: 50 }),
+      update("grp_zero", "2.0.0", "android", { rolloutPercentage: 0 }),
+    ];
+    expect(midRollout(items).map((item) => item.groupId)).toStrictEqual(["grp_half"]);
+  });
+});
+
+describe(signedSteps, () => {
+  const step = (previous: Partial<RevertCandidate>) => ({
+    latest: update("grp_b", "1.0.0"),
+    previous: update("grp_a", "1.0.0", "ios", previous),
+  });
+
+  it("flags signed or precomputed previous updates and signed directives", () => {
+    expect(signedSteps([step({})])).toStrictEqual([]);
+    expect(signedSteps([step({ signature: "sig=:x:" })])).toHaveLength(1);
+    expect(signedSteps([step({ certificateChain: "pem" })])).toHaveLength(1);
+    expect(signedSteps([step({ manifestBody: "{}" })])).toHaveLength(1);
+    expect(signedSteps([step({ isRollback: true })])).toStrictEqual([]);
+    expect(signedSteps([step({ isRollback: true, signature: "sig=:x:" })])).toHaveLength(1);
+  });
+});
+
+describe(runtimeOverrideConflict, () => {
+  it("allows one platform, or platforms that share one runtime", () => {
+    expect(
+      runtimeOverrideConflict([{ platform: "ios", runtimeVersion: undefined }]),
+    ).toBeUndefined();
+    expect(
+      runtimeOverrideConflict([
+        { platform: "ios", runtimeVersion: "1.0.0" },
+        { platform: "android", runtimeVersion: "1.0.0" },
+      ]),
+    ).toBeUndefined();
+  });
+
+  it("refuses platforms on different runtimes, or unknown ones", () => {
+    expect(
+      runtimeOverrideConflict([
+        { platform: "ios", runtimeVersion: "1.0.0(2)" },
+        { platform: "android", runtimeVersion: "1.0.0(20)" },
+      ]),
+    ).toContain("resolve different ones (ios 1.0.0(2), android 1.0.0(20))");
+    expect(
+      runtimeOverrideConflict([
+        { platform: "ios", runtimeVersion: "1.0.0" },
+        { platform: "android", runtimeVersion: undefined },
+      ]),
+    ).toContain("could not confirm");
   });
 });

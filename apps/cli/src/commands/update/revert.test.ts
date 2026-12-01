@@ -1,7 +1,10 @@
 import { it } from "@effect/vitest";
 import { Effect } from "effect";
 
+import { AuthRequiredError, PartialCompletionError } from "../../lib/exit-codes";
+import { makeInteractiveModeLayer } from "../../lib/interactive-mode";
 import { makeOutputModeLayer } from "../../lib/output-mode";
+import { retryOnceAfterLogin } from "../../lib/run-command";
 import { failureError } from "../../lib/test-utils";
 import { UpdateCommandError } from "./helpers";
 import { revertBranchToPublished, revertGroup } from "./revert-plan";
@@ -9,6 +12,7 @@ import { revertBranchToPublished, revertGroup } from "./revert-plan";
 import type { ConfigRuntimeResolution } from "../../application/config-runtime-versions";
 import type { PlatformRuntimeVersions } from "../../lib/revert-target";
 import type { ApiClient } from "../../services/api-client";
+import type { RevertedRef } from "./revert-execute";
 
 interface Row {
   readonly id: string;
@@ -17,29 +21,67 @@ interface Row {
   readonly runtimeVersion: string;
   readonly branchId: string;
   readonly message: string;
+  readonly isRollback: boolean;
+  readonly rolloutPercentage: number;
+  readonly signature: string | null;
+  readonly certificateChain: string | null;
+  readonly manifestBody: string | null;
 }
 
-const row = (groupId: string, runtimeVersion: string, platform: Row["platform"] = "ios"): Row => ({
+const row = (
+  groupId: string,
+  runtimeVersion: string,
+  platform: Row["platform"] = "ios",
+  extra: Partial<Row> = {},
+): Row => ({
   id: `${groupId}_${platform}`,
   groupId,
   platform,
   runtimeVersion,
   branchId: "br_example",
   message: `msg ${groupId}`,
+  isRollback: false,
+  rolloutPercentage: 100,
+  signature: null,
+  certificateChain: null,
+  manifestBody: null,
+  ...extra,
 });
 
+interface FailRepublish {
+  /** 0-based republish call that fails. */
+  readonly at: number;
+  readonly failure: Effect.Effect<never, unknown>;
+}
+
 /** Stub API: `rows` are the branch's updates, newest first; records republish payloads. */
-const stubApi = (rows: readonly Row[]) => {
+const stubApi = (rows: readonly Row[], fail?: FailRepublish) => {
   const republished: Record<string, unknown>[] = [];
   const api = {
     updates: {
       list: () => Effect.succeed({ items: rows, total: rows.length, page: 1, limit: 100 }),
       getGroup: ({ params }: { readonly params: { readonly groupId: string } }) =>
         Effect.succeed({ items: rows.filter((entry) => entry.groupId === params.groupId) }),
-      republish: ({ payload }: { readonly payload: Record<string, unknown> }) => {
-        republished.push(payload);
-        return Effect.succeed({ updates: [] });
-      },
+      republish: ({ payload }: { readonly payload: Record<string, unknown> }) =>
+        Effect.suspend(() => {
+          const call = republished.length;
+          republished.push(payload);
+          if (fail?.at === call) {
+            return fail.failure;
+          }
+          const sources = rows.filter(
+            (entry) =>
+              entry.id === payload["sourceUpdateId"] || entry.groupId === payload["sourceGroupId"],
+          );
+          return Effect.succeed({
+            updates: sources.map((entry): Row =>
+              Object.assign(structuredClone(entry), {
+                id: `new_${entry.id}`,
+                groupId: `grp_new_${String(call)}`,
+              }),
+            ),
+          });
+        }),
     },
     branches: {
       list: () =>
@@ -52,6 +94,29 @@ const stubApi = (rows: readonly Row[]) => {
     },
   } as unknown as ApiClient;
   return { api, republished };
+};
+
+/** Records each rollback-to-embedded's targets and reports every platform live. */
+const embeddedStub = () => {
+  const embedded: PlatformRuntimeVersions[] = [];
+  const rollbackToEmbedded = (options: {
+    readonly targets: PlatformRuntimeVersions;
+    readonly onCreated: (created: RevertedRef) => Effect.Effect<void>;
+  }) =>
+    Effect.gen(function* () {
+      embedded.push(options.targets);
+      const platforms = (["ios", "android"] as const).filter(
+        (platform) => options.targets[platform] !== undefined,
+      );
+      yield* Effect.forEach(
+        platforms,
+        (platform) =>
+          options.onCreated({ platform, updateId: `dir_${platform}`, groupId: "grp_dir_new" }),
+        { discard: true },
+      );
+      return { type: "embedded" as const };
+    });
+  return { embedded, rollbackToEmbedded };
 };
 
 const config = (runtimeVersions: PlatformRuntimeVersions) => {
@@ -71,9 +136,11 @@ const branchRevert = (
     readonly runtimeVersion?: string;
     readonly configRuntime: Effect.Effect<ConfigRuntimeResolution>;
     readonly platform?: "ios" | "android" | "all";
+    readonly fail?: FailRepublish;
   },
 ) => {
-  const { api, republished } = stubApi(rows);
+  const { api, republished } = stubApi(rows, options.fail);
+  const { embedded, rollbackToEmbedded } = embeddedStub();
   const run = revertBranchToPublished({
     api,
     projectId: "proj_example",
@@ -83,8 +150,9 @@ const branchRevert = (
     runtimeVersion: options.runtimeVersion,
     configRuntime: options.configRuntime,
     message: "revert",
+    rollbackToEmbedded,
   }).pipe(Effect.provide(makeOutputModeLayer(false)));
-  return { run, republished };
+  return { run, republished, embedded };
 };
 
 // Newest first: the bad update is 5.1.9's latest; 5.1.8 shares the branch.
@@ -195,18 +263,14 @@ describe(revertBranchToPublished, () => {
 describe(revertGroup, () => {
   const run = (rows: readonly Row[], groupId: string) => {
     const { api, republished } = stubApi(rows);
-    const embedded: PlatformRuntimeVersions[] = [];
+    const { embedded, rollbackToEmbedded } = embeddedStub();
     const effect = revertGroup({
       api,
       projectId: "proj_example",
       groupId,
       platform: "all",
       message: undefined,
-      rollbackToEmbedded: ({ targets }) =>
-        Effect.sync(() => {
-          embedded.push(targets);
-          return { type: "embedded" as const };
-        }),
+      rollbackToEmbedded,
     }).pipe(Effect.provide(makeOutputModeLayer(false)));
     return { effect, republished, embedded };
   };
@@ -255,4 +319,109 @@ describe(revertGroup, () => {
       ]);
     });
   });
+});
+
+describe("revert safety: never half-done without saying so", () => {
+  // The bad group's iOS and Android updates; their previous updates are in
+  // different groups, so the revert takes two republish calls.
+  const splitPrevious = (android: Partial<Row> = {}) => [
+    row("grp_bad", "1.0.0", "ios"),
+    row("grp_bad", "1.0.0", "android", android),
+    row("grp_ios_prev", "1.0.0", "ios"),
+    row("grp_android_prev", "1.0.0", "android"),
+  ];
+
+  it.effect("refuses before any call when an update being reverted is mid-rollout", () => {
+    // Otherwise iOS is republished, Android hits the server's rollout 409, and
+    // a re-run would revert the iOS update it just put back.
+    const { run, republished } = branchRevert(splitPrevious({ rolloutPercentage: 50 }), {
+      configRuntime: config({}).effect,
+    });
+    return Effect.gen(function* () {
+      const error = failureError(yield* Effect.exit(run));
+      expect(error).toBeInstanceOf(UpdateCommandError);
+      expect(error?.message).toContain("mid-rollout: grp_bad_android (android");
+      expect(error?.message).toContain("at 50%");
+      expect(error?.message).toContain("update rollout revert");
+      expect(republished).toStrictEqual([]);
+    });
+  });
+
+  it.effect("a later call failing reports what went live, and the login retry stays off", () => {
+    const sessionExpired = new AuthRequiredError({ message: "session expired" });
+    const { run, republished } = branchRevert(splitPrevious(), {
+      configRuntime: config({}).effect,
+      fail: { at: 1, failure: Effect.fail(sessionExpired) },
+    });
+    const logins: number[] = [];
+    const login = Effect.sync(() => {
+      logins.push(1);
+    });
+    return Effect.gen(function* () {
+      const error = failureError(yield* Effect.exit(retryOnceAfterLogin(run, login)));
+      expect(error).toBeInstanceOf(PartialCompletionError);
+      expect(error).toMatchObject({
+        failure: sessionExpired,
+        data: {
+          published: [{ platform: "ios", updateId: "new_grp_ios_prev_ios", groupId: "grp_new_0" }],
+          remainingPlatforms: ["android"],
+        },
+      });
+      expect(error?.message).toContain("session expired");
+      expect(error?.message).toContain("ios: new_grp_ios_prev_ios");
+      expect(error?.message).toContain("Do not re-run this revert as-is");
+      expect(error?.message).toContain("update revert --group grp_bad --platform android");
+      expect(republished).toHaveLength(2);
+      expect(logins).toStrictEqual([]);
+    }).pipe(Effect.provide(makeInteractiveModeLayer(true)));
+  });
+
+  it.effect("refuses a code-signed previous update before any call", () => {
+    const rows = [row("grp_bad", "1.0.0"), row("grp_prev", "1.0.0", "ios", { signature: "sig" })];
+    const { run, republished } = branchRevert(rows, { configRuntime: config({}).effect });
+    return Effect.gen(function* () {
+      const message = failureError(yield* Effect.exit(run))?.message;
+      expect(message).toContain("cannot re-sign");
+      expect(message).toContain("update publish --private-key-path");
+      expect(message).toContain("update promote grp_prev_ios");
+      expect(republished).toStrictEqual([]);
+    });
+  });
+
+  it.effect("a previous rollback directive becomes a new rollback-to-embedded", () => {
+    const rows = [
+      row("grp_bad", "1.0.0", "ios"),
+      row("grp_bad", "1.0.0", "android"),
+      row("grp_dir", "1.0.0", "ios", { isRollback: true }),
+      row("grp_dir", "1.0.0", "android", { isRollback: true }),
+    ];
+    const { run, republished, embedded } = branchRevert(rows, {
+      configRuntime: config({}).effect,
+    });
+    return Effect.gen(function* () {
+      expect(yield* run).toStrictEqual({ type: "embedded" });
+      expect(embedded).toStrictEqual([{ ios: "1.0.0", android: "1.0.0" }]);
+      expect(republished).toStrictEqual([]);
+    });
+  });
+
+  it.effect(
+    "republishes one platform and rolls back the other when only it had a directive",
+    () => {
+      const rows = [
+        row("grp_bad", "1.0.0", "ios"),
+        row("grp_bad", "1.0.0", "android"),
+        row("grp_ios_prev", "1.0.0", "ios"),
+        row("grp_dir", "1.0.0", "android", { isRollback: true }),
+      ];
+      const { run, republished, embedded } = branchRevert(rows, {
+        configRuntime: config({}).effect,
+      });
+      return Effect.gen(function* () {
+        expect(yield* run).toMatchObject({ type: "published", rollback: { type: "embedded" } });
+        expect(republished).toMatchObject([{ sourceGroupId: "grp_ios_prev" }]);
+        expect(embedded).toStrictEqual([{ android: "1.0.0" }]);
+      });
+    },
+  );
 });
