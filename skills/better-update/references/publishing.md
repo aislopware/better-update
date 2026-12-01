@@ -98,8 +98,9 @@ better-update update publish --branch main --platform ios --message "iOS-only We
 ### When one platform fails
 
 With `--platform all`, platforms publish one after another and each update is live as soon as it is
-created. If iOS publishes and then Android fails (export error, upload error, …), iOS stays live: the
-command exits 7 (`UpdatePublishError`) and lists the live updates. Under `--json` they ride in the
+created. If iOS publishes and then Android fails (export error, upload error, …), iOS stays live. The
+command fails with Android's own error tag and exit code (here `BuildFailedError`, exit 6; a crash
+exits 1 as `Unknown`) and lists the live updates after the message. Under `--json` they ride in the
 error envelope's `data`:
 
 ```json
@@ -107,7 +108,7 @@ error envelope's `data`:
   "schemaVersion": 1,
   "ok": false,
   "command": "update.publish",
-  "error": { "code": 7, "tag": "UpdatePublishError", "message": "Publishing android failed: …" },
+  "error": { "code": 6, "tag": "BuildFailedError", "message": "…" },
   "data": {
     "published": [{ "platform": "ios", "updateId": "<updateId>", "groupId": "<groupId>" }],
     "failedPlatform": "android"
@@ -115,8 +116,9 @@ error envelope's `data`:
 }
 ```
 
-Finish with `update publish --platform android` (a new group), or undo the live iOS update. A
-failure on the first platform leaves nothing live and keeps its own error tag and exit code.
+Finish with `update publish --platform android` (a new group), or undo the live iOS update. Once
+anything is live the CLI never auto-logs-in and retries, since that would publish iOS a second time.
+A failure on the first platform leaves nothing live and carries no `data`.
 
 ## Promote an update across channels
 

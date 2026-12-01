@@ -186,12 +186,13 @@ better-update update publish [flags]
 Calls `expo export` internally unless `--skip-bundler` — you do NOT need to export first.
 
 Platforms publish one after another, and each update is live as soon as it is created. If a later
-platform fails (iOS published, then Android's export fails), the command exits 7 with
-`UpdatePublishError`, the message lists the updates that are already live, and the `--json` error
-envelope carries them in `data`:
-`{ ok: false, error: { code: 7, tag: "UpdatePublishError", … }, data: { published: [{ platform, updateId, groupId }], failedPlatform } }`.
+platform fails (iOS published, then Android's export fails), the command fails with the ORIGINAL
+error's tag and exit code (e.g. `BuildFailedError`, exit 6; a crash exits 1 as `Unknown`), lists the
+updates that are already live after the message, and the `--json` error envelope carries them in `data`:
+`{ ok: false, error: { code: 6, tag: "BuildFailedError", … }, data: { published: [{ platform, updateId, groupId }], failedPlatform } }`.
 Re-run with `--platform <failedPlatform>` to publish the rest (it becomes a new group), or revert
-the live update(s). A failure on the first platform leaves nothing live and keeps its own tag/exit code.
+the live update(s). Once anything is live the CLI never auto-logs-in and retries (that would publish
+the live platform again); an expired session on the first platform still triggers the login retry.
 
 ### Other update subcommands
 
@@ -210,7 +211,7 @@ better-update update rollback --branch <name> [--platform <ios|android|all>=all]
                               [--directive-body-file …] [--signature-file …] [--certificate-chain-file …] [--private-key-path <path>]
 better-update update roll-back-to-embedded …                 # EAS-parity alias of `update rollback` (same flags)
 better-update update revert [--branch <name>] [--platform <ios|android|all>=all] [--type <published|embedded>] [--runtime-version <v>] [--message <text>] [--environment <name>=production]
-better-update update revert --group <groupId> [--platform …] [--message …]   # non-interactive; group must be the LATEST for its branch+runtime (EAS update:rollback parity); no --branch/--type/--runtime-version
+better-update update revert --group <groupId> [--platform …] [--message …]   # non-interactive; each update must be the LATEST for its platform+runtime (EAS update:rollback parity); no --branch/--type/--runtime-version
 better-update update revert-rollout <groupId>                # revert the in-progress rollout for EVERY update in a group
 better-update update rollout set <updateId> <percentage>     # percentage 1–100, positional
 better-update update rollout complete <updateId>             # → 100%
@@ -234,12 +235,23 @@ better-update update insights <groupId> [--period <1d|7d|30d|90d>]   # traffic/a
 > **`update revert-rollout <groupId>`** does that for a whole group; **`update revert`** undoes the
 > latest _update_ on a branch (republish previous, or rollback-to-embedded).
 
-`update revert --branch` works per runtime version: it republishes the group before the latest one
-**on the same runtime**, so two app versions sharing a branch (5.1.8 and 5.1.9) never get each
-other's update. The runtime comes from `--runtime-version`, else from the app config (resolved like
-`update publish`, with `--environment`'s env vars). When neither works and the branch holds updates
-for several runtimes, it refuses (exit 2) and asks for `--runtime-version`. `--runtime-version` also
-picks the runtime of a `--type embedded` rollback directive.
+`update revert` works per platform and runtime version, never across them:
+
+- `--branch` reverts the newest group on the branch, each platform on its OWN runtime: it republishes
+  the update before it on that same (platform, runtime) track. When the branch carries several
+  runtimes (app 5.1.8 and 5.1.9), the app config (resolved like `update publish`, with
+  `--environment`'s env vars) must agree with the newest group's runtime; if it differs or cannot be
+  read, the command refuses (exit 2) and asks for `--runtime-version`. A single-runtime branch never
+  reads the config.
+- `--runtime-version <v>` reverts the newest group that has an update on `<v>`, and only its updates
+  on `<v>`: under `nativeVersion` (`5.1.9(12)` on iOS, `5.1.9(34)` on Android) it reverts one platform.
+  It also picks the runtime of a `--type embedded` directive.
+- The previous updates are republished as their whole group when they are exactly that group;
+  otherwise one by one (each becomes its own group), so no platform outside the revert is touched.
+- `--group` requires each of the group's updates (∩ `--platform`) to be the newest on its own
+  (platform, runtime) track. When none has an earlier update, it publishes rollback-to-embedded
+  directives for exactly the group's platforms and runtimes. When only some do, it refuses: revert
+  them one at a time with `--platform`.
 
 ## channels
 
