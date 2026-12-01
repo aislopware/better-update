@@ -1,22 +1,23 @@
+import { compact } from "@better-update/type-guards";
 import { Effect } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 
-import {
-  grantEnvRecipientIdempotent,
-  keyHoldsEnvWrap,
-  orgHasCutOver,
-} from "../../application/env-vault-access";
+import { keyHoldsEnvWrap, orgHasCutOver } from "../../application/env-vault-access";
 import { rotateEnvVault } from "../../application/env-vault-rotation";
 import {
   createRobotAccount,
   rotateRobotAccountBearer,
   updateRobotAccount,
 } from "../../application/robot";
-import { grantRecipient } from "../../application/vault-access";
+import {
+  grantRobotEnvVault,
+  grantRobotVault,
+  prepareRobotGrant,
+} from "../../application/robot-grant";
 import { currentRecipients, rotateVaultTo } from "../../application/vault-rotation";
 import { IdentityError } from "../../lib/exit-codes";
 import { formatCause } from "../../lib/format-error";
-import { printHuman, printHumanList, printKeyValue } from "../../lib/output";
+import { printHuman, printHumanKeyValue, printHumanList } from "../../lib/output";
 import { optionalFlag, yesFlag } from "../../lib/params";
 import { readProjectId } from "../../lib/project-link";
 import { parseProjectRole } from "../../lib/project-roles";
@@ -25,7 +26,6 @@ import { runCommand } from "../../lib/run-command";
 import { apiClient } from "../../services/api-client";
 import { CliRuntime } from "../../services/cli-runtime";
 import { confirmRecipients, toRotationRecipient } from "./access";
-import { unlockVaultInteractively } from "./vault-session";
 
 import type { ApiClient } from "../../services/api-client";
 
@@ -37,22 +37,6 @@ const resolveName = (flag: string | undefined) =>
     const runtime = yield* CliRuntime;
     const userName = yield* runtime.userName;
     return `ci-${userName}`;
-  });
-
-/**
- * Wrap the env-vault key to a robot's machine key from this device. Post-cutover
- * only — before it, env values are sealed under the credentials vault, so a
- * credentials-vault grant already covers them. The caller must itself be an env
- * recipient (its device wrap unlocks the key being re-wrapped).
- */
-const grantRobotEnvAccess = (api: ApiClient, userEncryptionKeyId: string | null) =>
-  Effect.gen(function* () {
-    const { items } = yield* api.userEncryptionKeys.list();
-    const target = items.find((key) => key.id === userEncryptionKeyId);
-    if (target === undefined) {
-      return yield* new IdentityError({ message: "Robot's vault identity was not found." });
-    }
-    return yield* grantEnvRecipientIdempotent(api, target);
   });
 
 /**
@@ -127,21 +111,29 @@ const createCommand = Command.make(
     ),
   },
   Effect.fn(
+    // eslint-disable-next-line eslint/max-statements -- linear: unlock → mint → show the one-time credential → grant both vaults → report
     function* (args) {
       const api = yield* apiClient;
       const name = yield* resolveName(args.name);
       const projectId = yield* resolveProjectId(args.project);
       const role = yield* parseProjectRole(args.role);
+      // Unlock BEFORE minting: a vault that is locked and cannot prompt fails
+      // here, while nothing exists yet, instead of creating a robot that
+      // silently lacks the access the caller asked for.
+      const grantPlan = args.grant ? yield* prepareRobotGrant(api) : undefined;
+      const grantSession = grantPlan?.kind === "ready" ? grantPlan : undefined;
       const robot = yield* createRobotAccount(api, name, { projectId, role });
 
       // Show the bundled credential BEFORE attempting the grant: it is the one
       // output that must never be lost (the bearer + private key are never
-      // stored), so it prints even if the grant path below fails or is skipped.
+      // stored), so it prints even if the grant path below fails. Human-only
+      // printers: in JSON mode the return value is the ONE envelope, carrying
+      // the credential as `robotEnv`.
       const bundle = serializeRobotEnv({
         bearer: robot.bearerSecret,
         identity: robot.identityPrivateKey,
       });
-      yield* printKeyValue([
+      yield* printHumanKeyValue([
         ["Name", robot.account.name],
         ["Id", robot.account.id],
         ["Project", robot.account.projectId],
@@ -158,42 +150,30 @@ const createCommand = Command.make(
         "   is generated on the runner, and `credentials robot revoke` shuts it off.",
       );
       yield* printHuman("");
-      yield* printKeyValue([["BETTER_UPDATE_ROBOT", bundle]]);
+      yield* printHumanKeyValue([["BETTER_UPDATE_ROBOT", bundle]]);
       yield* printHuman("");
 
       // The keypair was generated in-process a moment ago, so there is no
       // third-party public key to verify out-of-band — unlike `access grant`,
-      // we grant it directly (no fingerprint confirmation). Best-effort like
-      // the env grant below: NOTHING here may sink the command — the one-time
-      // bundle above is the output that must survive (a JSON consumer only
-      // receives it from the return value). Any failure — no vault yet, this
-      // device isn't a recipient, or the server's 403 (granting takes an org
-      // admin with vault membership; minting only takes a project Maintainer)
-      // — degrades to a warning + the admin hand-off.
-      const granted = args.grant
-        ? yield* unlockVaultInteractively(api).pipe(
-            Effect.flatMap((vault) =>
-              Effect.gen(function* () {
-                const { items } = yield* api.userEncryptionKeys.list();
-                const target = items.find((key) => key.id === robot.account.userEncryptionKeyId);
-                if (target === undefined) {
-                  return yield* new IdentityError({
-                    message: "Robot's vault identity was not found after registration.",
-                  });
-                }
-                yield* grantRecipient({ api, vault, target });
-              }),
-            ),
-            Effect.as(true),
-            Effect.catch((error) =>
-              printHuman(
-                `⚠ Registered but not granted: ${formatCause(error)}\n` +
-                  `  An org admin can grant it later: better-update credentials access grant ${robot.account.id}`,
-              ).pipe(Effect.as(false)),
-            ),
-          )
-        : false;
-
+      // we grant it directly (no fingerprint confirmation). What can still fail
+      // — no vault, this device not a recipient, the server's 403 (granting
+      // takes an org admin with vault membership; minting only takes a project
+      // Maintainer) — degrades to a warning: the robot exists and its
+      // credential is printed. The reason is in the JSON result as `grantError`.
+      const grantError =
+        grantSession === undefined
+          ? grantPlan?.reason
+          : yield* grantRobotVault(api, grantSession, robot.account.userEncryptionKeyId).pipe(
+              Effect.as(undefined),
+              Effect.catch((error) => Effect.succeed(formatCause(error))),
+            );
+      const granted = grantSession !== undefined && grantError === undefined;
+      if (grantError !== undefined) {
+        yield* printHuman(
+          `⚠ Registered but not granted: ${grantError}\n` +
+            `  An org admin can grant it later: better-update credentials access grant ${robot.account.id}`,
+        );
+      }
       yield* printHuman(
         granted
           ? `✓ Granted vault access to ${robot.account.name} — this robot reads credentials non-interactively.`
@@ -205,22 +185,20 @@ const createCommand = Command.make(
       // env recipient too (this device wraps the env key it can already unlock).
       // Pre-cutover env is sealed under the credentials vault: nothing extra to
       // grant, so `envGranted` stays false without a warning.
-      const envGranted =
-        args.grant && (yield* orgHasCutOver(api))
-          ? yield* grantRobotEnvAccess(api, robot.account.userEncryptionKeyId).pipe(
-              Effect.as(true),
-              // Best-effort: NOTHING here may sink the command — a JSON
-              // consumer only receives the one-time bundle from the return
-              // value. Any failure (missing key, stale env version, API
-              // error) degrades to a warning + the grant-env hand-off.
-              Effect.catch((error) =>
-                printHuman(
-                  `⚠ Env vault not granted: ${formatCause(error)}\n` +
-                    `  An admin can grant it later: better-update credentials robot grant-env ${robot.account.id}`,
-                ).pipe(Effect.as(false)),
-              ),
+      const envGrantError =
+        grantSession?.envCutOver === true
+          ? yield* grantRobotEnvVault(api, robot.account.userEncryptionKeyId).pipe(
+              Effect.as(undefined),
+              Effect.catch((error) => Effect.succeed(formatCause(error))),
             )
-          : false;
+          : undefined;
+      const envGranted = grantSession?.envCutOver === true && envGrantError === undefined;
+      if (envGrantError !== undefined) {
+        yield* printHuman(
+          `⚠ Env vault not granted: ${envGrantError}\n` +
+            `  An admin can grant it later: better-update credentials robot grant-env ${robot.account.id}`,
+        );
+      }
       if (envGranted) {
         yield* printHuman(
           `✓ Granted env-vault access to ${robot.account.name} — it decrypts env vars non-interactively.`,
@@ -234,6 +212,7 @@ const createCommand = Command.make(
         role: robot.account.role,
         granted,
         envGranted,
+        ...compact({ grantError, envGrantError }),
         // Shown once: JSON consumers must capture this now (mirrors human output).
         robotEnv: bundle,
       };
@@ -301,7 +280,7 @@ const updateCommand = Command.make(
       const role = args.role === undefined ? undefined : yield* parseProjectRole(args.role);
       const api = yield* apiClient;
       const updated = yield* updateRobotAccount(api, args.id, { name, role });
-      yield* printKeyValue([
+      yield* printHumanKeyValue([
         ["Name", updated.name],
         ["Id", updated.id],
         ["Project", updated.projectId],
@@ -354,14 +333,14 @@ const rotateCommand = Command.make(
           bearer: rotated.bearerSecret,
           identity,
         });
-        yield* printKeyValue([["BETTER_UPDATE_ROBOT", bundle]]);
+        yield* printHumanKeyValue([["BETTER_UPDATE_ROBOT", bundle]]);
         return { id: args.id, robotEnv: bundle };
       }
       yield* printHuman(
         "New bearer secret (this robot's vault identity, if any, is unchanged — combine with " +
           "its existing private key yourself, or re-run with --identity <key> to get a full bundle):",
       );
-      yield* printKeyValue([["Bearer secret", rotated.bearerSecret]]);
+      yield* printHumanKeyValue([["Bearer secret", rotated.bearerSecret]]);
       return { id: args.id, bearerSecret: rotated.bearerSecret };
     },
     runCommand({ json: "value" }),
@@ -457,7 +436,7 @@ const grantEnvCommand = Command.make(
             "This organization's env values are still sealed under the credentials vault (no env cutover) — a credentials-vault grant already covers env; nothing to do.",
         });
       }
-      const outcome = yield* grantRobotEnvAccess(api, robot.userEncryptionKeyId);
+      const outcome = yield* grantRobotEnvVault(api, robot.userEncryptionKeyId);
       yield* printHuman(
         outcome === "granted"
           ? `✓ Granted env-vault access to ${robot.name} — it decrypts env vars non-interactively.`
