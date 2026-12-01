@@ -203,6 +203,36 @@ describe("bundle route — patch failures fall back to the full bundle", () => {
     expect(analytics.points[0]?.blobs?.[7]).toBe("missing");
   });
 
+  // The CLI downloads earlier bundles at publish time to compute patches. That
+  // is not a device: counting it inflated Full Bundle downloads and bytes on
+  // every publish and dragged the patch rate down.
+  it("serves the CLI's patch-base fetch without counting it as a delivery", async () => {
+    const analytics = recordingDataset();
+    const response = await fetchBundle({
+      path,
+      headers: { "better-update-fetch-purpose": "patch-base" },
+      overrides: { DELIVERY_ANALYTICS: analytics.dataset },
+    });
+
+    expect(response.status).toBe(200);
+    await expect(bytesOf(response)).resolves.toStrictEqual(FULL_BUNDLE_BYTES);
+    expect(analytics.points).toStrictEqual([]);
+  });
+
+  it("still counts a plain full-bundle download", async () => {
+    const analytics = recordingDataset();
+    const response = await fetchBundle({
+      path,
+      headers: {},
+      overrides: { DELIVERY_ANALYTICS: analytics.dataset },
+    });
+
+    expect(response.status).toBe(200);
+    await response.arrayBuffer();
+    expect(analytics.points).toHaveLength(1);
+    expect(analytics.points[0]?.blobs?.[3]).toBe("full");
+  });
+
   // Workers Cache honours Vary, so a full bundle answered to a patch-capable
   // request is stored under that request's (a-im, current, embedded) variant —
   // public, immutable, for a year, across deploys. Every later device on the

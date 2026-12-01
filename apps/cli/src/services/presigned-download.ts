@@ -19,6 +19,8 @@ export interface DownloadToFileInput {
    * can never poison a patch. Launch bundles are always application/javascript.
    */
   readonly expectedLaunchAssetHash: string;
+  /** Extra request headers (the patch-base marker, see PATCH_BASE_FETCH_HEADER). */
+  readonly headers?: Readonly<Record<string, string>>;
 }
 
 /** Launch bundles are always served as application/javascript (see expo-export). */
@@ -47,10 +49,10 @@ export const PresignedDownloadClientLive = Layer.effect(
     const fileSystem = yield* FileSystem.FileSystem;
 
     return {
-      downloadToFile: ({ url, outPath, expectedLaunchAssetHash }: DownloadToFileInput) =>
+      downloadToFile: ({ url, outPath, expectedLaunchAssetHash, headers }: DownloadToFileInput) =>
         Effect.gen(function* () {
           const response = yield* client
-            .execute(HttpClientRequest.get(url))
+            .execute(HttpClientRequest.get(url, headers === undefined ? undefined : { headers }))
             .pipe(
               Effect.mapError(
                 (cause) =>

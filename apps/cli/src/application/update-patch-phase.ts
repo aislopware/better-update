@@ -1,6 +1,10 @@
 import path from "node:path";
 
-import { launchBundleUrl } from "@better-update/expo-protocol";
+import {
+  launchBundleUrl,
+  PATCH_BASE_FETCH_HEADER,
+  PATCH_BASE_FETCH_PURPOSE,
+} from "@better-update/expo-protocol";
 import { FileSystem, Effect } from "effect";
 
 import { formatCause } from "../lib/format-error";
@@ -173,10 +177,12 @@ export const runPatchPhase = (
             hash: base.launchAssetHash,
           });
 
+          // Marked so the server does not count it as a device download.
           yield* downloader.downloadToFile({
             url: baseUrl,
             outPath: basePath,
             expectedLaunchAssetHash: base.launchAssetHash,
+            headers: { [PATCH_BASE_FETCH_HEADER]: PATCH_BASE_FETCH_PURPOSE },
           });
 
           yield* bsdiff.diff({

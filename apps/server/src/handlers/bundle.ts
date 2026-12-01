@@ -6,6 +6,7 @@ import { trackDelivery } from "../cloudflare/delivery-runtime";
 import { bundleCacheTags } from "../domain/cache-tags";
 import {
   fullBundleCachePolicy,
+  isPatchBaseFetch,
   parsePatchRequest,
   patchResponseHeaders,
 } from "../protocol/patch-negotiation";
@@ -190,7 +191,10 @@ export const handleBundleRequest = async (
   // analytics or Logpush filtered on this path + `CacheCacheStatus`, or giving
   // up the front cache for an in-Worker Cache API lookup (pays an invocation
   // per download).
-  trackDelivery({ env, projectId, updateId, request: patchRequest, resolution, startTime });
+  // The CLI's publish-time base fetch (for bsdiff) is not a device download.
+  if (!isPatchBaseFetch(request.headers)) {
+    trackDelivery({ env, projectId, updateId, request: patchRequest, resolution, startTime });
+  }
   // Opt-in 226 emission, gated by the EMIT_HTTP_226 var (Cloudflare vars are
   // strings). Default "false"/absent -> 200 for patches. Only affects the
   // status line; the patch headers + body are identical to the 200 path.

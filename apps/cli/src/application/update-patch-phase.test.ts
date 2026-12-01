@@ -198,6 +198,8 @@ describe(runPatchPhase, () => {
     const [download] = recorder.downloads;
     expect(download?.expectedLaunchAssetHash).toBe("hash-b1");
     expect(download?.url).toBe(`${SERVER}/manifest/proj_1/bundle/b1/hash-b1`);
+    // Marked so the server leaves it out of device download analytics.
+    expect(download?.headers).toStrictEqual({ "better-update-fetch-purpose": "patch-base" });
   });
 
   it("a failed base is swallowed (best-effort) and does not fail the publish", async () => {

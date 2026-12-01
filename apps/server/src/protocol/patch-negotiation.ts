@@ -15,6 +15,8 @@
 // (HTTP header names are case-insensitive and the Headers API lowercases them),
 // and update ids are lowercased to match the lowercased uuids the client sends.
 
+import { PATCH_BASE_FETCH_HEADER, PATCH_BASE_FETCH_PURPOSE } from "@better-update/expo-protocol";
+
 import { toOptional } from "../lib/nullable";
 
 // patchR2Key + isValidPatchKey are PURE and shared with the CLI (which builds
@@ -79,6 +81,14 @@ export const parsePatchRequest = (headers: Headers): PatchRequest => ({
   runtimeVersion: toOptional(headers.get("expo-runtime-version")),
   platform: parsePlatform(headers.get("expo-platform")),
 });
+
+/**
+ * Whether the request is the CLI fetching a patch base at publish time
+ * (PATCH_BASE_FETCH_HEADER), not a device downloading an update. Served the
+ * same; only delivery analytics leaves it out.
+ */
+export const isPatchBaseFetch = (headers: Headers): boolean =>
+  headers.get(PATCH_BASE_FETCH_HEADER)?.trim().toLowerCase() === PATCH_BASE_FETCH_PURPOSE;
 
 /**
  * Patch-base candidates for a target update id: ONLY the device's

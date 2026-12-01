@@ -103,6 +103,14 @@ export const launchBundleUrl = (params: {
 }): string =>
   `${params.serverBaseUrl}/manifest/${params.projectId}/bundle/${params.updateId}/${params.hash}`;
 
+/**
+ * Header the CLI sends when it fetches a base bundle from {@link launchBundleUrl}
+ * to compute bsdiff patches at publish time. The bundle route serves it like any
+ * download but leaves it out of delivery analytics: it is not a device.
+ */
+export const PATCH_BASE_FETCH_HEADER = "better-update-fetch-purpose";
+export const PATCH_BASE_FETCH_PURPOSE = "patch-base";
+
 // -- Shared manifest render (byte-identical for CLI signer + server serve) ----
 
 /**

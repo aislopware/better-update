@@ -1,6 +1,7 @@
 import {
   fullBundleCachePolicy,
   isFullBundleSharedCacheable,
+  isPatchBaseFetch,
   isValidPatchKey,
   parsePatchRequest,
   patchR2Key,
@@ -255,5 +256,21 @@ describe(validateAssetRuntime, () => {
     expect(
       validateAssetRuntime({ headerRuntimeVersion: "2.0.0", updateRuntimeVersion: "1.0.0" }),
     ).toBe(false);
+  });
+});
+
+describe(isPatchBaseFetch, () => {
+  it("recognises the CLI's patch-base marker, case-insensitively", () => {
+    expect(isPatchBaseFetch(new Headers({ "better-update-fetch-purpose": "patch-base" }))).toBe(
+      true,
+    );
+    expect(isPatchBaseFetch(new Headers({ "Better-Update-Fetch-Purpose": " Patch-Base " }))).toBe(
+      true,
+    );
+  });
+
+  it("treats anything else as a device download", () => {
+    expect(isPatchBaseFetch(new Headers())).toBe(false);
+    expect(isPatchBaseFetch(new Headers({ "better-update-fetch-purpose": "other" }))).toBe(false);
   });
 });
