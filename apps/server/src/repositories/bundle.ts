@@ -2,8 +2,9 @@ import { Context, Effect, Layer } from "effect";
 
 import { cloudflareEnv } from "../cloudflare/context";
 import { r2Checksums, r2ListCursor } from "../cloudflare/r2-accessors";
+import { r2FallibleRead, r2Operation } from "../cloudflare/r2-live";
 import { toDbNull } from "../lib/nullable";
-import { r2FallibleRead, r2Operation, toChecksumSha256Base64 } from "../lib/r2-helpers";
+import { toChecksumSha256Base64 } from "../lib/r2-helpers";
 
 import type { StoredBlob } from "../cloudflare/asset-storage";
 import type { R2ReadError } from "../lib/r2-helpers";

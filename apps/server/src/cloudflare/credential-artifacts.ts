@@ -1,8 +1,8 @@
 import { Context, Effect, Layer } from "effect";
 
 import { NotFound } from "../errors";
-import { r2Operation } from "../lib/r2-helpers";
 import { cloudflareEnv } from "./context";
+import { r2Operation } from "./r2-live";
 
 export interface CredentialArtifactsService {
   readonly get: (r2Key: string, label: string) => Effect.Effect<Uint8Array, NotFound>;

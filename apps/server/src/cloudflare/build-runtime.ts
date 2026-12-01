@@ -2,9 +2,10 @@ import { Context, Effect, Layer, Stream } from "effect";
 
 import { sliceReadChunk } from "../lib/http-range";
 import { toDbNull } from "../lib/nullable";
-import { r2Operation, toChecksumSha256Base64 } from "../lib/r2-helpers";
+import { toChecksumSha256Base64 } from "../lib/r2-helpers";
 import { cloudflareEnv } from "./context";
 import { r2Checksums, r2ListCursor } from "./r2-accessors";
+import { r2Operation } from "./r2-live";
 import { generateDownloadUrl, generateUploadUrl } from "./signed-url";
 
 import type { ByteRange, ObjectRead } from "../lib/http-range";

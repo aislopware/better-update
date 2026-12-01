@@ -1,7 +1,7 @@
 import { Context, Effect, Layer } from "effect";
 
 import { cloudflareEnv } from "../cloudflare/context";
-import { r2Operation } from "../lib/r2-helpers";
+import { r2Operation } from "../cloudflare/r2-live";
 
 // -- Port ------------------------------------------------------------------
 

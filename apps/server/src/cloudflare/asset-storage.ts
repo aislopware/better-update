@@ -1,9 +1,10 @@
 import { Context, Effect, Layer } from "effect";
 
 import { toDbNull } from "../lib/nullable";
-import { r2Operation, toChecksumSha256Base64 } from "../lib/r2-helpers";
+import { toChecksumSha256Base64 } from "../lib/r2-helpers";
 import { cloudflareEnv } from "./context";
 import { r2Checksums, r2ListCursor } from "./r2-accessors";
+import { r2Operation } from "./r2-live";
 import { generateUploadUrl } from "./signed-url";
 
 export interface StoredBlob {

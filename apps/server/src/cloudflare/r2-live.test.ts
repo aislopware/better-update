@@ -2,7 +2,8 @@ import { it } from "@effect/vitest";
 import { Effect, Fiber } from "effect";
 import { TestClock } from "effect/testing";
 
-import { R2ReadError, r2FallibleRead } from "./r2-helpers";
+import { R2ReadError } from "../lib/r2-helpers";
+import { r2FallibleRead } from "./r2-live";
 
 // r2FallibleRead backs reads that have a fallback (a bsdiff patch, with the full
 // bundle behind it). Its budget is what decides how long a device waits before
