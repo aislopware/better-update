@@ -338,7 +338,7 @@ export const runUpdatePublish = (
       const results = yield* publishPlatformsInOrder({
         platforms,
         groupId,
-        publishOne: (platform) =>
+        publishOne: (platform, markLive) =>
           publishPlatform({
             projectRoot,
             exportDir: sharedExportDir ?? path.join(tempDir, `export-${platform}`),
@@ -368,6 +368,7 @@ export const runUpdatePublish = (
             // builds path); branch/message derivation already consumed gitCtx
             // via resolveBranchAndMessage.
             gitContext: gitCtx,
+            onCreated: markLive,
           }),
       });
 

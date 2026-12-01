@@ -209,6 +209,11 @@ export interface PublishPlatformParams {
    * project root is not a git repo / detached HEAD with no commits.
    */
   readonly gitContext: GitContext;
+  /**
+   * Called the moment the update row exists (it is live from then on), before
+   * the best-effort post-create phases, so a later failure still reports it.
+   */
+  readonly onCreated: (updateId: string) => Effect.Effect<void>;
 }
 
 export const publishPlatform = (
@@ -429,6 +434,7 @@ export const publishPlatform = (
             }),
         ),
       );
+    yield* params.onCreated(update.id);
 
     const launchAsset = preparedAssets.find((asset) => asset.isLaunch);
     // Both post-create phases are best-effort: the sourcemap is a debugging

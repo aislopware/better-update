@@ -1,16 +1,12 @@
-import { Cause, Effect } from "effect";
+import type { Effect } from "effect";
 
 import { PartialCompletionError } from "../lib/exit-codes";
 import { formatCause } from "../lib/format-error";
+import { runInOrder } from "../lib/run-in-order";
 
 import type { Platform } from "../lib/build-profile";
 
-interface PublishedPlatform {
-  readonly platform: Platform;
-  readonly updateId: string;
-}
-
-/** An update that went live before a later platform of the same publish failed. */
+/** An update that went live before the publish stopped. */
 export interface PublishedUpdateRef {
   readonly platform: Platform;
   readonly updateId: string;
@@ -23,33 +19,33 @@ export interface PartialPublishData {
   readonly failedPlatform: Platform;
 }
 
+const liveLines = (groupId: string, published: readonly PublishedUpdateRef[]) => [
+  `These updates of group ${groupId} were already published (they are live):`,
+  ...published.map((entry) => `  ${entry.platform}: ${entry.updateId}`),
+];
+
 /**
- * Wrap the failure (a tagged error or a defect) of a publish in which earlier
- * platforms already went live. Each platform's update is served as soon as it
- * is created, so those updates stay live: the boundary reports the original
- * tag and exit code, lists them after the human message, and carries them in
- * the envelope's `data.published`.
+ * Wrap the failure (a tagged error or a defect) of a publish after one or more
+ * updates were created. Each update is served as soon as it is created, so
+ * those stay live: the boundary reports the original tag and exit code, lists
+ * them after the human message, and carries them in `data.published`.
  */
 export const partialPublishError = (params: {
   readonly groupId: string;
-  readonly published: readonly PublishedPlatform[];
+  readonly published: readonly PublishedUpdateRef[];
   readonly failedPlatform: Platform;
   readonly failure: unknown;
 }): PartialCompletionError => {
   const detail = [
-    `Publishing ${params.failedPlatform} failed after these updates of group ${params.groupId} were already published (they are live):`,
-    ...params.published.map((entry) => `  ${entry.platform}: ${entry.updateId}`),
-    `Re-run with --platform ${params.failedPlatform} to publish the rest (as a new group), or revert the live update(s).`,
+    `Publishing ${params.failedPlatform} failed.`,
+    ...liveLines(params.groupId, params.published),
+    `Re-run with --platform for the platforms not listed to publish the rest (as a new group), or revert the live update(s).`,
   ].join("\n");
   return new PartialCompletionError({
     message: `${formatCause(params.failure)}\n${detail}`,
     failure: params.failure,
     data: {
-      published: params.published.map((entry) => ({
-        platform: entry.platform,
-        updateId: entry.updateId,
-        groupId: params.groupId,
-      })),
+      published: params.published,
       failedPlatform: params.failedPlatform,
     } satisfies PartialPublishData,
     detail,
@@ -57,33 +53,31 @@ export const partialPublishError = (params: {
 };
 
 /**
- * Publish each platform in order, stopping at the first failure. A failure (or
- * defect) on the first platform passes through untouched: nothing is live. One
- * after a platform succeeded becomes {@link partialPublishError} around the
- * original failure. Interruption always passes through.
+ * Publish each platform in order. `publishOne` calls `markLive(updateId)` as
+ * soon as the platform's update row exists, so a failure in a later phase of
+ * the same platform (sourcemap, patches) or of a later platform reports it
+ * (see `runInOrder`).
  */
-export const publishPlatformsInOrder = <Result extends PublishedPlatform, Err, Req>(params: {
+export const publishPlatformsInOrder = <Result, Err, Req>(params: {
   readonly platforms: readonly Platform[];
   readonly groupId: string;
-  readonly publishOne: (platform: Platform) => Effect.Effect<Result, Err, Req>;
+  readonly publishOne: (
+    platform: Platform,
+    markLive: (updateId: string) => Effect.Effect<void>,
+  ) => Effect.Effect<Result, Err, Req>;
 }): Effect.Effect<readonly Result[], Err | PartialCompletionError, Req> =>
-  Effect.reduce(
-    params.platforms,
-    (): readonly Result[] => [],
-    (published, platform) =>
-      params.publishOne(platform).pipe(
-        Effect.map((result): readonly Result[] => [...published, result]),
-        Effect.catchCause((cause): Effect.Effect<never, Err | PartialCompletionError> =>
-          published.length === 0 || Cause.hasInterruptsOnly(cause)
-            ? Effect.failCause(cause)
-            : Effect.fail(
-                partialPublishError({
-                  groupId: params.groupId,
-                  published,
-                  failedPlatform: platform,
-                  failure: Cause.squash(cause),
-                }),
-              ),
-        ),
+  runInOrder({
+    items: params.platforms,
+    runOne: (platform, markLive: (live: PublishedUpdateRef) => Effect.Effect<void>) =>
+      params.publishOne(platform, (updateId) =>
+        markLive({ platform, updateId, groupId: params.groupId }),
       ),
-  );
+    onPartial: ({ live, failedItem, error }) =>
+      partialPublishError({
+        groupId: params.groupId,
+        published: live,
+        failedPlatform: failedItem,
+        failure: error,
+      }),
+    describeLive: (live) => ["Publish interrupted.", ...liveLines(params.groupId, live)].join("\n"),
+  });
