@@ -87,8 +87,8 @@ const routeRequest = async (
 ): Promise<Response> => {
   const url = new URL(request.url);
   // One D1 session per request, anchored at the bookmark the client last saw,
-  // so management-API reads can be served by replicas while staying consistent
-  // with this client's own prior writes.
+  // else at the primary (makeD1Session): no client echoes the bookmark today,
+  // and a CLI publish is several requests, each reading what the last wrote.
   const session = makeD1Session(env, readD1Bookmark(request));
   const requestContext = makeCloudflareRequestContext(env, ctx, request, session);
 

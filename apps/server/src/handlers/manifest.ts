@@ -2,7 +2,7 @@ import { Effect, Match } from "effect";
 
 import type { BadRequest, NotFound } from "@better-update/api";
 
-import { provideCloudflareRequestContext } from "../cloudflare/context";
+import { makeReplicaD1Session, provideCloudflareRequestContext } from "../cloudflare/context";
 import { manifestRuntime } from "../cloudflare/manifest-runtime";
 import { matchesFilters, skipFailedUpdates } from "../domain/manifest-filters";
 import { deriveScopeKey } from "../domain/scope-key";
@@ -14,9 +14,13 @@ import { resolveUpdateRollout } from "../domain/update-rollout";
 import { parseProtocolHeaders } from "../protocol/headers";
 import { parseManifestFiltersJson } from "../protocol/sfv";
 import { ManifestRepo } from "../repositories/manifest";
-import { ProjectProtocolMetadataRepo } from "../repositories/project-protocol-metadata";
 import { resolveBranchId } from "./branch-resolution";
-import { buildCacheKey, matchCachedResponse, storeCachedResponse } from "./manifest-cache";
+import {
+  buildCacheKey,
+  matchCachedResponse,
+  storeCachedResponse,
+  storeNoUpdate,
+} from "./manifest-cache";
 import { respond, responseTypeFor } from "./manifest-helpers";
 import { ManifestServicesLive } from "./manifest-layer";
 import {
@@ -39,6 +43,7 @@ import type { CryptoService } from "../domain/crypto-service";
 import type { Platform } from "../models";
 import type { ProtocolHeaders } from "../protocol/headers";
 import type { ChannelRow, UpdateRow } from "../repositories/manifest";
+import type { ProjectProtocolMetadataRepo } from "../repositories/project-protocol-metadata";
 import type { ManifestFilters, TrackManifestResponse } from "./manifest-helpers";
 import type { ManifestCacheStorage } from "./manifest-layer";
 
@@ -146,7 +151,9 @@ const handleCacheMiss = (params: {
     });
 
     // EXISTING guard: nothing for this (branch, platform, runtime) at all.
+    // Cached, so the next poll skips this query (see storeNoUpdate).
     if (candidates.length === 0) {
+      yield* storeNoUpdate(cacheKey);
       return trackNoUpdate(resolvedBranchId, track);
     }
 
@@ -264,6 +271,9 @@ const serveCachedOrFresh = (params: {
     // server-side too on this fall-through path.
     const cachedIsFailed = cached !== null && ph.recentFailedUpdateIds.includes(cached.updateId);
     if (cached && !cachedIsFailed) {
+      if (cached.responseType === "no_update") {
+        return trackNoUpdate(resolvedBranchId, track);
+      }
       if (ph.currentUpdateId && cached.updateId === ph.currentUpdateId) {
         track(resolvedBranchId, "", "no_update");
         return noContent();
@@ -323,25 +333,26 @@ const serveRequest = (
       );
     }
 
-    const repo = yield* ManifestRepo;
-    const channel = yield* repo.resolveChannel({ projectId, channelName: ph.channelName });
-    const track = runtime.createTracker({ projectId, ph, startTime });
-
     // scopeKey is derived server-side, never read from a request header. Fall
     // back to the PUBLIC_API_URL origin for legacy rows whose scope_key is NULL
     // (see migration 0051) — derivation is total so this never throws.
-    const scopeKey =
-      channel.scope_key ??
-      deriveScopeKey({ updateUrl: `${runtime.serverBaseUrl}/manifest/${projectId}` });
-
-    // Load the per-(project, scopeKey) manifest-filters ONCE here: they are both
-    // EMITTED on the response (respond) and applied server-side to candidate
-    // selection (handleCacheMiss). undefined => no row / no scalar keys => no
-    // header emitted + permissive matchesFilters (the safe default). The read is
-    // a single D1 hit on the cache-miss-or-hit path either way.
-    const metadataRepo = yield* ProjectProtocolMetadataRepo;
-    const metadataRow = yield* metadataRepo.get({ projectId, scopeKey });
-    const filters = parseManifestFiltersJson(metadataRow?.manifest_filters_json);
+    const fallbackScopeKey = deriveScopeKey({
+      updateUrl: `${runtime.serverBaseUrl}/manifest/${projectId}`,
+    });
+    // The channel AND the per-(project, scopeKey) manifest filters in one D1
+    // round trip, the only one a cache hit makes. The filters are both EMITTED
+    // on the response (respond) and applied to candidate selection
+    // (handleCacheMiss). undefined => no row / no scalar keys => no header +
+    // permissive matchesFilters (the safe default).
+    const repo = yield* ManifestRepo;
+    const channel = yield* repo.resolveChannel({
+      projectId,
+      channelName: ph.channelName,
+      fallbackScopeKey,
+    });
+    const track = runtime.createTracker({ projectId, ph, startTime });
+    const scopeKey = channel.scope_key ?? fallbackScopeKey;
+    const filters = parseManifestFiltersJson(channel.manifest_filters_json);
 
     if (channel.is_paused === 1) {
       return yield* respond(trackNoUpdate(channel.branch_id, track), ph, {
@@ -371,7 +382,24 @@ const toManifestErrorResponse = Match.type<BadRequest | NotFound>().pipe(
   Match.exhaustive,
 );
 
-const serve = (
+/**
+ * How long a manifest request may take before the server gives up with a 503.
+ * expo-updates holds the app's launch for up to `fallbackToCacheTimeout`
+ * waiting on this response and launches what it has the moment the request
+ * fails, so a slow D1 must fail fast rather than spend the device's budget.
+ * Generous next to a normal request (one D1 round trip on a cache hit, a few
+ * on a miss), short next to the 10 s+ a hung query would otherwise cost.
+ */
+export const MANIFEST_DEADLINE_MS = 3000;
+
+const timedOut = () =>
+  Effect.logWarning(
+    `Manifest request exceeded ${String(MANIFEST_DEADLINE_MS)} ms; answering 503`,
+  ).pipe(
+    Effect.as(jsonError(503, "SERVICE_UNAVAILABLE", "Manifest lookup timed out; retry later")),
+  );
+
+export const serve = (
   request: Request,
   projectId: string,
 ): Effect.Effect<
@@ -382,7 +410,7 @@ const serve = (
   Effect.match(serveRequest(request, projectId), {
     onFailure: toManifestErrorResponse,
     onSuccess: (response) => response,
-  });
+  }).pipe(Effect.timeoutOrElse({ duration: MANIFEST_DEADLINE_MS, orElse: timedOut }));
 
 export const serveManifest = async (
   request: Request,
@@ -396,5 +424,7 @@ export const serveManifest = async (
       env,
       ctx,
       request,
+      // Replica lag only delays a new update: the device keeps what it runs.
+      makeReplicaD1Session(env),
     ),
   );

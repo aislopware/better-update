@@ -125,6 +125,14 @@ const insertUpdateAsset = async (params: {
 const PROJECT_ID = "proj-mf";
 const BRANCH_ID = "branch-mf";
 const SCOPE_KEY = "scope-mf";
+const LEGACY_PROJECT_ID = "proj-mf-legacy";
+
+const insertManifestFilters = async (projectId: string, scopeKey: string, filtersJson: string) =>
+  env.DB.prepare(
+    `INSERT INTO "project_protocol_metadata" ("project_id", "scope_key", "manifest_filters_json") VALUES (?, ?, ?)`,
+  )
+    .bind(projectId, scopeKey, filtersJson)
+    .run();
 
 beforeAll(async () => {
   await insertOrg("org-mf");
@@ -138,6 +146,25 @@ beforeAll(async () => {
     cacheVersion: 7,
     isPaused: true,
   });
+  // Filters for the project's own scope key, plus a decoy under another key.
+  await insertManifestFilters(PROJECT_ID, SCOPE_KEY, '{"brand":"one"}');
+  await insertManifestFilters(PROJECT_ID, "https://fallback.example.com", '{"brand":"decoy"}');
+  // A legacy project (NULL scope_key) whose filters live under the fallback key.
+  await insertProject(LEGACY_PROJECT_ID, "org-mf", null);
+  await insertBranch("branch-mf-legacy", LEGACY_PROJECT_ID, "main");
+  await insertChannel({
+    id: "chan-mf-legacy",
+    projectId: LEGACY_PROJECT_ID,
+    name: "production",
+    branchId: "branch-mf-legacy",
+    cacheVersion: 1,
+    isPaused: false,
+  });
+  await insertManifestFilters(
+    LEGACY_PROJECT_ID,
+    "https://fallback.example.com",
+    '{"brand":"legacy"}',
+  );
 
   // iOS / 1.0.0: two fully-rolled-out plus a newer partial (50%) rollout.
   await insertUpdate({
@@ -215,7 +242,11 @@ describe("ManifestRepo — D1 integration (Kysely + session)", () => {
     const channel = await run(
       Effect.gen(function* () {
         const repo = yield* ManifestRepo;
-        return yield* repo.resolveChannel({ projectId: PROJECT_ID, channelName: "production" });
+        return yield* repo.resolveChannel({
+          projectId: PROJECT_ID,
+          channelName: "production",
+          fallbackScopeKey: "https://fallback.example.com",
+        });
       }),
     );
 
@@ -225,14 +256,48 @@ describe("ManifestRepo — D1 integration (Kysely + session)", () => {
       cache_version: 7,
       is_paused: 1,
       scope_key: SCOPE_KEY,
+      manifest_filters_json: '{"brand":"one"}',
     });
+  });
+
+  it("resolveChannel reads the filters stored for the fallback scope key of a legacy project", async () => {
+    const channel = await run(
+      Effect.gen(function* () {
+        const repo = yield* ManifestRepo;
+        return yield* repo.resolveChannel({
+          projectId: LEGACY_PROJECT_ID,
+          channelName: "production",
+          fallbackScopeKey: "https://fallback.example.com",
+        });
+      }),
+    );
+    expect(channel.scope_key).toBeNull();
+    expect(channel.manifest_filters_json).toBe('{"brand":"legacy"}');
+  });
+
+  it("resolveChannel leaves the filters null without a metadata row for its scope key", async () => {
+    const channel = await run(
+      Effect.gen(function* () {
+        const repo = yield* ManifestRepo;
+        return yield* repo.resolveChannel({
+          projectId: LEGACY_PROJECT_ID,
+          channelName: "production",
+          fallbackScopeKey: "https://other.example.com",
+        });
+      }),
+    );
+    expect(channel.manifest_filters_json).toBeNull();
   });
 
   it("resolveChannel fails with NotFound when the channel is absent", async () => {
     const result = await runResult(
       Effect.gen(function* () {
         const repo = yield* ManifestRepo;
-        return yield* repo.resolveChannel({ projectId: PROJECT_ID, channelName: "ghost" });
+        return yield* repo.resolveChannel({
+          projectId: PROJECT_ID,
+          channelName: "ghost",
+          fallbackScopeKey: "https://fallback.example.com",
+        });
       }),
     );
 

@@ -16,6 +16,9 @@ export interface ChannelRow {
   // Joined from the owning project; NULL for legacy rows that predate the
   // scope_key backfill. The handler falls back to the PUBLIC_API_URL origin.
   scope_key: string | null;
+  // The project's stored expo-manifest-filters for the effective scope key
+  // (project_protocol_metadata), read in the same query; NULL without a row.
+  manifest_filters_json: string | null;
 }
 
 export interface UpdateRow {
@@ -53,9 +56,16 @@ export interface AssetRow {
 // -- Port --------------------------------------------------------------------
 
 export interface ManifestRepository {
+  /**
+   * The channel, its project's scope key and the manifest filters stored for
+   * that scope key, in ONE round trip: every manifest request starts here, and
+   * the cache lookup needs all three. `fallbackScopeKey` stands in for a NULL
+   * `projects.scope_key` (legacy rows), as the handler does.
+   */
   readonly resolveChannel: (params: {
     readonly projectId: string;
     readonly channelName: string;
+    readonly fallbackScopeKey: string;
   }) => Effect.Effect<ChannelRow, NotFound>;
 
   readonly resolveUpdates: (params: {
@@ -119,12 +129,24 @@ export const ManifestRepoLive = Layer.succeed(ManifestRepo, {
         db
           .selectFrom("channels as c")
           .innerJoin("projects as p", "p.id", "c.project_id")
+          .leftJoin("project_protocol_metadata as m", (join) =>
+            join
+              .onRef("m.project_id", "=", "c.project_id")
+              .on((eb) =>
+                eb(
+                  "m.scope_key",
+                  "=",
+                  eb.fn.coalesce("p.scope_key", eb.val(params.fallbackScopeKey)),
+                ),
+              ),
+          )
           .select([
             "c.branch_id",
             "c.branch_mapping_json",
             "c.cache_version",
             "c.is_paused",
             "p.scope_key",
+            "m.manifest_filters_json",
           ])
           .where("c.project_id", "=", params.projectId)
           .where("c.name", "=", params.channelName)

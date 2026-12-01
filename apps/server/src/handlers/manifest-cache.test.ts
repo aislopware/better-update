@@ -48,3 +48,27 @@ describe(buildCacheKey, () => {
     expect(newKey).not.toBe(oldShape);
   });
 });
+
+describe("buildCacheKey header-sourced segments", () => {
+  it("encodes the channel name and runtime version so neither can shift the other", () => {
+    const slashInChannel = buildCacheKey({
+      ...baseParams,
+      channelName: "a/b",
+      runtimeVersion: "c",
+    });
+    const slashInRuntime = buildCacheKey({
+      ...baseParams,
+      channelName: "a",
+      runtimeVersion: "b/c",
+    });
+    expect(slashInChannel).not.toBe(slashInRuntime);
+    expect(slashInChannel).toContain("/a%2Fb/ios/c/");
+  });
+
+  it("keeps query and fragment characters inside their segment", () => {
+    const key = buildCacheKey({ ...baseParams, runtimeVersion: "1.0?x#y" });
+    expect(new URL(key).search).toBe("");
+    expect(new URL(key).hash).toBe("");
+    expect(key).toContain("/1.0%3Fx%23y/");
+  });
+});

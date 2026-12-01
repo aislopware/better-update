@@ -37,7 +37,10 @@ export const buildCacheKey = (params: {
   // segment, not spill into extra path parts. Including scopeKey in the key
   // tenant-isolates the cached manifest + protocol metadata along the origin
   // axis (custom domains / re-pointed update URLs), not just the project axis.
-  `https://cache.internal/_cache/v${params.cacheVersion}/scope/${encodeURIComponent(params.scopeKey)}/manifest/${params.projectId}/${params.channelName}/${params.platform}/${params.runtimeVersion}/${params.resolvedBranchId}/${params.multipart ? "mp" : "json"}/${params.expectSignature ? "sig" : "nosig"}`;
+  // The channel name and runtime version come from request headers, so they are
+  // encoded too: a `/`, `?` or `#` in either must not move the other segments
+  // (`a/b` + `c` and `a` + `b/c` would otherwise share a key).
+  `https://cache.internal/_cache/v${params.cacheVersion}/scope/${encodeURIComponent(params.scopeKey)}/manifest/${params.projectId}/${encodeURIComponent(params.channelName)}/${params.platform}/${encodeURIComponent(params.runtimeVersion)}/${params.resolvedBranchId}/${params.multipart ? "mp" : "json"}/${params.expectSignature ? "sig" : "nosig"}`;
 
 const toCacheEntry = (response: Response, meta: CacheMeta) => {
   const headers = new Headers(response.headers);
@@ -65,20 +68,36 @@ export const matchCachedResponse = (
       return null;
     }
 
+    const cachedResponseType = cached.headers.get("x-cache-response-type");
+    const responseType = isResponseType(cachedResponseType) ? cachedResponseType : "manifest";
+    // A "nothing published" entry carries no update id; every other entry must.
+    if (responseType === "no_update") {
+      return { response: fromCacheEntry(cached), updateId: "", responseType };
+    }
     const cachedUpdateId = cached.headers.get("x-cache-update-id");
     if (cachedUpdateId === null || cachedUpdateId.length === 0) {
       return null;
     }
-    const cachedResponseType = cached.headers.get("x-cache-response-type");
-    return {
-      response: fromCacheEntry(cached),
-      updateId: cachedUpdateId,
-      responseType: isResponseType(cachedResponseType) ? cachedResponseType : "manifest",
-    };
+    return { response: fromCacheEntry(cached), updateId: cachedUpdateId, responseType };
   });
 
 export const storeCachedResponse = (cacheKey: string, response: Response, meta: CacheMeta) =>
   Effect.gen(function* () {
     const storage = yield* ManifestCacheStorage;
     yield* storage.put(cacheKey, toCacheEntry(response, meta));
+  });
+
+/**
+ * Remember that nothing is published for this key's (branch, platform,
+ * runtime). Devices on a runtime with no OTA update poll as often as any
+ * other, and without this entry each poll re-queried D1 for candidates. A
+ * publish bumps the channel's `cache_version`, which is part of the key, so
+ * the entry can never hide a new update. Stored as a 200 sentinel (the Cache
+ * API's support for storing a 204 is not something to lean on); a hit is
+ * answered with a fresh 204.
+ */
+export const storeNoUpdate = (cacheKey: string) =>
+  storeCachedResponse(cacheKey, new Response(null, { status: 200 }), {
+    updateId: "",
+    responseType: "no_update",
   });

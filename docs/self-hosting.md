@@ -178,3 +178,12 @@ export BETTER_UPDATE_ASSET_CDN_URL=https://updates.example.com
   `.cloudflare/output/` and its binding types to `.cloudflare/types/` (both
   git-ignored). `bun run deploy` always runs `vite build` before
   `cf deploy --prebuilt`, so a changed id can never ship from a stale build.
+- **D1 read replication.** Safe to turn on (D1 > database > Settings, or
+  `PUT /accounts/{account_id}/d1/database/{database_id}` with
+  `{"read_replication":{"mode":"auto"}}`). Every request starts its D1 session
+  on the primary, so the CLI's multi-request flows and the publish coordinator
+  always read what was just written. Only the device routes (manifest, bundle)
+  start on the nearest replica: after a publish, rollback or delete a device
+  can see the previous state for as long as its replica lags, which D1 does not
+  bound (usually well under a second). A bundle lookup that misses on a replica
+  is retried on the primary, so a just-published update never 404s.
