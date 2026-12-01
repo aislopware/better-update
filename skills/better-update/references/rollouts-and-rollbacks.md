@@ -77,6 +77,16 @@ reject the rollback.
 better-update update rollback --branch production --platform ios --message "iOS-only revert"
 ```
 
+### Which runtime a rollback targets
+
+`rollback` targets the runtime the app config resolves for each platform, which is not always the
+runtime the last publish used (an unset `APP_VERSION`, a bumped `package.json`). Check the
+`Runtime Version` it prints. Pass `--runtime-version <v>` to target another one. When the branch has
+no update on the target runtime, the command warns and lists the runtimes the branch does serve
+(interactively it asks first): a directive there reaches no device running an update. To undo the
+latest update on whatever runtime it was published for, prefer `update revert --type embedded`,
+which takes the runtime from that update.
+
 Defaults to `--platform all`. `rollback` also takes `--environment <name>` (default `production`) and
 `--private-key-path <path>` to code-sign the rollback directive (mutually exclusive with the
 `--*-file` options). **`update roll-back-to-embedded`** is an EAS-parity alias with the same flags.
@@ -108,8 +118,9 @@ better-update update revert --branch production --type published --runtime-versi
 Under `nativeVersion` the runtime differs per platform (`5.1.9(12)` on iOS, `5.1.9(34)` on
 Android), so `--runtime-version` reverts only the platform it names; the other platform is left
 alone (the previous update is republished on its own rather than with its whole group). With
-`--type embedded` (and `update rollback`), one `--runtime-version` for platforms that resolve
-different runtimes is refused: add `--platform`.
+`update rollback`, one `--runtime-version` for platforms that resolve different runtimes is
+refused: add `--platform`. `update revert --type embedded` targets the runtime of each update it
+reverts, never the local config's.
 
 ### What `update revert` refuses, and partial reverts
 

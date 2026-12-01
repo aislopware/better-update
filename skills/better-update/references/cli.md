@@ -209,7 +209,7 @@ better-update update promote <updateId> --channel <name> [--manifest-body-file �
 better-update update republish (--group <id> | --update <id> | --branch <name> | --channel <name>) \
                                (--to-branch <id> | --to-channel <name>) \
                                [--platform <ios|android>] [--message <text>] [--rollout-percentage <1-100>] [--project-id <id>]
-better-update update rollback --branch <name> [--platform <ios|android|all>=all] [--message <text>] \
+better-update update rollback --branch <name> [--platform <ios|android|all>=all] [--runtime-version <v>] [--message <text>] \
                               [--environment <name>=production] [--commit-time <ISO>] \
                               [--directive-body-file …] [--signature-file …] [--certificate-chain-file …] [--private-key-path <path>]
 better-update update roll-back-to-embedded …                 # EAS-parity alias of `update rollback` (same flags)
@@ -246,11 +246,17 @@ better-update update insights <groupId> [--period <1d|7d|30d|90d>]   # traffic/a
   `--environment`'s env vars) must agree with the newest group's runtime; if it differs or cannot be
   read, the command refuses (exit 2) and asks for `--runtime-version`. A single-runtime branch never
   reads the config.
+- `--type embedded` picks the newest group exactly like `published` and publishes one
+  rollback-to-embedded directive per platform, on the runtime of the update being reverted, never
+  the runtime the local app config resolves (an unset `APP_VERSION` or a bumped `package.json` would
+  otherwise roll back the wrong runtime). A branch with no update to revert is refused.
 - `--runtime-version <v>` reverts the newest group that has an update on `<v>`, and only its updates
   on `<v>`: under `nativeVersion` (`5.1.9(12)` on iOS, `5.1.9(34)` on Android) it reverts one platform.
-  It also picks the runtime of a `--type embedded` directive; there, one value across platforms that
-  resolve different runtimes (or cannot be resolved) is refused: add `--platform`. The same applies
-  to `update rollback`.
+- `update rollback` / `roll-back-to-embedded` target the runtime the app config resolves per
+  platform, or `--runtime-version <v>` (one value across platforms that resolve different runtimes
+  is refused: add `--platform`). The human output and `--json` (`results[].runtimeVersion`) name the
+  runtime. When the branch has no update on a target runtime it warns, naming the runtimes it does
+  serve (`--json`: `warnings`); interactively it asks before publishing.
 - The previous updates are republished as their whole group when they are exactly that group;
   otherwise one by one (each becomes its own group), so no platform outside the revert is touched.
 - When the update before is a rollback directive (the server never republishes one), that platform
@@ -559,7 +565,9 @@ better-update analytics platforms [--period <1d|7d|30d|90d>]
 
 `downloads` reports what the bundle route actually served — patch vs full bundle, bytes,
 and patch hit-rate. That is a different (smaller) number than `updates`: a device already
-on the latest update checks in and downloads nothing.
+on the latest update checks in and downloads nothing. The base bundles `update publish`
+downloads to compute patches are not counted (CLI 0.91.3+ with server 0.72.2+; older CLIs
+added one full download per base on every publish).
 
 All five degrade rather than fail when the server cannot query Analytics Engine: they
 still exit `0`, and print `Analytics unavailable …` instead of the empty-table line. On a
