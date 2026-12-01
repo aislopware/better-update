@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.91.1](https://github.com/aislopware/better-update/compare/%40better-update%2Fcli%400.91.0...%40better-update%2Fcli%400.91.1) (2026-12-01)
+
+### Bug Fixes
+
+* **cli:** resolve a profile's missing environment the way EAS does ([e9c3d2d](https://github.com/aislopware/better-update/commit/e9c3d2dbd004354be76add72403199d12e28c71b))
+
 ## [0.91.0](https://github.com/aislopware/better-update/compare/%40better-update%2Fcli%400.90.0...%40better-update%2Fcli%400.91.0) (2026-12-01)
 
 ### Features
