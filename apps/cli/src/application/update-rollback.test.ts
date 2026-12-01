@@ -48,6 +48,7 @@ const setupProject = () => {
 interface Existing {
   readonly platform: "ios" | "android";
   readonly runtimeVersion: string;
+  readonly isRollback?: boolean;
 }
 
 // What branch "production" already serves; a rollback target outside it warns.
@@ -57,7 +58,10 @@ const SERVED: readonly Existing[] = [
   { platform: "ios", runtimeVersion: "1.9.0(11)" },
 ];
 
-const makeApi = (created: Record<string, unknown>[], served: readonly Existing[]): ApiClient =>
+const makeApi = (
+  created: Record<string, unknown>[],
+  served: readonly Existing[] | "fail",
+): ApiClient =>
   ({
     updates: {
       create: ({ payload }: { readonly payload: Record<string, unknown> }) =>
@@ -70,11 +74,21 @@ const makeApi = (created: Record<string, unknown>[], served: readonly Existing[]
       }: {
         readonly query: { readonly platform?: string; readonly runtimeVersion?: string };
       }) => {
-        const items = served.filter(
-          (update) =>
-            (query.platform === undefined || update.platform === query.platform) &&
-            (query.runtimeVersion === undefined || update.runtimeVersion === query.runtimeVersion),
-        );
+        if (served === "fail") {
+          return Effect.fail(new Error("list unavailable"));
+        }
+        const items = served
+          .filter(
+            (update) =>
+              (query.platform === undefined || update.platform === query.platform) &&
+              (query.runtimeVersion === undefined ||
+                update.runtimeVersion === query.runtimeVersion),
+          )
+          .map((update) => ({
+            platform: update.platform,
+            runtimeVersion: update.runtimeVersion,
+            isRollback: update.isRollback ?? false,
+          }));
         return Effect.succeed({ items, total: items.length, page: 1, limit: 100 });
       },
     },
@@ -128,7 +142,7 @@ const layers = (dir: string, api: ApiClient) =>
 const rollback = (
   options: Partial<Parameters<typeof runUpdateRollback>[0]>,
   onCreated?: (created: RollbackCreated) => Effect.Effect<void>,
-  served: readonly Existing[] = SERVED,
+  served: readonly Existing[] | "fail" = SERVED,
 ) => {
   const project = setupProject();
   const created: Record<string, unknown>[] = [];
@@ -222,6 +236,43 @@ describe(runUpdateRollback, () => {
       expect(result.warnings[0]).toContain("no ios update on runtime version 2.0.0(12)");
       expect(result.warnings[0]).toContain("2.1.0(13)");
       expect(result.warnings[0]).toContain("--runtime-version");
+    });
+  });
+
+  // A directive an earlier rollback put on this runtime reaches nobody new.
+  it.effect("a rollback directive on the target runtime does not count as an update", () => {
+    const { effect } = rollback({ platform: "ios" }, undefined, [
+      { platform: "ios", runtimeVersion: "2.0.0(12)", isRollback: true },
+      { platform: "ios", runtimeVersion: "2.1.0(13)" },
+    ]);
+    return Effect.gen(function* () {
+      const { warnings } = yield* effect;
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain("no ios update on runtime version 2.0.0(12)");
+      expect(warnings[0]).toContain("updates are on 2.1.0(13)");
+    });
+  });
+
+  it.effect("a platform the branch never served suggests --platform", () => {
+    const { effect, created } = rollback({}, undefined, [
+      { platform: "ios", runtimeVersion: "2.0.0(12)" },
+    ]);
+    return Effect.gen(function* () {
+      const { warnings } = yield* effect;
+      expect(created).toHaveLength(2);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain("has no android updates");
+      expect(warnings[0]).toContain("--platform");
+    });
+  });
+
+  it.effect("a failed check warns and still publishes the rollback", () => {
+    const { effect, created } = rollback({}, undefined, "fail");
+    return Effect.gen(function* () {
+      const { warnings } = yield* effect;
+      expect(created).toHaveLength(2);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain("could not check the branch's updates");
     });
   });
 

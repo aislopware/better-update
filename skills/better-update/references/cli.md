@@ -249,14 +249,17 @@ better-update update insights <groupId> [--period <1d|7d|30d|90d>]   # traffic/a
 - `--type embedded` picks the newest group exactly like `published` and publishes one
   rollback-to-embedded directive per platform, on the runtime of the update being reverted, never
   the runtime the local app config resolves (an unset `APP_VERSION` or a bumped `package.json` would
-  otherwise roll back the wrong runtime). A branch with no update to revert is refused.
+  otherwise roll back the wrong runtime). Existing rollback directives are skipped when picking that
+  update. A branch with no update to revert is refused. If it stops part way, it prints the
+  `update rollback --platform … --runtime-version …` command that finishes the rest.
 - `--runtime-version <v>` reverts the newest group that has an update on `<v>`, and only its updates
   on `<v>`: under `nativeVersion` (`5.1.9(12)` on iOS, `5.1.9(34)` on Android) it reverts one platform.
 - `update rollback` / `roll-back-to-embedded` target the runtime the app config resolves per
   platform, or `--runtime-version <v>` (one value across platforms that resolve different runtimes
   is refused: add `--platform`). The human output and `--json` (`results[].runtimeVersion`) name the
-  runtime. When the branch has no update on a target runtime it warns, naming the runtimes it does
-  serve (`--json`: `warnings`); interactively it asks before publishing.
+  runtime. When the branch has no update on a target runtime (a rollback directive there does not
+  count) it warns, naming the runtimes it does serve (`--json`: `warnings`); on a terminal it asks
+  before publishing. If the check itself fails it warns and publishes anyway.
 - The previous updates are republished as their whole group when they are exactly that group;
   otherwise one by one (each becomes its own group), so no platform outside the revert is touched.
 - When the update before is a rollback directive (the server never republishes one), that platform

@@ -17,7 +17,7 @@ import { UpdateCommandError } from "./helpers";
 import { executeRevert } from "./revert-execute";
 
 import type { ConfigRuntimeResolution } from "../../application/config-runtime-versions";
-import type { RevertPlan } from "../../lib/revert-target";
+import type { PlatformRuntimeVersions, RevertPlan } from "../../lib/revert-target";
 import type { ApiClient } from "../../services/api-client";
 import type { RollbackToEmbedded } from "./revert-execute";
 
@@ -31,6 +31,15 @@ const listBranchUpdates = (api: ApiClient, projectId: string, branchId: string) 
   drainPages((page) =>
     api.updates.list({ query: { projectId, branchId: [branchId], limit: 100, page } }),
   );
+
+const PLATFORMS = ["ios", "android"] as const;
+
+/** "ios runtime version 5.1.9, android runtime version 5.1.9": always names the platform. */
+const describeTargets = (targets: PlatformRuntimeVersions) =>
+  PLATFORMS.flatMap((platform) => {
+    const value = targets[platform];
+    return value === undefined ? [] : [`${platform} runtime version ${value}`];
+  }).join(", ");
 
 const mixedMessage = (plan: Extract<RevertPlan<Update>, { _tag: "Mixed" }>, subject: string) =>
   `${subject}: ${plan.withPrevious.join(", ")} has an earlier update on its runtime version but ${plan.withoutPrevious.join(", ")} does not. Revert them one at a time with --platform.`;
@@ -150,7 +159,12 @@ export const revertBranchToEmbedded = <Value, Err, R, ConfigR>(params: {
   Effect.gen(function* () {
     const { api, branchId, branchName, runtimeVersion } = params;
     const branchUpdates = yield* listBranchUpdates(api, params.projectId, branchId);
-    const inScope = branchUpdates.filter(inPlatformScope(params.platform));
+    // Directives are not "the update being reverted": anchoring on one (say a
+    // directive an earlier rollback put on the wrong runtime) would aim the new
+    // directive at that same runtime again.
+    const inScope = branchUpdates
+      .filter(inPlatformScope(params.platform))
+      .filter((update) => !update.isRollback);
     const items = yield* resolveBranchItems({
       inScope,
       branchName,
@@ -165,8 +179,18 @@ export const revertBranchToEmbedded = <Value, Err, R, ConfigR>(params: {
       });
     }
     const targets = runtimeVersionsOf(items);
+    const leftOut = PLATFORMS.filter(
+      (platform) =>
+        targets[platform] === undefined && inScope.some((update) => update.platform === platform),
+    );
     yield* printHuman(
-      `Rolling back to the embedded update for runtime version ${describeRuntimeVersions(targets)}.`,
+      [
+        `Rolling back to the embedded update for ${describeTargets(targets)}.`,
+        ...leftOut.map(
+          (platform) =>
+            `${platform} is left as is: its newest update is not in the group being reverted. Revert it separately with --platform ${platform}.`,
+        ),
+      ].join("\n"),
     );
     return yield* executeRevert({
       api,
@@ -175,7 +199,7 @@ export const revertBranchToEmbedded = <Value, Err, R, ConfigR>(params: {
       latest: items,
       branchId,
       branchName,
-      message: params.message,
+      message: params.message ?? "Rollback to embedded via better-update CLI",
       rollbackToEmbedded: params.rollbackToEmbedded,
     });
   });

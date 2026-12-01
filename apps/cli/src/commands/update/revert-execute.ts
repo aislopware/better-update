@@ -37,26 +37,60 @@ const remainingPlatforms = (latest: readonly Update[], live: readonly RevertedRe
     .map((update) => update.platform)
     .filter((platform) => !live.some((entry) => entry.platform === platform));
 
+/** How a partial revert tells the operator to finish the platforms it left. */
+interface FinishHint {
+  readonly rerun: string;
+  readonly finish: (platform: Platform) => string;
+}
+
+/**
+ * A revert made only of rollback-to-embedded directives finishes with
+ * `update rollback` on the same runtime: re-running a branch revert would
+ * re-plan the remaining platform and could republish its previous update.
+ */
+const finishHint = (
+  actions: readonly RevertAction<Update>[],
+  latest: readonly Update[],
+  branchName: string,
+): FinishHint => {
+  const directives = actions.flatMap((action) =>
+    action._tag === "RollBackToEmbedded" ? [action.targets] : [],
+  );
+  if (directives.length === actions.length) {
+    const targets: PlatformRuntimeVersions = Object.fromEntries(
+      directives.flatMap((directive) => Object.entries(directive)),
+    );
+    return {
+      rerun:
+        "Do not re-run this revert as-is: it would plan again from the branch's updates rather than finish the directives above.",
+      finish: (platform) =>
+        `better-update update rollback --branch ${branchName} --platform ${platform} --runtime-version ${targets[platform] ?? "<version>"}`,
+    };
+  }
+  const [first] = latest;
+  return {
+    rerun:
+      "Do not re-run this revert as-is: the update(s) above are now the newest on their runtime version, so a second run would revert them and put back the update you are undoing.",
+    finish: (platform) =>
+      `better-update update revert --group ${first?.groupId ?? "<groupId>"} --platform ${platform}`,
+  };
+};
+
 /** What went live, why not to re-run, and how to finish the rest. */
 const partialReport = (
   heading: string,
   latest: readonly Update[],
   live: readonly RevertedRef[],
+  hint: FinishHint,
 ) => {
   const remaining = remainingPlatforms(latest, live);
-  const [first] = latest;
   return {
     remaining,
     detail: [
       `${heading} Already live:`,
       ...liveLines(live),
-      "Do not re-run this revert as-is: the update(s) above are now the newest on their runtime version, so a second run would revert them and put back the update you are undoing.",
-      ...(remaining.length === 0 || first === undefined
-        ? []
-        : remaining.map(
-            (platform) =>
-              `Finish ${platform} with: better-update update revert --group ${first.groupId} --platform ${platform}`,
-          )),
+      hint.rerun,
+      ...remaining.map((platform) => `Finish ${platform} with: ${hint.finish(platform)}`),
     ].join("\n"),
   };
 };
@@ -123,6 +157,7 @@ export const executeRevert = <Value, Err, R>(params: {
   Effect.gen(function* () {
     const { api, branchId, branchName, message, latest } = params;
     yield* refuseUnsafe(latest, params.steps);
+    const hint = finishHint(params.actions, latest, branchName);
     const republish = (action: Exclude<RevertAction<Update>, { _tag: "RollBackToEmbedded" }>) =>
       api.updates.republish({
         payload: {
@@ -171,7 +206,7 @@ export const executeRevert = <Value, Err, R>(params: {
           Effect.andThen(runAction(action, markLive)),
         ),
       onPartial: ({ live, error }) => {
-        const report = partialReport("Revert stopped part way.", latest, live);
+        const report = partialReport("Revert stopped part way.", latest, live, hint);
         return new PartialCompletionError({
           message: `${formatCause(error)}\n${report.detail}`,
           failure: error,
@@ -179,7 +214,7 @@ export const executeRevert = <Value, Err, R>(params: {
           detail: report.detail,
         });
       },
-      describeLive: (live) => partialReport("Revert interrupted.", latest, live).detail,
+      describeLive: (live) => partialReport("Revert interrupted.", latest, live, hint).detail,
     });
     const updates = results.flatMap((result) =>
       result._tag === "Republished" ? result.updates : [],

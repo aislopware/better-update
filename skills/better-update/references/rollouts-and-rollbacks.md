@@ -82,8 +82,9 @@ better-update update rollback --branch production --platform ios --message "iOS-
 `rollback` targets the runtime the app config resolves for each platform, which is not always the
 runtime the last publish used (an unset `APP_VERSION`, a bumped `package.json`). Check the
 `Runtime Version` it prints. Pass `--runtime-version <v>` to target another one. When the branch has
-no update on the target runtime, the command warns and lists the runtimes the branch does serve
-(interactively it asks first): a directive there reaches no device running an update. To undo the
+no update on the target runtime (an earlier rollback directive there does not count), the command
+warns and lists the runtimes the branch does serve (on a terminal it asks first): a directive there
+reaches no device running an update. To undo the
 latest update on whatever runtime it was published for, prefer `update revert --type embedded`,
 which takes the runtime from that update.
 
@@ -132,7 +133,8 @@ reverts, never the local config's.
   or `update promote` with signed-manifest files).
 - A revert that takes several calls (previous updates in different groups) can stop part way. It
   then fails with the original error, lists the live updates (`--json` `data.published`) and the
-  `update revert --group … --platform …` command that finishes the rest. **Do not re-run the same
+  command that finishes the rest (`update revert --group … --platform …`, or for
+  `--type embedded` `update rollback --platform … --runtime-version …`). **Do not re-run the same
   revert**: the republished update is now the newest, so a re-run would undo it.
 
 ## Decision table: symptom → action

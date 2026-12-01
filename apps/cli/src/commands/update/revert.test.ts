@@ -12,7 +12,7 @@ import { revertBranchToEmbedded, revertBranchToPublished, revertGroup } from "./
 import type { ConfigRuntimeResolution } from "../../application/config-runtime-versions";
 import type { PlatformRuntimeVersions } from "../../lib/revert-target";
 import type { ApiClient } from "../../services/api-client";
-import type { RevertedRef } from "./revert-execute";
+import type { RevertedRef, RollbackToEmbedded } from "./revert-execute";
 
 interface Row {
   readonly id: string;
@@ -267,10 +267,13 @@ describe(revertBranchToEmbedded, () => {
       readonly runtimeVersion?: string;
       readonly configRuntime: Effect.Effect<ConfigRuntimeResolution>;
       readonly platform?: "ios" | "android" | "all";
+      readonly rollbackToEmbedded?: RollbackToEmbedded<unknown, UpdateCommandError, never>;
     },
   ) => {
     const { api, republished } = stubApi(rows);
-    const { embedded, rollbackToEmbedded } = embeddedStub();
+    const stub = embeddedStub();
+    const { embedded } = stub;
+    const rollbackToEmbedded = options.rollbackToEmbedded ?? stub.rollbackToEmbedded;
     const run = revertBranchToEmbedded({
       api,
       projectId: "proj_example",
@@ -335,6 +338,53 @@ describe(revertBranchToEmbedded, () => {
     return Effect.gen(function* () {
       yield* run;
       expect(embedded).toStrictEqual([{ ios: "5.1.8" }]);
+    });
+  });
+
+  // An earlier rollback already put a directive on the checkout's (wrong)
+  // runtime. It is not the update being reverted, so it must not become the
+  // anchor and aim this directive at 5.1.6 again.
+  it.effect("skips rollback directives when choosing the update to revert", () => {
+    const { run, embedded } = embeddedRevert(
+      [
+        row("grp_dir_516", "5.1.6", "ios", { isRollback: true }),
+        row("grp_919_bad", "5.1.9"),
+        row("grp_919_good", "5.1.9"),
+      ],
+      { configRuntime: config({ ios: "5.1.6" }).effect, platform: "ios" },
+    );
+    return Effect.gen(function* () {
+      yield* run;
+      expect(embedded).toStrictEqual([{ ios: "5.1.9" }]);
+    });
+  });
+
+  // A re-run of the branch revert would re-plan Android and could republish
+  // its previous update instead of rolling it back to embedded.
+  it.effect("a partial directive publish says to finish with update rollback", () => {
+    const createFailed = new UpdateCommandError({ message: "android create failed" });
+    const iosThenFail = (options: {
+      readonly targets: PlatformRuntimeVersions;
+      readonly onCreated: (created: RevertedRef) => Effect.Effect<void>;
+    }) =>
+      options
+        .onCreated({ platform: "ios", updateId: "dir_ios", groupId: "grp_dir_new" })
+        .pipe(Effect.andThen(Effect.fail(createFailed)), Effect.as({ type: "embedded" as const }));
+    const { run } = embeddedRevert(
+      [
+        row("grp_new", "5.1.9(12)", "ios"),
+        row("grp_new", "5.1.9(40)", "android"),
+        row("grp_old", "5.1.9(40)", "android"),
+      ],
+      { configRuntime: config({}).effect, rollbackToEmbedded: iosThenFail },
+    );
+    return Effect.gen(function* () {
+      const error = failureError(yield* Effect.exit(run));
+      expect(error).toBeInstanceOf(PartialCompletionError);
+      expect(error?.message).toContain(
+        "Finish android with: better-update update rollback --branch production --platform android --runtime-version 5.1.9(40)",
+      );
+      expect(error?.message).not.toContain("update revert --group");
     });
   });
 
