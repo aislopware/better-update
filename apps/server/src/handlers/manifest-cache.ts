@@ -21,6 +21,7 @@ interface CachedResponse {
 const INTERNAL_TTL = 86_400;
 
 export const buildCacheKey = (params: {
+  readonly channelId: string;
   readonly cacheVersion: number;
   readonly scopeKey: string;
   readonly projectId: string;
@@ -39,8 +40,10 @@ export const buildCacheKey = (params: {
   // axis (custom domains / re-pointed update URLs), not just the project axis.
   // The channel name and runtime version come from request headers, so they are
   // encoded too: a `/`, `?` or `#` in either must not move the other segments
-  // (`a/b` + `c` and `a` + `b/c` would otherwise share a key).
-  `https://cache.internal/_cache/v${params.cacheVersion}/scope/${encodeURIComponent(params.scopeKey)}/manifest/${params.projectId}/${encodeURIComponent(params.channelName)}/${params.platform}/${encodeURIComponent(params.runtimeVersion)}/${params.resolvedBranchId}/${params.multipart ? "mp" : "json"}/${params.expectSignature ? "sig" : "nosig"}`;
+  // (`a/b` + `c` and `a` + `b/c` would otherwise share a key). The channel id
+  // pairs with cache_version: a re-created channel starts again at version 0,
+  // and without its (new) id it would read the old channel's entries.
+  `https://cache.internal/_cache/v${params.cacheVersion}/channel/${params.channelId}/scope/${encodeURIComponent(params.scopeKey)}/manifest/${params.projectId}/${encodeURIComponent(params.channelName)}/${params.platform}/${encodeURIComponent(params.runtimeVersion)}/${params.resolvedBranchId}/${params.multipart ? "mp" : "json"}/${params.expectSignature ? "sig" : "nosig"}`;
 
 const toCacheEntry = (response: Response, meta: CacheMeta) => {
   const headers = new Headers(response.headers);

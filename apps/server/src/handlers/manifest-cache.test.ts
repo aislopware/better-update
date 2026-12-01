@@ -1,6 +1,7 @@
 import { buildCacheKey } from "./manifest-cache";
 
 const baseParams = {
+  channelId: "chan_1",
   cacheVersion: 3,
   scopeKey: "https://updates.example.com",
   projectId: "proj_abc",
@@ -19,7 +20,7 @@ describe(buildCacheKey, () => {
 
   it("places scopeKey right after the cache version and before projectId", () => {
     expect(buildCacheKey(baseParams)).toBe(
-      "https://cache.internal/_cache/v3/scope/https%3A%2F%2Fupdates.example.com/manifest/proj_abc/production/ios/1.0.0/branch_main/mp/nosig",
+      "https://cache.internal/_cache/v3/channel/chan_1/scope/https%3A%2F%2Fupdates.example.com/manifest/proj_abc/production/ios/1.0.0/branch_main/mp/nosig",
     );
   });
 
@@ -70,5 +71,14 @@ describe("buildCacheKey header-sourced segments", () => {
     expect(new URL(key).search).toBe("");
     expect(new URL(key).hash).toBe("");
     expect(key).toContain("/1.0%3Fx%23y/");
+  });
+});
+
+describe("buildCacheKey across channel re-creation", () => {
+  it("never shares a key between a deleted channel and its same-named successor", () => {
+    // Both start at cache_version 0 under the same name, branch and runtime.
+    const old = buildCacheKey({ ...baseParams, channelId: "chan_old", cacheVersion: 0 });
+    const recreated = buildCacheKey({ ...baseParams, channelId: "chan_new", cacheVersion: 0 });
+    expect(old).not.toBe(recreated);
   });
 });

@@ -237,6 +237,7 @@ const handleCacheMiss = (params: {
   });
 
 const serveCachedOrFresh = (params: {
+  readonly channelId: string;
   readonly cacheVersion: number;
   readonly scopeKey: string;
   readonly projectId: string;
@@ -247,9 +248,10 @@ const serveCachedOrFresh = (params: {
   readonly track: TrackManifestResponse;
 }): Effect.Effect<Response, NotFound, ManifestRepo | ManifestCacheStorage | CryptoService> =>
   Effect.gen(function* () {
-    const { cacheVersion, scopeKey, projectId, resolvedBranchId, accept, ph, filters, track } =
-      params;
+    const { channelId, cacheVersion, scopeKey, projectId, resolvedBranchId, accept, ph } = params;
+    const { filters, track } = params;
     const cacheKey = buildCacheKey({
+      channelId,
       cacheVersion,
       scopeKey,
       projectId,
@@ -296,6 +298,7 @@ const resolveRequestResponse = (params: {
 }): Effect.Effect<Response, NotFound, ManifestRepo | ManifestCacheStorage | CryptoService> => {
   const { channel, scopeKey, projectId, resolvedBranchId, accept, ph, filters, track } = params;
   return serveCachedOrFresh({
+    channelId: channel.id,
     cacheVersion: channel.cache_version,
     scopeKey,
     projectId,

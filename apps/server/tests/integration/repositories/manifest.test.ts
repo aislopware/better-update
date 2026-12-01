@@ -251,6 +251,7 @@ describe("ManifestRepo — D1 integration (Kysely + session)", () => {
     );
 
     expect(channel).toStrictEqual({
+      id: "chan-mf",
       branch_id: BRANCH_ID,
       branch_mapping_json: null,
       cache_version: 7,

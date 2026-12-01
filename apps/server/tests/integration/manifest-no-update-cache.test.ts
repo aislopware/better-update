@@ -15,10 +15,10 @@ const projectId = `nu-${suffix}`;
 const branchId = `branch-nu-${suffix}`;
 const updateId = crypto.randomUUID();
 
-const poll = async (): Promise<Response> => {
+const poll = async (forProject = projectId): Promise<Response> => {
   const ctx = createExecutionContext();
   const response = await worker.fetch(
-    incomingRequest(`${BASE}/manifest/${projectId}`, {
+    incomingRequest(`${BASE}/manifest/${forProject}`, {
       headers: {
         "expo-protocol-version": "1",
         "expo-platform": "ios",
@@ -65,14 +65,14 @@ beforeAll(async () => {
   );
 });
 
-const insertUpdate = async () =>
+const insertUpdate = async (id = updateId, branch = branchId) =>
   exec(
     `INSERT INTO "updates" ("id", "branch_id", "runtime_version", "platform", "message", "metadata_json", "group_id", "rollout_percentage", "is_rollback", "manifest_body", "created_at") VALUES (?, ?, '1.0.0', 'ios', 'm', '{}', ?, 100, 0, ?, '2026-02-01T00:00:00.000Z')`,
-    updateId,
-    branchId,
-    `group-${updateId}`,
+    id,
+    branch,
+    `group-${id}`,
     JSON.stringify({
-      id: updateId,
+      id,
       createdAt: "2026-02-01T00:00:00.000Z",
       runtimeVersion: "1.0.0",
       launchAsset: { key: "bundle", contentType: "application/javascript", url: `${BASE}/x` },
@@ -98,5 +98,48 @@ describe("caching the no-update answer", () => {
     const published = await poll();
     expect(published.status).toBe(200);
     await expect(published.text()).resolves.toContain(updateId);
+  });
+});
+
+describe("caching across a re-created channel", () => {
+  const recreatedProject = `nu-re-${suffix}`;
+  const recreatedBranch = `branch-nu-re-${suffix}`;
+  const recreatedUpdate = crypto.randomUUID();
+  const insertChannel = async (id: string) =>
+    exec(
+      `INSERT INTO "channels" ("id", "project_id", "name", "branch_id", "branch_mapping_json", "cache_version", "is_paused", "created_at") VALUES (?, ?, 'production', ?, NULL, 0, 0, '2026-01-01T00:00:00Z')`,
+      id,
+      recreatedProject,
+      recreatedBranch,
+    );
+
+  beforeAll(async () => {
+    await exec(
+      `INSERT INTO "projects" ("id", "organization_id", "name", "slug", "scope_key", "created_at") VALUES (?, ?, 'NU re', ?, 'https://nu-re.example', '2026-01-01T00:00:00Z')`,
+      recreatedProject,
+      `org-${projectId}`,
+      `slug-${recreatedProject}`,
+    );
+    await exec(
+      `INSERT INTO "branches" ("id", "project_id", "name", "created_at") VALUES (?, ?, 'main', '2026-01-01T00:00:00Z')`,
+      recreatedBranch,
+      recreatedProject,
+    );
+    await insertChannel(`chan-a-${suffix}`);
+  });
+
+  it("does not answer a same-named successor channel from its predecessor's entry", async () => {
+    const before = await poll(recreatedProject);
+    expect(before.status).toBe(204);
+
+    // Delete the channel, publish while nothing references the branch (no
+    // cache_version bump anywhere), then re-create it: version 0 again.
+    await exec(`DELETE FROM "channels" WHERE "id" = ?`, `chan-a-${suffix}`);
+    await insertUpdate(recreatedUpdate, recreatedBranch);
+    await insertChannel(`chan-b-${suffix}`);
+
+    const after = await poll(recreatedProject);
+    expect(after.status).toBe(200);
+    await expect(after.text()).resolves.toContain(recreatedUpdate);
   });
 });

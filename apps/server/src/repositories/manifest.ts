@@ -9,6 +9,9 @@ import type { Platform } from "../models";
 // -- Row types ---------------------------------------------------------------
 
 export interface ChannelRow {
+  // Part of the manifest cache key: a channel deleted and re-created under the
+  // same name restarts cache_version at 0, but never reuses its id.
+  id: string;
   branch_id: string;
   branch_mapping_json: string | null;
   cache_version: number;
@@ -141,6 +144,7 @@ export const ManifestRepoLive = Layer.succeed(ManifestRepo, {
               ),
           )
           .select([
+            "c.id",
             "c.branch_id",
             "c.branch_mapping_json",
             "c.cache_version",
