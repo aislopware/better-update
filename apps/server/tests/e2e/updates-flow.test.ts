@@ -746,10 +746,16 @@ describe("Updates & Assets API flow", () => {
 
   it("creates a signed source update", async () => {
     const manifestBody = JSON.stringify({
-      id: "signed-source-manifest",
+      // A manifest a device can load: UUID id, launchAsset.url (the server
+      // refuses one that would crash expo-updates on iOS).
+      id: "5a0c3c58-1d2e-4f8a-9b6c-7d8e9f0a1b2c",
       createdAt: "2026-04-14T10:00:00.000Z",
       runtimeVersion: "1.0.0",
-      launchAsset: { key: "bundles/ios.js", hash: firstAssetHash },
+      launchAsset: {
+        key: "bundles/ios.js",
+        hash: firstAssetHash,
+        url: `https://assets.example.com/assets/${firstAssetHash}`,
+      },
       assets: [],
     });
 
@@ -803,10 +809,14 @@ describe("Updates & Assets API flow", () => {
   // re-stamps it to publish time. A far-future sentinel stands in for "now" here
   // (the prior main/ios/1.0.0 updates are stamped at the test's wall clock).
   const replacementManifestBody = JSON.stringify({
-    id: "signed-production-manifest",
+    id: "6b1d4d69-2e3f-4a9b-8c7d-8e9f0a1b2c3d",
     createdAt: "2999-01-01T00:00:00.000Z",
     runtimeVersion: "1.0.0",
-    launchAsset: { key: "bundles/ios.js", hash: firstAssetHash },
+    launchAsset: {
+      key: "bundles/ios.js",
+      hash: firstAssetHash,
+      url: `https://assets.example.com/assets/${firstAssetHash}`,
+    },
     assets: [],
   });
 
