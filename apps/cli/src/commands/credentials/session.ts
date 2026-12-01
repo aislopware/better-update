@@ -3,12 +3,13 @@ import { Command, Flag } from "effect/cli";
 
 import { getActiveOrgId } from "../../application/credential-cipher";
 import { activeRecipient } from "../../application/identity";
-import { unlockVaultKeyInteractive } from "../../application/vault-access";
+import { unlockVaultSessions } from "../../application/vault-session-unlock";
 import { formatDurationApprox, parseDurationMs } from "../../lib/duration";
 import { InvalidArgumentError } from "../../lib/exit-codes";
 import { printHuman } from "../../lib/output";
 import { optionalFlag } from "../../lib/params";
 import { runCommand } from "../../lib/run-command";
+import { printWarn } from "../../lib/warning-style";
 import { apiClient } from "../../services/api-client";
 import {
   VAULT_CACHE_TTL_MAX_MS,
@@ -59,20 +60,28 @@ const unlockCommand = Command.make(
     const orgId = yield* getActiveOrgId(api);
     const cache = yield* VaultCache;
     const key = { orgId, publicKey: recipient.publicKey };
-    // Force a fresh unlock: drop any live entry first so the interactive
-    // unlock prompts and re-caches, rather than silently reusing the old key.
+    // Force a fresh unlock: drop any live entries first so the interactive
+    // unlock prompts and re-caches, rather than silently reusing the old keys.
     yield* cache.clear(key);
-    yield* unlockVaultKeyInteractive(api, { orgId, cacheTtlMs });
+    yield* cache.clear({ ...key, vaultKind: "env" });
+    const env = yield* unlockVaultSessions(api, { orgId, cacheTtlMs });
     const cached = yield* cache.get(key);
     const suffix =
       cached === undefined
         ? " (no OS keychain available — commands will keep prompting)"
         : ` for ~${formatDurationApprox(cached.remainingMs)}; run \`better-update credentials lock\` to clear it`;
-    yield* printHuman(`Vault unlocked${suffix}.`);
+    yield* printHuman(
+      `${env.kind === "unlocked" ? "Vault and env vault" : "Vault"} unlocked${suffix}.`,
+    );
+    if (env.kind === "failed") {
+      yield* printWarn(
+        `The env vault stays locked, so env commands will still ask for your passphrase: ${env.reason}`,
+      );
+    }
   }, runCommand()),
 ).pipe(
   Command.withDescription(
-    "Unlock the credential vault and cache the key in your OS keychain, so later commands don't re-prompt",
+    "Unlock the credential vault (and the env vault, once env values have their own) and cache the keys in your OS keychain, so later commands don't re-prompt",
   ),
 );
 
@@ -85,11 +94,12 @@ const lockCommand = Command.make(
     const orgId = yield* getActiveOrgId(api);
     const cache = yield* VaultCache;
     yield* cache.clear({ orgId, publicKey: recipient.publicKey });
-    yield* printHuman("Vault locked — the cached key was cleared from your OS keychain.");
+    yield* cache.clear({ orgId, publicKey: recipient.publicKey, vaultKind: "env" });
+    yield* printHuman("Vault locked — the cached keys were cleared from your OS keychain.");
   }, runCommand()),
 ).pipe(
   Command.withDescription(
-    "Forget the cached vault key — the next credential command will prompt again",
+    "Forget the cached vault keys (credentials and env) — the next vault command will prompt again",
   ),
 );
 

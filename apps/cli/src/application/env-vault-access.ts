@@ -112,8 +112,15 @@ export const unlockEnvVaultKey = (api: ApiClient, passphrase: string | undefined
  * independently. A CI robot's env-sourced key is never cached. The prompt is
  * shared with the credentials vault via `unlockDeviceIdentityInteractive`, so
  * unlocking both vaults in one command asks for the passphrase once.
+ *
+ * `cacheTtlMs` overrides how long the key stays cached (default 15 min); only
+ * `credentials unlock --duration` sets it.
  */
-export const unlockEnvVaultKeyInteractive = (api: ApiClient, orgId: string) =>
+export const unlockEnvVaultKeyInteractive = (
+  api: ApiClient,
+  orgId: string,
+  options?: { readonly cacheTtlMs?: number | undefined },
+) =>
   Effect.gen(function* () {
     const recipient = yield* activeRecipient;
     if (recipient.source !== "file") {
@@ -127,7 +134,7 @@ export const unlockEnvVaultKeyInteractive = (api: ApiClient, orgId: string) =>
     }
     const { privateKey } = yield* unlockDeviceIdentityInteractive();
     const vault = yield* unlockEnvVaultKeyWith(api, privateKey);
-    yield* cache.set(key, vault);
+    yield* cache.set(key, vault, { ttlMs: options?.cacheTtlMs });
     return vault;
   }).pipe(Effect.provide(VaultCacheLive));
 
