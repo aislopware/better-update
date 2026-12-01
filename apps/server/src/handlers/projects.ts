@@ -11,7 +11,7 @@ import { AssetStorage } from "../cloudflare/asset-storage";
 import { BuildRuntime } from "../cloudflare/build-runtime";
 import { cloudflareEnv } from "../cloudflare/context";
 import { createDirectUploadHeaders } from "../cloudflare/signed-url";
-import { WorkersCache } from "../cloudflare/workers-cache";
+import { PURGE_REPEAT_AFTER_MS, WorkersCache } from "../cloudflare/workers-cache";
 import { projectCacheTag } from "../domain/cache-tags";
 import { BadRequest, Forbidden } from "../errors";
 import { toApiProject } from "../http/to-api";
@@ -184,7 +184,9 @@ const deleteProjectEffect = (id: string) =>
       // (in front of the Worker) still holds the project's full bundles by
       // URL until TTL — the project tag evicts them all in one call.
       const workersCache = yield* WorkersCache;
-      yield* workersCache.purgeTags([projectCacheTag(id)]);
+      yield* workersCache.purgeTags([projectCacheTag(id)], {
+        repeatAfterMs: PURGE_REPEAT_AFTER_MS,
+      });
 
       yield* logAudit({
         action: "project.delete",

@@ -24,12 +24,16 @@ const makeCtx = (cache?: { readonly purge: (options: unknown) => Promise<unknown
   return { ctx, waited };
 };
 
-const runPurge = async (tags: readonly string[], ctx: ExecutionContext) =>
+const runPurge = async (
+  tags: readonly string[],
+  ctx: ExecutionContext,
+  options?: { readonly repeatAfterMs?: number },
+) =>
   Effect.runPromise(
     provideCloudflareRequestContext(
       Effect.gen(function* () {
         const workersCache = yield* WorkersCache;
-        yield* workersCache.purgeTags(tags);
+        yield* workersCache.purgeTags(tags, options);
       }).pipe(Effect.provide(WorkersCacheLive)),
       mockEnv,
       ctx,
@@ -69,5 +73,18 @@ describe("WorkersCacheLive purgeTags", () => {
     await runPurge(["update:u-1"], ctx);
     // The detached promise must already carry its catch — awaiting it must not throw.
     await expect(waited[0]).resolves.toBeUndefined();
+  });
+
+  // A bundle response already streaming during the first purge can still be
+  // stored after it; the repeat evicts that copy.
+  it("purges again after repeatAfterMs, inside waitUntil", async () => {
+    const purge = vi.fn<(options: unknown) => Promise<unknown>>(async () => ({}));
+    const { ctx, waited } = makeCtx({ purge });
+    await runPurge(["update:u-1"], ctx, { repeatAfterMs: 5 });
+    expect(purge).toHaveBeenCalledTimes(1);
+    expect(waited).toHaveLength(2);
+    await Promise.all(waited);
+    expect(purge).toHaveBeenCalledTimes(2);
+    expect(purge).toHaveBeenLastCalledWith({ tags: ["update:u-1"] });
   });
 });

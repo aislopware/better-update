@@ -170,8 +170,10 @@ export const handleBundleRequest = async (
   // On the PRIMARY, not a replica. A shared copy of this response lives until
   // its TTL or a Cache-Tag purge, and an update-group delete purges right after
   // committing: a lagging replica could still resolve the deleted update and
-  // re-store it after the purge. The Worker only runs on an edge-cache miss,
-  // so the primary's round trip is paid once per variant, not per download.
+  // re-store it after the purge. Shareable full bundles pay the primary's
+  // round trip once per cached variant; patches (no-store) and failed-read
+  // fallbacks (private) pay it on every download. Whether a response is
+  // shareable is only known after resolving, so all of them start here.
   const resolution = await Effect.runPromise(
     provideCloudflareEnv(resolve(patchRequest, projectId, updateId), env),
   );

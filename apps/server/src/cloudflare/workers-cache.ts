@@ -10,16 +10,37 @@ import { cloudflareCtx } from "./context";
  * versioning (cache_version) cannot invalidate it — only an explicit tag purge
  * can evict a stored copy early.
  */
-export interface WorkersCacheService {
-  readonly purgeTags: (tags: readonly string[]) => Effect.Effect<void>;
+/**
+ * How long after a delete's first purge to purge again. A response already
+ * streaming from the Worker when the first purge ran is stored once it
+ * completes; a few seconds covers a bundle download in flight.
+ */
+export const PURGE_REPEAT_AFTER_MS = 5000;
+
+export interface PurgeOptions {
+  /**
+   * Purge the same tags again this long after the first purge. A response
+   * already streaming when the first purge ran can still be stored after it;
+   * the second purge evicts that copy.
+   */
+  readonly repeatAfterMs?: number;
 }
+
+export interface WorkersCacheService {
+  readonly purgeTags: (tags: readonly string[], options?: PurgeOptions) => Effect.Effect<void>;
+}
+
+const sleep = async (ms: number) =>
+  new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
 
 export class WorkersCache extends Context.Service<WorkersCache, WorkersCacheService>()(
   "server/WorkersCache",
 ) {}
 
 export const WorkersCacheLive = Layer.succeed(WorkersCache, {
-  purgeTags: (tags) =>
+  purgeTags: (tags, options) =>
     Effect.gen(function* () {
       if (tags.length === 0) {
         return;
@@ -34,6 +55,14 @@ export const WorkersCacheLive = Layer.succeed(WorkersCache, {
       // Best-effort by design: purge shares the zone purge-API rate limiter, so
       // a rejected purge must never fail the request that triggered it — the
       // stale entry then simply ages out via its TTL.
-      ctx.waitUntil(cache.purge({ tags: [...tags] }).catch(() => undefined));
+      const purge = async () =>
+        cache.purge({ tags: [...tags] }).then(
+          () => undefined,
+          () => undefined,
+        );
+      ctx.waitUntil(purge());
+      if (options?.repeatAfterMs !== undefined) {
+        ctx.waitUntil(sleep(options.repeatAfterMs).then(purge));
+      }
     }),
 });

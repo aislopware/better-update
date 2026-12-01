@@ -4,7 +4,7 @@ import { logAudit } from "../audit/logger";
 import { assertProjectOwnership } from "../auth/ownership";
 import { assertAccess } from "../auth/policy";
 import { BuildRuntime } from "../cloudflare/build-runtime";
-import { WorkersCache } from "../cloudflare/workers-cache";
+import { PURGE_REPEAT_AFTER_MS, WorkersCache } from "../cloudflare/workers-cache";
 import { updateCacheTag } from "../domain/cache-tags";
 import { NotFound } from "../errors";
 import { toApiBadRequestReadEffect } from "../http/to-api-effect";
@@ -85,8 +85,13 @@ export const handleDeleteGroup = ({ params }: { readonly params: { readonly grou
       // key; Workers Cache (in front of the Worker) keys full bundles by URL
       // and would keep serving a deleted update's bundle until TTL. Purge its
       // tags so an explicit delete actually removes the bytes from the edge.
+      // Purged twice: a bundle response that was already streaming when the
+      // first purge ran can still be stored after it.
       const workersCache = yield* WorkersCache;
-      yield* workersCache.purgeTags(updates.map((update) => updateCacheTag(update.id)));
+      yield* workersCache.purgeTags(
+        updates.map((update) => updateCacheTag(update.id)),
+        { repeatAfterMs: PURGE_REPEAT_AFTER_MS },
+      );
 
       yield* logAudit({
         action: "update.delete",

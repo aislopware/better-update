@@ -5,7 +5,7 @@ import { ManagementApi } from "../api";
 import { logAudit } from "../audit/logger";
 import { assertProjectOwnership } from "../auth/ownership";
 import { assertAccess } from "../auth/policy";
-import { WorkersCache } from "../cloudflare/workers-cache";
+import { PURGE_REPEAT_AFTER_MS, WorkersCache } from "../cloudflare/workers-cache";
 import { projectCacheTag } from "../domain/cache-tags";
 import { Conflict } from "../errors";
 import { toApiBranch } from "../http/to-api";
@@ -176,7 +176,9 @@ export const BranchesGroupLive = HttpApiBuilder.group(ManagementApi, "branches",
           // tag instead: sibling branches' bundles are immutable and simply
           // re-cache from R2 on their next request.
           const workersCache = yield* WorkersCache;
-          yield* workersCache.purgeTags([projectCacheTag(branch.projectId)]);
+          yield* workersCache.purgeTags([projectCacheTag(branch.projectId)], {
+            repeatAfterMs: PURGE_REPEAT_AFTER_MS,
+          });
 
           yield* logAudit({
             action: "branch.delete",
