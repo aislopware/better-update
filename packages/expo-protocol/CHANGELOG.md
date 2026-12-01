@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.1.21](https://gitlab.jmango360.com/mobile/better-update/-/compare/%40better-update%2Fexpo-protocol%400.1.20...%40better-update%2Fexpo-protocol%400.1.21) (2026-12-01)
+
+### Bug Fixes
+
+* **server:** leave the CLI's patch-base fetch out of download analytics ([8e317af](https://gitlab.jmango360.com/mobile/better-update/-/commit/8e317af315cdfffa6d54fa677ee76692b7dc4000))
+
 ## [0.1.20](https://gitlab.jmango360.com/mobile/better-update/-/compare/%40better-update%2Fexpo-protocol%400.1.19...%40better-update%2Fexpo-protocol%400.1.20) (2026-12-01)
 
 ### Bug Fixes

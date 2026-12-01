@@ -3,6 +3,14 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.91.3](https://github.com/aislopware/better-update/compare/%40better-update%2Fcli%400.91.2...%40better-update%2Fcli%400.91.3) (2026-12-01)
+
+### Bug Fixes
+
+* **cli:** roll back to embedded on the reverted update's runtime ([c019de0](https://github.com/aislopware/better-update/commit/c019de066be93abf3bc6b1a8b576392bd5f162e7))
+* **cli:** skip directives when targeting rollbacks; finish embedded reverts with rollback ([10a0e01](https://github.com/aislopware/better-update/commit/10a0e01176e1addd48825c193f9649f632e606a7))
+* **server:** leave the CLI's patch-base fetch out of download analytics ([8e317af](https://github.com/aislopware/better-update/commit/8e317af315cdfffa6d54fa677ee76692b7dc4000))
+
 ## [0.91.2](https://github.com/aislopware/better-update/compare/%40better-update%2Fcli%400.91.1...%40better-update%2Fcli%400.91.2) (2026-12-01)
 
 ### Bug Fixes

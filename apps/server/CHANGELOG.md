@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.72.2](https://github.com/aislopware/better-update/compare/%40better-update%2Fserver%400.72.1...%40better-update%2Fserver%400.72.2) (2026-12-01)
+
+### Bug Fixes
+
+* **server:** leave the CLI's patch-base fetch out of download analytics ([8e317af](https://github.com/aislopware/better-update/commit/8e317af315cdfffa6d54fa677ee76692b7dc4000))
+
 ## [0.72.1](https://github.com/aislopware/better-update/compare/%40better-update%2Fserver%400.72.0...%40better-update%2Fserver%400.72.1) (2026-12-01)
 
 ### Bug Fixes
