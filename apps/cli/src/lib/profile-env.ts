@@ -4,7 +4,10 @@ import type { FileSystem } from "effect";
 
 import { readBuildProfile } from "./build-profile";
 import { readEasJson } from "./eas-config";
+import { pullEnvVars } from "./env-exporter";
+import { printHuman } from "./output";
 
+import type { ApiClient } from "../services/api-client";
 import type { BuildProfile } from "./build-profile";
 import type { EasConfig } from "./eas-config";
 import type { DecryptedEnvVar } from "./env-exporter";
@@ -28,7 +31,10 @@ export const readOptionalProfile = (
     ? Effect.succeed(undefined)
     : readBuildProfile(projectRoot, profileName);
 
-/** Env scope precedence: explicit --environment, then the profile's `environment`, then production. */
+/**
+ * Env scope precedence: explicit --environment, then the profile's (EAS's
+ * suggestion when eas.json sets none), then production when there is no profile.
+ */
 export const resolveEnvironmentScope = (
   explicit: string | undefined,
   profile: BuildProfile | undefined,
@@ -39,6 +45,25 @@ export const overlayProfileEnv = (
   remote: Record<string, string>,
   profile: BuildProfile | undefined,
 ): Record<string, string> => ({ ...remote, ...profile?.env });
+
+/**
+ * Name the environment a profile without one resolved to, as EAS logs
+ * `Resolved "<env>" environment for the build.` Silent when eas.json sets it.
+ */
+export const announceProfileEnvironment = (profile: BuildProfile | undefined) =>
+  profile?.environmentSuggested === true
+    ? printHuman(
+        `Resolved "${profile.environment}" environment for build profile "${profile.name}" ` +
+          '(eas.json sets no "environment").',
+      )
+    : Effect.void;
+
+/** A build's env: the profile environment's server vars with the profile's `env` block on top. */
+export const pullBuildEnv = (api: ApiClient, projectId: string, profile: BuildProfile) =>
+  announceProfileEnvironment(profile).pipe(
+    Effect.andThen(pullEnvVars(api, { projectId, environment: profile.environment })),
+    Effect.map((remote) => overlayProfileEnv(remote, profile)),
+  );
 
 /**
  * Item-shaped overlay for `env pull`/`env export`: server entries the profile

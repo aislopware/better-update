@@ -3,7 +3,9 @@ import path from "node:path";
 import { it } from "@effect/vitest";
 import { FileSystem, Effect } from "effect";
 
+import { makeOutputModeLayer } from "./output-mode";
 import {
+  announceProfileEnvironment,
   collectProfileEnvKeys,
   overlayProfileEnv,
   overlayProfileEnvItems,
@@ -131,4 +133,32 @@ describe("reading profile env keys from eas.json", () => {
       expect(keys).toStrictEqual(new Set());
     }),
   );
+});
+
+describe(announceProfileEnvironment, () => {
+  const printed = async (profile: BuildProfile | undefined): Promise<string[]> => {
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((value: unknown) => {
+      lines.push(String(value));
+    });
+    try {
+      await Effect.runPromise(
+        announceProfileEnvironment(profile).pipe(Effect.provide(makeOutputModeLayer(false))),
+      );
+    } finally {
+      spy.mockRestore();
+    }
+    return lines;
+  };
+
+  it("names an environment it suggested", async () => {
+    await expect(printed(profileWith({ environmentSuggested: true }))).resolves.toStrictEqual([
+      'Resolved "preview" environment for build profile "preview" (eas.json sets no "environment").',
+    ]);
+  });
+
+  it("stays silent when eas.json sets the environment, or there is no profile", async () => {
+    await expect(printed(profileWith({}))).resolves.toStrictEqual([]);
+    await expect(printed(undefined)).resolves.toStrictEqual([]);
+  });
 });

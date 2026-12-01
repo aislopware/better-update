@@ -16,7 +16,7 @@ export const exportCommand = Command.make(
   {
     environment: Flag.String("environment").pipe(
       Flag.withDescription(
-        "Target environment (development, preview, production; defaults to --profile's environment, else production)",
+        "Target environment (development, preview, production; defaults to --profile's environment (resolved like EAS when it sets none), else production)",
       ),
       optionalFlag,
     ),

@@ -19,10 +19,10 @@ import { readBuildProfile } from "../lib/build-profile";
 import { clearBuildCaches } from "../lib/clear-cache";
 import { asProjectType, detectProjectType } from "../lib/detect-project-type";
 import { readEasProjectType } from "../lib/eas-json";
-import { pullEnvVars } from "../lib/env-exporter";
 import { BuildProfileError } from "../lib/exit-codes";
 import { readGitContext } from "../lib/git-context";
 import { printHuman, printKeyValue } from "../lib/output";
+import { pullBuildEnv } from "../lib/profile-env";
 import { readProjectId } from "../lib/project-link";
 import { prepareStagingProject } from "../lib/project-staging";
 import { ensureRepoClean } from "../lib/repo-clean";
@@ -125,15 +125,11 @@ export const runDesktopBuildWorkflow = (options: RunDesktopBuildWorkflowOptions)
         );
       }
 
-      const remoteEnvVars = yield* pullEnvVars(api, {
-        projectId,
-        environment: profile.environment,
-      });
+      const envVars = yield* pullBuildEnv(api, projectId, profile);
       const rawGitContext = yield* readGitContext(userCwd);
       const desktop = profile[platform];
       const buildEnvVars = {
-        ...remoteEnvVars,
-        ...profile.env,
+        ...envVars,
         BETTER_UPDATE_BUILD: "1",
         BETTER_UPDATE_BUILD_RUNNER: "cli",
         BETTER_UPDATE_BUILD_PLATFORM: platform,

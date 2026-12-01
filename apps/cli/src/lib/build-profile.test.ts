@@ -1,11 +1,14 @@
-import { it } from "@effect/vitest";
-import { Effect, Exit } from "effect";
+import path from "node:path";
 
-import { fromGenericProfile, readRuntimeVersionMeta } from "./build-profile";
+import { it } from "@effect/vitest";
+import { Effect, Exit, FileSystem } from "effect";
+
+import { fromGenericProfile, readBuildProfile, readRuntimeVersionMeta } from "./build-profile";
 import { BuildProfileError } from "./exit-codes";
 import { readAppMeta } from "./expo-config";
 import { failureError } from "./test-utils";
 
+import type { EasBuildProfile } from "./eas-config";
 import type { ExpoConfig } from "./expo-config";
 
 // ── fromGenericProfile (pure EAS→BuildProfile mapping) ────────────────
@@ -14,7 +17,7 @@ describe(fromGenericProfile, () => {
   it("derives ios=ad-hoc + android=apk/direct from distribution=internal", () => {
     const profile = fromGenericProfile({ distribution: "internal" }, "preview");
     expect(profile.name).toBe("preview");
-    expect(profile.environment).toBe("production");
+    expect(profile.environment).toBe("preview");
     expect(profile.ios?.distribution).toBe("ad-hoc");
     expect(profile.android?.format).toBe("apk");
     expect(profile.android?.distribution).toBe("direct");
@@ -230,11 +233,29 @@ describe(fromGenericProfile, () => {
     expect(profile.customCommand?.android?.artifactPath).toBe("**/*.aab");
   });
 
-  it("uses the EAS profile's environment when set, else defaults to production", () => {
-    const explicit = fromGenericProfile({ environment: "development" }, "dev");
-    expect(explicit.environment).toBe("development");
-    const defaulted = fromGenericProfile({ distribution: "internal" }, "noenv");
-    expect(defaulted.environment).toBe("production");
+  it("uses the EAS profile's environment when set, and says it did not suggest one", () => {
+    const explicit = fromGenericProfile({ environment: "staging", distribution: "internal" }, "qa");
+    expect(explicit.environment).toBe("staging");
+    expect(explicit.environmentSuggested).toBeUndefined();
+  });
+
+  it("suggests an environment the way EAS does when the profile sets none", () => {
+    const resolve = (eas: EasBuildProfile) => fromGenericProfile(eas, "p1");
+    // Store (the default distribution): production, even for a dev client.
+    expect(resolve({}).environment).toBe("production");
+    expect(resolve({ distribution: "store", developmentClient: true }).environment).toBe(
+      "production",
+    );
+    // Not store: a dev client pulls development, anything else preview.
+    expect(resolve({ distribution: "internal", developmentClient: true }).environment).toBe(
+      "development",
+    );
+    expect(resolve({ distribution: "internal", ios: { simulator: true } }).environment).toBe(
+      "preview",
+    );
+    // Only the shared `distribution` counts, as on EAS.
+    expect(resolve({ ios: { distribution: "ad-hoc" } }).environment).toBe("production");
+    expect(resolve({ distribution: "internal" }).environmentSuggested).toBe(true);
   });
 
   it("propagates ios.simulator + ios.scheme + ios.buildConfiguration", () => {
@@ -326,6 +347,47 @@ describe(fromGenericProfile, () => {
 });
 
 // ── readRuntimeVersionMeta ────────────────────────────────────────
+
+describe(readBuildProfile, () => {
+  const projectRoot = "/tmp/proj";
+  const easJson = {
+    build: {
+      base: { distribution: "internal" },
+      simulator: { extends: "base", ios: { simulator: true } },
+      dev: { extends: "base", developmentClient: true },
+      store: { extends: "base", distribution: "store" },
+      pinned: { extends: "base", environment: "staging" },
+      pinnedChild: { extends: "pinned", developmentClient: true },
+    },
+  };
+  const fs = FileSystem.layerNoop({
+    readFileString: (filePath: string) =>
+      filePath === path.join(projectRoot, "eas.json")
+        ? Effect.succeed(JSON.stringify(easJson))
+        : Effect.die(new Error(`unexpected read: ${filePath}`)),
+  });
+  const environmentOf = (name: string) =>
+    readBuildProfile(projectRoot, name).pipe(
+      Effect.map((profile) => profile.environment),
+      Effect.provide(fs),
+    );
+
+  it.effect("suggests the environment from the profile after extends", () =>
+    Effect.gen(function* () {
+      expect(yield* environmentOf("base")).toBe("preview");
+      expect(yield* environmentOf("simulator")).toBe("preview");
+      expect(yield* environmentOf("dev")).toBe("development");
+      expect(yield* environmentOf("store")).toBe("production");
+    }),
+  );
+
+  it.effect("inherits an explicit environment through extends", () =>
+    Effect.gen(function* () {
+      expect(yield* environmentOf("pinned")).toBe("staging");
+      expect(yield* environmentOf("pinnedChild")).toBe("staging");
+    }),
+  );
+});
 
 describe(readRuntimeVersionMeta, () => {
   it("reads runtime version inputs without native platform sections", () => {

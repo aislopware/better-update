@@ -104,7 +104,10 @@ export type CredentialsSource = "remote" | "local";
 
 export interface BuildProfile {
   readonly name: string;
+  /** eas.json `environment`, or {@link suggestedEnvironment} when the profile sets none. */
   readonly environment: string;
+  /** Set when eas.json names no environment and {@link suggestedEnvironment} picked it. */
+  readonly environmentSuggested?: true;
   readonly channel?: string;
   readonly env?: Record<string, string>;
   readonly ios?: IosProfile;
@@ -368,6 +371,22 @@ const toDesktopProfile = (
   custom: CustomCommandProfile["windows"],
 ): DesktopProfile | undefined => section ?? (custom === undefined ? undefined : {});
 
+/**
+ * The environment EAS uses for a build profile that sets none (eas-cli
+ * `resolveSuggestedEnvironmentForBuildProfileConfiguration`): a store build
+ * pulls production, a dev client development, anything else preview. Takes the
+ * profile after `extends`; `distribution` defaults to store, as on EAS. The
+ * per-platform `ios.distribution` / `android.distribution` do not count.
+ */
+export const suggestedEnvironment = (
+  eas: EasBuildProfile,
+): "production" | "development" | "preview" => {
+  if ((eas.distribution ?? "store") === "store") {
+    return "production";
+  }
+  return eas.developmentClient === true ? "development" : "preview";
+};
+
 export const fromGenericProfile = (eas: EasBuildProfile, profileName: string): BuildProfile => {
   const mobile = isMobileProfile(eas);
   const ios = mobile ? toIosProfile(eas) : undefined;
@@ -377,7 +396,8 @@ export const fromGenericProfile = (eas: EasBuildProfile, profileName: string): B
   const linux = toDesktopProfile(eas.linux, eas.custom?.linux);
   return compact({
     name: profileName,
-    environment: eas.environment ?? "production",
+    environment: eas.environment ?? suggestedEnvironment(eas),
+    environmentSuggested: eas.environment === undefined ? (true as const) : undefined,
     channel: eas.channel,
     env: eas.env,
     ios,

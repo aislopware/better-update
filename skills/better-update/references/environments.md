@@ -106,7 +106,8 @@ better-update env pull --environment staging --stdout                # prints `e
   overridable with `--path`, `--force` to skip the overwrite prompt). To source into a shell, use
   `--stdout`: `eval "$(better-update env pull --environment staging --stdout)"`.
 - `export`/`pull`/`exec` accept `--profile <name>`: the eas.json build profile's `environment`
-  becomes the default scope and its `env` block overlays the server set (profile wins on
+  becomes the default scope (a profile that sets none resolves it like EAS: `store` → production,
+  `developmentClient` → development, otherwise preview) and its `env` block overlays the server set (profile wins on
   collision) — the same merge `build` runs. Lets per-app config (bundle ids, endpoints) live in
   eas.json while secrets stay server-side, and gives dev/pull the exact env a build would see.
 

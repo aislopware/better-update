@@ -15,6 +15,7 @@ import { InteractiveMode } from "../lib/interactive-mode";
 import {
   overlayProfileEnv,
   readOptionalProfile,
+  announceProfileEnvironment,
   resolveEnvironmentScope,
 } from "../lib/profile-env";
 import { readProjectId } from "../lib/project-link";
@@ -221,6 +222,7 @@ export const runUpdatePublish = (
       // what lets per-app config live in eas.json instead of the env store.
       const profile = yield* readOptionalProfile(projectRoot, options.profileName);
       const environment = resolveEnvironmentScope(options.environment, profile);
+      yield* options.environment === undefined ? announceProfileEnvironment(profile) : Effect.void;
       const environmentVars = overlayProfileEnv(
         yield* pullEnvVars(api, { projectId, environment }),
         profile,

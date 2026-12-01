@@ -45,7 +45,9 @@ export const publishCommand = Command.make(
       optionalFlag,
     ),
     environment: Flag.String("environment").pipe(
-      Flag.withDescription("Env vars scope (defaults to --profile's environment, else production)"),
+      Flag.withDescription(
+        "Env vars scope (defaults to --profile's environment (resolved like EAS when it sets none), else production)",
+      ),
       optionalFlag,
     ),
     profile: Flag.String("profile").pipe(

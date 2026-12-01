@@ -24,10 +24,10 @@ import { acquireBuildWorkDir } from "../lib/build-work-dir";
 import { clearBuildCaches } from "../lib/clear-cache";
 import { asProjectType, detectProjectType } from "../lib/detect-project-type";
 import { readEasProjectType } from "../lib/eas-json";
-import { pullEnvVars } from "../lib/env-exporter";
 import { BuildProfileError } from "../lib/exit-codes";
 import { readGitContext } from "../lib/git-context";
 import { printHuman, printKeyValue } from "../lib/output";
+import { pullBuildEnv } from "../lib/profile-env";
 import { readProjectId } from "../lib/project-link";
 import { prepareStagingProject } from "../lib/project-staging";
 import { ensureRepoClean } from "../lib/repo-clean";
@@ -148,11 +148,7 @@ export const runMacosBuildWorkflow = (options: RunMacosBuildWorkflowOptions) =>
         yield* printWarn("--auto-submit is ignored for macOS: Developer ID apps ship directly.");
       }
 
-      const remoteEnvVars = yield* pullEnvVars(api, {
-        projectId,
-        environment: profile.environment,
-      });
-      const envVars = { ...remoteEnvVars, ...profile.env };
+      const envVars = yield* pullBuildEnv(api, projectId, profile);
       const rawGitContext = yield* readGitContext(userCwd);
 
       const workDir = yield* acquireMacosWorkDir;

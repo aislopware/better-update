@@ -5,7 +5,6 @@ import { reserveAndUpload } from "../commands/build/reserve-and-upload";
 import { readBuildProfile } from "../lib/build-profile";
 import { asProjectType, detectProjectType } from "../lib/detect-project-type";
 import { readEasProjectType } from "../lib/eas-json";
-import { pullEnvVars } from "../lib/env-exporter";
 import { ArtifactNotFoundError, BuildProfileError } from "../lib/exit-codes";
 import { extractRawRuntimeVersion, readAppMeta, readExpoConfig } from "../lib/expo-config";
 import { runFingerprintForPlatform } from "../lib/fingerprint";
@@ -13,6 +12,7 @@ import { readGitContext } from "../lib/git-context";
 import { readGradleConfig, warnOnGradleMismatch } from "../lib/gradle-config";
 import { readOtaExpoConfig, resolveOtaRuntimeVersion } from "../lib/ota-expo-config";
 import { printHuman, printKeyValue } from "../lib/output";
+import { pullBuildEnv } from "../lib/profile-env";
 import { readProjectId } from "../lib/project-link";
 import { resolveRuntimeVersion } from "../lib/runtime-version";
 import { sha256File } from "../lib/sha256";
@@ -215,11 +215,7 @@ export const runUploadWorkflow = (options: RunUploadWorkflowOptions) =>
 
     // Pull env vars for the profile's environment scope, then overlay the
     // profile.env block on top (profile keys win over remote on collision).
-    const remoteEnvVars = yield* pullEnvVars(api, {
-      projectId,
-      environment: profile.environment,
-    });
-    const envVars = { ...remoteEnvVars, ...profile.env };
+    const envVars = yield* pullBuildEnv(api, projectId, profile);
 
     // One `@expo/fingerprint` run shared by the `fingerprint` runtime-version
     // policy and the recorded hash below.

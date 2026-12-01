@@ -16,7 +16,6 @@ import { asProjectType, detectProjectType } from "../lib/detect-project-type";
 import { warnIfDevClientMissing } from "../lib/dev-client-check";
 import { warnIgnoredEasFields } from "../lib/eas-ignored-fields";
 import { readEasProjectType } from "../lib/eas-json";
-import { pullEnvVars } from "../lib/env-exporter";
 import { readExpoConfig } from "../lib/expo-config";
 import { runFingerprintForPlatform } from "../lib/fingerprint";
 import { formatCause } from "../lib/format-error";
@@ -25,6 +24,7 @@ import { oncePerBuild, unlessParallel, withOptionalPermit } from "../lib/optiona
 import { wantsOtaExpoConfig } from "../lib/ota-expo-config";
 import { printHuman, printKeyValue } from "../lib/output";
 import { detectPlatform, detectPlatformGeneric } from "../lib/platform-detect";
+import { pullBuildEnv } from "../lib/profile-env";
 import { readProjectId } from "../lib/project-link";
 import { prepareStagingProject } from "../lib/project-staging";
 import { ensureRepoClean } from "../lib/repo-clean";
@@ -234,11 +234,7 @@ export const runBuildWorkflow = (options: RunBuildWorkflowOptions) =>
       // profile.env block on top (profile keys win over remote on collision).
       // This happens before any config evaluation below so dynamic Expo configs
       // never run against a bare process.env.
-      const remoteEnvVars = yield* pullEnvVars(api, {
-        projectId,
-        environment: profile.environment,
-      });
-      const envVars = { ...remoteEnvVars, ...profile.env };
+      const envVars = yield* pullBuildEnv(api, projectId, profile);
 
       // Detect the platform: Expo infers from app.json (loaded lazily — an
       // explicit --platform skips the config read); non-Expo intersects the

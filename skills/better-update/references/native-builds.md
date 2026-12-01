@@ -147,6 +147,10 @@ The CLI reads `eas.json` the way EAS does:
   `autoIncrement` builds with `--platform ios|android`, and `--platform all` builds both even when
   the profile names one. `internal` / `developmentClient` still mean ad-hoc / development and APK.
   A desktop-only profile (`macos`, `windows`, `linux`) has no mobile sections.
+- **A profile with no `environment` pulls the one EAS would** (after `extends`): `production` for a
+  `store` build (the default), else `development` for a `developmentClient` profile, else `preview`.
+  The build prints `Resolved "<env>" environment for build profile "<name>"`. Only the shared
+  `distribution` counts, not `ios.distribution`. Set `environment` to pick another one.
 - Without `--platform`, a non-Expo project builds the platforms the profile names (an `ios` /
   `android` section, `distribution`, `developmentClient`), intersected with the native dirs present.
 - `builds upload` records an `.apk` as APK and an `.aab` as AAB whatever the profile says.
