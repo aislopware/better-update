@@ -1,7 +1,7 @@
 import { Effect, Layer, Match } from "effect";
 
 import { resolveBundle } from "../application/resolve-bundle";
-import { provideCloudflareEnv } from "../cloudflare/context";
+import { makeD1Session, makeReplicaD1Session, provideCloudflareEnv } from "../cloudflare/context";
 import { trackDelivery } from "../cloudflare/delivery-runtime";
 import { bundleCacheTags } from "../domain/cache-tags";
 import {
@@ -137,6 +137,20 @@ const resolve = (patchRequest: PatchRequest, projectId: string, updateId: string
     updateId,
   }).pipe(Effect.provide(BundleServicesLive));
 
+/**
+ * Resolve on the nearest D1 replica, and once more on the primary when that
+ * finds nothing. A device asks for the bundle right after the manifest named
+ * it, and the replica this request lands on may not have the update row yet:
+ * a just-published update must never 404. Genuine misses are rare enough that
+ * the second lookup costs nothing in aggregate.
+ */
+export const resolveReplicaFirst = async (
+  lookup: (start: "replica" | "primary") => Promise<BundleResolution>,
+): Promise<BundleResolution> => {
+  const fromReplica = await lookup("replica");
+  return fromReplica.kind === "not-found" ? lookup("primary") : fromReplica;
+};
+
 export const handleBundleRequest = async (
   request: Request,
   env: Env,
@@ -146,8 +160,14 @@ export const handleBundleRequest = async (
 ): Promise<Response> => {
   const startTime = Date.now();
   const patchRequest = parsePatchRequest(request.headers);
-  const resolution = await Effect.runPromise(
-    provideCloudflareEnv(resolve(patchRequest, projectId, updateId), env),
+  const resolution = await resolveReplicaFirst(async (start) =>
+    Effect.runPromise(
+      provideCloudflareEnv(
+        resolve(patchRequest, projectId, updateId),
+        env,
+        start === "replica" ? makeReplicaD1Session(env) : makeD1Session(env),
+      ),
+    ),
   );
   // Fire-and-forget, after the decision and before the Response: what the
   // manifest dataset cannot see is which of patch/full/404 a device actually

@@ -1,4 +1,4 @@
-import { toResponse } from "./bundle";
+import { resolveReplicaFirst, toResponse } from "./bundle";
 
 import type { BundleResolution } from "../application/resolve-bundle";
 import type { StoredBlob } from "../cloudflare/asset-storage";
@@ -146,5 +146,34 @@ describe("bundle toResponse — Workers Cache tags", () => {
     const response = respond(false)(notFoundResolution);
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(response.headers.get("cache-tag")).toBeNull();
+  });
+});
+
+describe(resolveReplicaFirst, () => {
+  const full = { kind: "full", fallback: "not-attempted" } as unknown as BundleResolution;
+  const notFound: BundleResolution = { kind: "not-found" };
+
+  it("serves what the replica found without touching the primary", async () => {
+    const starts: string[] = [];
+    const resolution = await resolveReplicaFirst(async (start) => {
+      starts.push(start);
+      return full;
+    });
+    expect(resolution).toBe(full);
+    expect(starts).toStrictEqual(["replica"]);
+  });
+
+  it("asks the primary when a lagging replica has not seen the update yet", async () => {
+    const starts: string[] = [];
+    const resolution = await resolveReplicaFirst(async (start) => {
+      starts.push(start);
+      return start === "replica" ? notFound : full;
+    });
+    expect(resolution).toBe(full);
+    expect(starts).toStrictEqual(["replica", "primary"]);
+  });
+
+  it("answers not-found when the primary agrees", async () => {
+    await expect(resolveReplicaFirst(async () => notFound)).resolves.toStrictEqual(notFound);
   });
 });
