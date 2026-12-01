@@ -351,9 +351,9 @@ describe("update revert --branch with several runtime versions on the branch", (
     groups.otherNewer = await seedRollbackGroup("9.9.9");
   });
 
-  it("never reverts onto another runtime's group: 1.0.0 has nothing before its latest", () => {
-    // The app config resolves runtime 1.0.0. The branch's second-newest group is
-    // 9.9.9's, which the runtime-blind pick used to republish.
+  it("refuses when the checkout's runtime (1.0.0) is not the newest group's (9.9.9)", () => {
+    // Reverting 1.0.0 would roll back the wrong devices and leave 9.9.9's newest
+    // update live, so the CLI asks which runtime is meant instead of guessing.
     const result = cli.runCli(
       "update",
       "revert",
@@ -369,9 +369,34 @@ describe("update revert --branch with several runtime versions on the branch", (
     expect(result.exitCode).toBe(2);
     const output = result.stderr + result.stdout;
     expect(output).toContain(
+      `The newest update on branch "${branch}" is for runtime version 9.9.9`,
+    );
+    expect(output).toContain("app config resolves 1.0.0");
+    expect(output).toContain("--runtime-version");
+    expect(output).not.toContain("Republishing");
+  });
+
+  it("never reverts onto another runtime's group: 1.0.0 has nothing before its latest", () => {
+    const result = cli.runCli(
+      "update",
+      "revert",
+      "--branch",
+      branch,
+      "--platform",
+      "ios",
+      "--type",
+      "published",
+      "--runtime-version",
+      "1.0.0",
+      "--message",
+      "revert",
+    );
+    expect(result.exitCode).toBe(2);
+    const output = result.stderr + result.stdout;
+    expect(output).toContain(
       `Branch "${branch}" does not have a previous update group for runtime version 1.0.0`,
     );
-    expect(output).not.toContain(`Republishing previous group ${groups.otherOlder}`);
+    expect(output).not.toContain("Republishing");
   });
 
   it("--runtime-version picks the previous group on that runtime", () => {

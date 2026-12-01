@@ -30,7 +30,8 @@ const buildRollbackRun = (args: RollbackParsedArgs) =>
       signatureFile: args["signature-file"],
       certificateChainFile: args["certificate-chain-file"],
       privateKeyPath: args["private-key-path"],
-      runtimeVersions: undefined,
+      runtimeVersion: undefined,
+      targets: undefined,
     });
 
     yield* printHuman(

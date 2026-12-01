@@ -68,10 +68,13 @@ export interface RunUpdateRollbackOptions {
   // app.json (parity with `update publish --private-key-path`). Mutually
   // exclusive with the --*-file escape hatch above.
   readonly privateKeyPath: string | undefined;
-  // Runtime version per platform to roll back, overriding the one resolved
-  // from the Expo config (a platform absent here still resolves from config).
-  // `update revert` passes the reverted group's runtime, or --runtime-version.
-  readonly runtimeVersions: PlatformRuntimeVersions | undefined;
+  // Runtime version to roll back on every platform the config publishes,
+  // instead of the one the config resolves (`update revert --runtime-version`).
+  readonly runtimeVersion: string | undefined;
+  // Exact targets: roll back ONLY these platforms (∩ `platform`), each at its
+  // runtime; the config decides neither. `update revert --group` passes the
+  // reverted group's items so no other platform or runtime gets a directive.
+  readonly targets: PlatformRuntimeVersions | undefined;
 }
 
 export interface UpdateRollbackResult {
@@ -347,7 +350,15 @@ export const runUpdateRollback = (
     // runtime or publish under a stale slug.
     const config = yield* readExpoConfig(projectRoot, environmentVars);
     const projectSlug = yield* extractSlug(config);
-    const platforms = resolveUpdatePlatforms(config, options.platform);
+    const { targets } = options;
+    const platforms =
+      targets === undefined
+        ? resolveUpdatePlatforms(config, options.platform)
+        : (["ios", "android"] as const).filter(
+            (platform) =>
+              targets[platform] !== undefined &&
+              (options.platform === "all" || options.platform === platform),
+          );
     if (platforms.length === 0) {
       return yield* new UpdateRollbackError({
         message:
@@ -403,7 +414,8 @@ export const runUpdateRollback = (
           // for iOS and android.versionCode for Android, so the value differs by
           // platform and must be recomputed for each rollback target.
           const runtimeVersion =
-            options.runtimeVersions?.[platform] ??
+            targets?.[platform] ??
+            options.runtimeVersion ??
             (yield* resolveConfigRuntimeVersion({ config, platform, projectRoot }));
           return yield* createRollbackForPlatform({
             branch: options.branch,
