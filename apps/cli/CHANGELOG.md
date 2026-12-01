@@ -3,6 +3,18 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.91.0](https://github.com/aislopware/better-update/compare/%40better-update%2Fcli%400.90.0...%40better-update%2Fcli%400.91.0) (2026-12-01)
+
+### Features
+
+* **cli:** read eas.json build profiles the way EAS does ([65b8b07](https://github.com/aislopware/better-update/commit/65b8b0731aa905c7c5345a11641f59c94a11d9d6))
+
+### Bug Fixes
+
+* **cli:** address review of eas.json mapping and robot grant ([ef98c19](https://github.com/aislopware/better-update/commit/ef98c191c2e94b519ca997f3d18f01e26dfbad22))
+* **cli:** cache the env-vault key on credentials unlock ([df8cd44](https://github.com/aislopware/better-update/commit/df8cd44928e3feb83847a6384902a99ae551a7e8))
+* **cli:** unlock the vault before minting a robot and emit one envelope ([8e42641](https://github.com/aislopware/better-update/commit/8e426411699c0143c8d4ef6130d07348487c4271))
+
 ## [0.90.0](https://github.com/aislopware/better-update/compare/%40better-update%2Fcli%400.89.1...%40better-update%2Fcli%400.90.0) (2026-11-30)
 
 ### Features
