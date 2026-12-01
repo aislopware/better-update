@@ -5,6 +5,15 @@ import type { Kysely, SelectQueryBuilder } from "kysely";
 import type { DB } from "../db/schema";
 import type { Platform, UpdateAssetRefModel, UpdateModel } from "../models";
 
+/**
+ * `updates.is_embedded` of a baseline that a newer binary's baseline replaced
+ * for the same (branch, runtime version, platform). Servable queries read
+ * `is_embedded = 0` and the one-baseline-per-tuple index covers `= 1`, so a
+ * retired baseline is never served as an update and does not block the new
+ * one; the reaper may remove it once a newer row shields it.
+ */
+export const EMBEDDED_RETIRED = 2;
+
 // Row shape + the row->model mapper + the shared column selection for the
 // updates table, extracted from updates.ts to keep that adapter under the
 // file-length budget. Pure Kysely builders + a pure mapper; no I/O (the caller
@@ -47,6 +56,8 @@ export interface UpdateRow {
   fingerprint_hash: string | null;
   git_commit: string | null;
   git_dirty: number;
+  // 0 = an OTA update, 1 = the current embedded baseline of its tuple,
+  // 2 = a baseline replaced by a newer binary's (see EMBEDDED_RETIRED).
   is_embedded: number;
   // A correlated scalar subselect (COALESCE(SUM(...), 0)); Kysely types every
   // scalar subquery as nullable, so this mirrors the inferred row shape.
@@ -231,7 +242,8 @@ export const toUpdate = (row: UpdateRow) =>
     fingerprintHash: row.fingerprint_hash,
     gitCommit: row.git_commit,
     gitDirty: row.git_dirty === 1,
-    isEmbedded: row.is_embedded === 1,
+    // A retired baseline is still a baseline, never an OTA update.
+    isEmbedded: row.is_embedded !== 0,
     // SQL COALESCEs the SUM to 0, so the runtime value is always a number; the
     // `?? 0` only reconciles Kysely's defensively-nullable scalar-subquery type.
     totalAssetSize: row.total_asset_size ?? 0,

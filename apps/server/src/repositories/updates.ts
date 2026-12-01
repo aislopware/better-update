@@ -23,6 +23,7 @@ import {
 import {
   buildUpdateInsertStatements,
   describeUniqueConstraintConflict,
+  EMBEDDED_RETIRED,
   selectUpdateRow,
   toUpdate,
 } from "./update-row-mapping";
@@ -62,7 +63,8 @@ export interface UpdateRepository extends UpdateReaperQueries {
     // Conflict (not a defect) when a pinned `id` collides with a PK (clean 409).
   }) => Effect.Effect<UpdateModel, Conflict>;
 
-  readonly clearEmbeddedBaseline: (params: LatestTupleParams) => Effect.Effect<void>;
+  /** Retire the tuple's current embedded baseline (see EMBEDDED_RETIRED). */
+  readonly retireEmbeddedBaseline: (params: LatestTupleParams) => Effect.Effect<void>;
 
   // Delete a single update row (+ its update_assets) by id. Used by the
   // embedded-baseline idempotent re-register path (publish DO single-writer
@@ -207,13 +209,14 @@ export const UpdateRepoLive = Layer.succeed(UpdateRepo, {
       Effect.asVoid,
     ),
 
-  clearEmbeddedBaseline: (params) =>
+  retireEmbeddedBaseline: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
       yield* Effect.promise(async () =>
         db
           .updateTable("updates")
-          .set({ is_embedded: 0 })
+          // Not 0: that would make the old binary's bundle a servable update.
+          .set({ is_embedded: EMBEDDED_RETIRED })
           .where("branch_id", "=", params.branchId)
           .where("platform", "=", params.platform)
           .where("runtime_version", "=", params.runtimeVersion)

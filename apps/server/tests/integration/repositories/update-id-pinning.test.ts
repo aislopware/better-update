@@ -3,6 +3,7 @@ import { Effect, Layer } from "effect";
 
 import { publishUpdate } from "../../../src/application/publish-coordination";
 import { ChannelRepoLive } from "../../../src/repositories/channels";
+import { ManifestRepo, ManifestRepoLive } from "../../../src/repositories/manifest";
 import { ProjectRepoLive } from "../../../src/repositories/projects";
 import { UpdateRepo, UpdateRepoLive } from "../../../src/repositories/updates";
 import { runResultWithLayerAndEnv, runWithLayerAndEnv } from "../../helpers/runtime";
@@ -116,7 +117,7 @@ const baseInsert = async (overrides: {
     Effect.gen(function* () {
       const repo = yield* UpdateRepo;
       if (overrides.isEmbedded) {
-        yield* repo.clearEmbeddedBaseline({
+        yield* repo.retireEmbeddedBaseline({
           branchId: overrides.branchId,
           platform: "ios",
           runtimeVersion: overrides.runtimeVersion,
@@ -290,7 +291,8 @@ describe("UpdateRepo.insert — embedded-baseline id pinning", () => {
     )
       .bind(firstId)
       .first<{ isEmbedded: number }>();
-    expect(firstRow?.isEmbedded).toBe(0);
+    // Retired, not 0: 0 would make the old binary's bundle a servable update.
+    expect(firstRow?.isEmbedded).toBe(2);
   });
 
   it("insert() surfaces a typed Conflict (not a 500) on a duplicate id and never overwrites the original row", async () => {
@@ -404,6 +406,43 @@ describe("UpdateRepo.insert — embedded-baseline id pinning", () => {
       .bind(pinnedId)
       .first<{ hash: string }>();
     expect(launch?.hash).toBe(secondHash);
+  });
+
+  // A new binary on the same runtime replaces the baseline. The old binary's
+  // bundle must not become a servable update: a device would be offered it as
+  // the newest update, and revert could pick it as "previous".
+  it("never serves a replaced baseline as an update", async () => {
+    const rtv = "25.5.0";
+    const oldHash = `launch-pin-${suffix}-r1`;
+    const newHash = `launch-pin-${suffix}-r2`;
+    await insertAsset(oldHash);
+    await insertAsset(newHash);
+
+    const oldBaseline = await publishEmbedded({
+      id: `abababab-1111-2222-3333-${suffix}00000000`,
+      branchId,
+      runtimeVersion: rtv,
+      launchHash: oldHash,
+      message: "embedded-retire-1",
+    });
+    const newBaseline = await publishEmbedded({
+      id: `cdcdcdcd-1111-2222-3333-${suffix}00000000`,
+      branchId,
+      runtimeVersion: rtv,
+      launchHash: newHash,
+      message: "embedded-retire-2",
+    });
+    expect([oldBaseline.ok, newBaseline.ok]).toStrictEqual([true, true]);
+
+    const servable = await runWithLayerAndEnv(
+      Effect.gen(function* () {
+        const repo = yield* ManifestRepo;
+        return yield* repo.resolveUpdates({ branchId, platform: "ios", runtimeVersion: rtv });
+      }),
+      ManifestRepoLive,
+      env,
+    );
+    expect(servable).toStrictEqual([]);
   });
 
   it("publishUpdate rejects an embedded id already bound to a DIFFERENT project with a clean Conflict (no override)", async () => {

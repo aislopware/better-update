@@ -127,8 +127,10 @@ export const queryReapableUpdateBatch = (
             .where("branches.project_id", "=", params.projectId),
         )
         .where("updates.created_at", "<", params.cutoff)
-        // (1) NEVER reap the embedded baseline (always-servable first-launch patch base).
-        .where("updates.is_embedded", "=", 0)
+        // (1) NEVER reap the current embedded baseline (always-servable
+        // first-launch patch base). A retired one (EMBEDDED_RETIRED) is
+        // reapable like an update; the newer baseline shields it in (2).
+        .where("updates.is_embedded", "!=", 1)
         // (2) NEVER reap the newest servable per (branch, platform, rv): keep U only if
         // a strictly-newer sibling shields it (so the newest row is always kept).
         .where((eb) =>

@@ -45,6 +45,13 @@ const PATCH_CUTOFF = computeCutoff(30);
 // without tripping D1's 100-bound-parameter ceiling.
 const IN_CHUNK_THRESHOLD = 80;
 
+const embeddedColumn = (isEmbedded: boolean | "retired" | undefined) => {
+  if (isEmbedded === "retired") {
+    return 2;
+  }
+  return isEmbedded ? 1 : 0;
+};
+
 const insertUpdate = async (params: {
   readonly id: string;
   readonly branchId: string;
@@ -53,7 +60,8 @@ const insertUpdate = async (params: {
   readonly platform: string;
   readonly createdAt: string;
   readonly rolloutPercentage?: number;
-  readonly isEmbedded?: boolean;
+  // "retired": a baseline a newer binary's baseline replaced (is_embedded = 2).
+  readonly isEmbedded?: boolean | "retired";
 }) =>
   env.DB.prepare(
     `INSERT INTO "updates" ("id", "branch_id", "runtime_version", "platform", "message", "metadata_json", "group_id", "rollout_percentage", "is_rollback", "is_embedded", "created_at") VALUES (?, ?, ?, ?, ?, '{}', ?, ?, 0, ?, ?)`,
@@ -66,7 +74,7 @@ const insertUpdate = async (params: {
       `update ${params.id}`,
       params.groupId,
       params.rolloutPercentage ?? 100,
-      params.isEmbedded ? 1 : 0,
+      embeddedColumn(params.isEmbedded),
       params.createdAt,
     )
     .run();
@@ -101,6 +109,7 @@ describe("OTA reaper (real D1 + R2)", () => {
   const uEmbedded = `4444aaaa-0000-0000-0000-${suffix}00000000`;
   const uRolloutPrev = `5555aaaa-0000-0000-0000-${suffix}00000000`;
   const uRolloutNew = `6666aaaa-0000-0000-0000-${suffix}00000000`;
+  const uRetiredBaseline = `7777aaaa-0000-0000-0000-${suffix}00000000`;
 
   // launch asset of uOldUnref only
   const hashA = `hasha-${suffix}`;
@@ -209,6 +218,20 @@ describe("OTA reaper (real D1 + R2)", () => {
       await linkAsset(fillerId, fillerHash, true);
     }
 
+    // uRetiredBaseline: an old binary's replaced baseline on the unref branch.
+    // Not the current baseline, so it is reaped like an update (uRecent shields it).
+    await insertUpdate({
+      id: uRetiredBaseline,
+      branchId: branchUnref,
+      groupId: `grp-retired-${suffix}`,
+      runtimeVersion: rv,
+      platform: "ios",
+      createdAt: OLD,
+      isEmbedded: "retired",
+    });
+    await insertAsset(`hashrb-${suffix}`);
+    await linkAsset(uRetiredBaseline, `hashrb-${suffix}`, true);
+
     // uRecent: newest on unref branch (shields uOldUnref), references shared hashS.
     await insertUpdate({
       id: uRecent,
@@ -299,6 +322,12 @@ describe("OTA reaper (real D1 + R2)", () => {
       .bind(uOldUnref)
       .first<{ total: number }>();
     expect(oldAssets?.total).toBe(0);
+
+    // A retired baseline is reapable; only the current one is kept.
+    const retiredRow = await env.DB.prepare(`SELECT "id" FROM "updates" WHERE "id" = ?`)
+      .bind(uRetiredBaseline)
+      .first();
+    expect(retiredRow).toBeNull();
 
     // assets/{hashA} deleted from R2 AND its assets row gone (now-unshared).
     await expect(env.ASSETS_BUCKET.get(`assets/${hashA}`)).resolves.toBeNull();

@@ -309,7 +309,7 @@ export const publishUpdate = (params: PublishOperation) =>
 
     const isEmbedded = params.isEmbedded ?? false;
     // Exactly one embedded baseline may exist per (branch, runtimeVersion,
-    // platform): clear any prior baseline before inserting this one so the
+    // platform): retire any prior baseline before inserting this one so the
     // partial unique index does not conflict and the client's
     // `expo-embedded-update-id` resolves to the current binary's baseline.
     if (isEmbedded) {
@@ -327,7 +327,7 @@ export const publishUpdate = (params: PublishOperation) =>
         return conflict<PublishedUpdateEffectResult>(embeddedConflict);
       }
 
-      yield* updateRepo.clearEmbeddedBaseline({
+      yield* updateRepo.retireEmbeddedBaseline({
         branchId: params.branchId,
         platform: params.platform,
         runtimeVersion: params.runtimeVersion,

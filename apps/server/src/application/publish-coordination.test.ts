@@ -77,7 +77,7 @@ const makeRepos = (spy: Spy) => {
             ...(params.id === undefined ? {} : { id: params.id }),
           });
     },
-    clearEmbeddedBaseline: () => {
+    retireEmbeddedBaseline: () => {
       spy.clearCalls += 1;
       return Effect.void;
     },

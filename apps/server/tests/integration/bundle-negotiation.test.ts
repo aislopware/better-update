@@ -370,10 +370,10 @@ describe("embedded baseline — partial unique index + bundle resolution", () =>
     runUpdates(
       Effect.gen(function* () {
         const repo = yield* UpdateRepo;
-        // The publish coordinator clears the prior baseline first (see
+        // The publish coordinator retires the prior baseline first (see
         // application/publish-coordination.ts); mirror that to respect the
         // partial unique index.
-        yield* repo.clearEmbeddedBaseline({ branchId, platform: "ios", runtimeVersion });
+        yield* repo.retireEmbeddedBaseline({ branchId, platform: "ios", runtimeVersion });
         return yield* repo.insert({
           branchId,
           runtimeVersion,
@@ -411,7 +411,8 @@ describe("embedded baseline — partial unique index + bundle resolution", () =>
     )
       .bind(first.id)
       .first<{ isEmbedded: number }>();
-    expect(firstRow?.isEmbedded).toBe(0);
+    // Retired (2), not served as an update (0).
+    expect(firstRow?.isEmbedded).toBe(2);
 
     // On first launch the embedded update is the launched/current update, so the
     // device sends it as expo-current-update-id and the server patches against
