@@ -14,6 +14,8 @@ export interface ExitFailure {
   readonly hint?: string | undefined;
   /** Optional machine-readable state left behind; the JSON envelope's `data`. */
   readonly data?: unknown;
+  /** Optional lines printed after the message in human mode only (JSON has `data`). */
+  readonly detail?: string | undefined;
 }
 
 /**
@@ -44,7 +46,9 @@ export const exitWith = (
       });
       yield* Console.log(serializeEnvelope(envelope));
     } else {
-      yield* Console.error(failure.message);
+      yield* Console.error(
+        failure.detail === undefined ? failure.message : `${failure.message}\n${failure.detail}`,
+      );
     }
     const runtime = yield* CliRuntime;
     yield* runtime.setExitCode(code);

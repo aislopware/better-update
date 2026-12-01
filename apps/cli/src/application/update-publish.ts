@@ -43,6 +43,7 @@ import type {
   BuildFailedError,
   DirtyRepoError,
   InteractiveProhibitedError,
+  PartialCompletionError,
   ProjectNotLinkedError,
   EnvExportError,
   RuntimeVersionError,
@@ -180,7 +181,8 @@ export const runUpdatePublish = (
   | EnvExportError
   | BuildFailedError
   | DirtyRepoError
-  | InteractiveProhibitedError,
+  | InteractiveProhibitedError
+  | PartialCompletionError,
   | ApiClientService
   | CliRuntime
   | UpdateAssetUploader
@@ -331,7 +333,8 @@ export const runUpdatePublish = (
       });
 
       // One platform at a time; a failure after an earlier platform went live
-      // reports what is already published (the error envelope's data.published).
+      // keeps its tag + exit code and reports what is already published (the
+      // error envelope's data.published), and is never auto-login-retried.
       const results = yield* publishPlatformsInOrder({
         platforms,
         groupId,

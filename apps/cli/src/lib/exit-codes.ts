@@ -73,20 +73,26 @@ export class EnvExportError extends Data.TaggedError("EnvExportError")<{
   readonly message: string;
 }> {}
 
-/** An update that went live before a later platform of the same publish failed. */
-export interface PublishedUpdateRef {
-  readonly platform: "ios" | "android";
-  readonly updateId: string;
-  readonly groupId: string;
-}
-
 export class UpdatePublishError extends Data.TaggedError("UpdatePublishError")<{
   readonly message: string;
-  /** Set on a partial publish; rendered as the `--json` error envelope's `data`. */
-  readonly data?: {
-    readonly published: readonly PublishedUpdateRef[];
-    readonly failedPlatform: "ios" | "android";
-  };
+}> {}
+
+/**
+ * A failure that struck after the command had already changed something (a
+ * partial `update publish`: iOS live, Android failed). It wraps the ORIGINAL
+ * failure — a tagged error or a defect — whose tag and exit code the command
+ * boundary reports unchanged, and adds what was done: `data` becomes the
+ * `--json` error envelope's `data`, `detail` is appended to the human message.
+ *
+ * Its own tag is in no exit-code map and is not `AuthRequiredError`, so the
+ * boundary's auto-login retry can never re-run a command that already had
+ * effects (a retried publish would publish the live platform a second time).
+ */
+export class PartialCompletionError extends Data.TaggedError("PartialCompletionError")<{
+  readonly message: string;
+  readonly failure: unknown;
+  readonly data: unknown;
+  readonly detail: string;
 }> {}
 
 export class UpdateRollbackError extends Data.TaggedError("UpdateRollbackError")<{

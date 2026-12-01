@@ -4,8 +4,10 @@ import { TestConsole } from "effect/testing";
 
 import { handleCommandErrors } from "../lib/command-errors";
 import { CommandName } from "../lib/command-output";
-import { BuildFailedError, UpdatePublishError } from "../lib/exit-codes";
+import { AuthRequiredError, BuildFailedError, PartialCompletionError } from "../lib/exit-codes";
+import { makeInteractiveModeLayer } from "../lib/interactive-mode";
 import { makeOutputModeLayer } from "../lib/output-mode";
+import { retryOnceAfterLogin } from "../lib/run-command";
 import { failureError } from "../lib/test-utils";
 import { CliRuntime } from "../services/cli-runtime";
 import { publishPlatformsInOrder } from "./update-publish-partial";
@@ -20,11 +22,16 @@ const androidExportFailed = new BuildFailedError({
   message: "expo export failed for android",
 });
 
-// iOS publishes, then Android's export fails — the iOS update is already live.
-const iosThenAndroidFails = (platform: Platform) =>
-  platform === "ios"
-    ? Effect.succeed({ platform, updateId: "upd_ios_example", runtimeVersion: "1.0.0" })
-    : Effect.fail(androidExportFailed);
+const publishedIos = (platform: Platform) =>
+  Effect.succeed({ platform, updateId: "upd_ios_example", runtimeVersion: "1.0.0" });
+
+// iOS publishes, then Android fails — the iOS update is already live.
+const iosThen =
+  <Err>(androidFailure: Effect.Effect<never, Err>) =>
+  (platform: Platform) =>
+    platform === "ios" ? publishedIos(platform) : androidFailure;
+
+const iosThenAndroidExportFails = iosThen(Effect.fail(androidExportFailed));
 
 const exitCodes = () => {
   const codes: number[] = [];
@@ -48,6 +55,11 @@ const boundary = (json: boolean, runtime: ReturnType<typeof exitCodes>) =>
     ),
   );
 
+const expectedData = {
+  published: [{ platform: "ios", updateId: "upd_ios_example", groupId: GROUP_ID }],
+  failedPlatform: "android",
+};
+
 describe(publishPlatformsInOrder, () => {
   it.effect("returns every platform's result when all succeed", () =>
     Effect.gen(function* () {
@@ -65,75 +77,159 @@ describe(publishPlatformsInOrder, () => {
       const exit = yield* publishPlatformsInOrder({
         platforms: ["android", "ios"],
         groupId: GROUP_ID,
-        publishOne: iosThenAndroidFails,
+        publishOne: iosThenAndroidExportFails,
       }).pipe(Effect.exit);
       expect(failureError(exit)).toBe(androidExportFailed);
     }),
   );
 
-  it.effect("names the live updates when a later platform fails", () =>
+  it.effect("wraps a later failure, keeping the original error inside", () =>
     Effect.gen(function* () {
       const exit = yield* publishPlatformsInOrder({
         platforms: ["ios", "android"],
         groupId: GROUP_ID,
-        publishOne: iosThenAndroidFails,
+        publishOne: iosThenAndroidExportFails,
       }).pipe(Effect.exit);
       expect(Exit.isFailure(exit)).toBe(true);
       const error = failureError(exit);
-      expect(error).toBeInstanceOf(UpdatePublishError);
-      expect(error).toMatchObject({
-        data: {
-          published: [{ platform: "ios", updateId: "upd_ios_example", groupId: GROUP_ID }],
-          failedPlatform: "android",
-        },
-      });
+      expect(error).toBeInstanceOf(PartialCompletionError);
+      expect(error).toMatchObject({ failure: androidExportFailed, data: expectedData });
+    }),
+  );
+
+  it.effect("a defect after a live platform also reports what went live", () =>
+    Effect.gen(function* () {
+      const exit = yield* publishPlatformsInOrder({
+        platforms: ["ios", "android"],
+        groupId: GROUP_ID,
+        publishOne: iosThen(Effect.die(new Error("boom"))),
+      }).pipe(Effect.exit);
+      const error = failureError(exit);
+      expect(error).toBeInstanceOf(PartialCompletionError);
+      expect(error).toMatchObject({ data: expectedData });
+      expect(error!.failure).toStrictEqual(new Error("boom"));
     }),
   );
 });
 
 describe("partial publish at the command boundary", () => {
-  it.effect("--json: the error envelope carries data.published, exit 7", () => {
+  it.effect("--json: original tag + exit code, data.published in the envelope", () => {
     const runtime = exitCodes();
     return Effect.gen(function* () {
       yield* handleCommandErrors(
         publishPlatformsInOrder({
           platforms: ["ios", "android"],
           groupId: GROUP_ID,
-          publishOne: iosThenAndroidFails,
+          publishOne: iosThenAndroidExportFails,
         }),
       );
       const lines = yield* TestConsole.logLines;
       expect(lines).toHaveLength(1);
-      const envelope = JSON.parse(String(lines[0])) as Record<string, unknown>;
-      expect(envelope).toMatchObject({
+      expect(JSON.parse(String(lines[0]))).toMatchObject({
         ok: false,
         command: "update.publish",
-        error: { code: 7, tag: "UpdatePublishError" },
-        data: {
-          published: [{ platform: "ios", updateId: "upd_ios_example", groupId: GROUP_ID }],
-          failedPlatform: "android",
-        },
+        error: { code: 6, tag: "BuildFailedError", message: "expo export failed for android" },
+        data: expectedData,
       });
-      expect(runtime.codes).toStrictEqual([7]);
+      expect(runtime.codes).toStrictEqual([6]);
     }).pipe(boundary(true, runtime));
   });
 
-  it.effect("human mode: stderr lists what went live before the failure", () => {
+  it.effect("--json: a defect exits 1 and still carries data.published", () => {
     const runtime = exitCodes();
     return Effect.gen(function* () {
       yield* handleCommandErrors(
         publishPlatformsInOrder({
           platforms: ["ios", "android"],
           groupId: GROUP_ID,
-          publishOne: iosThenAndroidFails,
+          publishOne: iosThen(Effect.die(new Error("boom"))),
+        }),
+      );
+      const lines = yield* TestConsole.logLines;
+      expect(JSON.parse(String(lines[0]))).toMatchObject({
+        error: { code: 1, tag: "Unknown", message: "boom" },
+        data: expectedData,
+      });
+      expect(runtime.codes).toStrictEqual([1]);
+    }).pipe(boundary(true, runtime));
+  });
+
+  it.effect("human mode: the original message, then what went live", () => {
+    const runtime = exitCodes();
+    return Effect.gen(function* () {
+      yield* handleCommandErrors(
+        publishPlatformsInOrder({
+          platforms: ["ios", "android"],
+          groupId: GROUP_ID,
+          publishOne: iosThenAndroidExportFails,
         }),
       );
       const stderr = (yield* TestConsole.errorLines).map(String).join("\n");
-      expect(stderr).toContain("Publishing android failed: expo export failed for android");
-      expect(stderr).toContain(`group ${GROUP_ID} were already published and are live`);
+      expect(stderr.split("\n")[0]).toBe("expo export failed for android");
+      expect(stderr).toContain(`group ${GROUP_ID} were already published (they are live)`);
       expect(stderr).toContain("ios: upd_ios_example");
       expect(stderr).toContain("--platform android");
       expect(yield* TestConsole.logLines).toStrictEqual([]);
+      expect(runtime.codes).toStrictEqual([6]);
     }).pipe(boundary(false, runtime));
+  });
+});
+
+describe("auto-login retry vs partial publish", () => {
+  const countingRun = (androidFailure: Effect.Effect<never, AuthRequiredError>) => {
+    const calls: Platform[] = [];
+    const logins: number[] = [];
+    const publish = publishPlatformsInOrder({
+      platforms: ["ios", "android"],
+      groupId: GROUP_ID,
+      publishOne: (platform) =>
+        Effect.suspend(() => {
+          calls.push(platform);
+          return iosThen(androidFailure)(platform);
+        }),
+    });
+    const login = Effect.sync(() => {
+      logins.push(1);
+    });
+    return { calls, logins, run: retryOnceAfterLogin(publish, login) };
+  };
+
+  it.effect("never logs in and re-runs once a platform is live", () => {
+    const { calls, logins, run } = countingRun(
+      Effect.fail(new AuthRequiredError({ message: "session expired" })),
+    );
+    return Effect.gen(function* () {
+      const exit = yield* run.pipe(Effect.exit);
+      expect(failureError(exit)).toBeInstanceOf(PartialCompletionError);
+      expect(logins).toStrictEqual([]);
+      expect(calls).toStrictEqual(["ios", "android"]);
+    }).pipe(Effect.provide(makeInteractiveModeLayer(true)));
+  });
+
+  it.effect("still logs in and retries when nothing is live yet", () => {
+    const calls: number[] = [];
+    const logins: number[] = [];
+    const firstPlatformAuthFails = publishPlatformsInOrder({
+      platforms: ["ios"],
+      groupId: GROUP_ID,
+      publishOne: (platform) =>
+        Effect.suspend(() => {
+          calls.push(calls.length);
+          return calls.length === 1
+            ? Effect.fail(new AuthRequiredError({ message: "session expired" }))
+            : publishedIos(platform);
+        }),
+    });
+    return Effect.gen(function* () {
+      const results = yield* retryOnceAfterLogin(
+        firstPlatformAuthFails,
+        Effect.sync(() => {
+          logins.push(1);
+        }),
+      );
+      expect(results).toHaveLength(1);
+      expect(logins).toStrictEqual([1]);
+      expect(calls).toHaveLength(2);
+    }).pipe(Effect.provide(makeInteractiveModeLayer(true)));
   });
 });

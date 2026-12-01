@@ -38,29 +38,43 @@ const isAuthRequiredError = (error: unknown): boolean =>
   "_tag" in error &&
   error._tag === "AuthRequiredError";
 
+/**
+ * Retry `effect` once through `login` when it fails with `AuthRequiredError`
+ * and prompts are allowed. Only a BARE `AuthRequiredError` qualifies: a
+ * failure wrapped in `PartialCompletionError` (the command already changed
+ * something, e.g. a publish with iOS live) is never retried, since re-running
+ * would repeat that work.
+ */
+export const retryOnceAfterLogin = <Value, Err, Req, LoginErr, LoginReq>(
+  effect: Effect.Effect<Value, Err, Req>,
+  login: Effect.Effect<void, LoginErr, LoginReq>,
+): Effect.Effect<Value, Err | LoginErr, Req | InteractiveMode | LoginReq> =>
+  effect.pipe(
+    Effect.catch((error) =>
+      Effect.gen(function* () {
+        const mode = yield* InteractiveMode;
+        if (!mode.allow || !isAuthRequiredError(error)) {
+          return yield* Effect.fail(error);
+        }
+        yield* login;
+        // The retry is not wrapped again: a second auth failure surfaces.
+        return yield* effect;
+      }),
+    ),
+  );
+
 const withAutoLogin = <Value, Err, Req>(
   effect: Effect.Effect<Value, Err, Req>,
-): Effect.Effect<Value, Err | LoginFailure, Req | InteractiveMode | LoginRequirements> => {
-  const attempt = (
-    depth: number,
-  ): Effect.Effect<Value, Err | LoginFailure, Req | InteractiveMode | LoginRequirements> =>
-    effect.pipe(
-      Effect.catch((error) =>
-        Effect.gen(function* () {
-          const mode = yield* InteractiveMode;
-          if (depth >= 1 || !mode.allow || !isAuthRequiredError(error)) {
-            return yield* Effect.fail(error);
-          }
-          yield* Console.log("");
-          yield* Console.log("Authentication required.");
-          yield* runLogin({ manualApiKey: false });
-          yield* Console.log("");
-          return yield* attempt(depth + 1);
-        }),
-      ),
-    );
-  return attempt(0);
-};
+): Effect.Effect<Value, Err | LoginFailure, Req | InteractiveMode | LoginRequirements> =>
+  retryOnceAfterLogin(
+    effect,
+    Effect.gen(function* () {
+      yield* Console.log("");
+      yield* Console.log("Authentication required.");
+      yield* runLogin({ manualApiKey: false });
+      yield* Console.log("");
+    }),
+  );
 
 /**
  * Wrap a command's success value in the schema-versioned success envelope when

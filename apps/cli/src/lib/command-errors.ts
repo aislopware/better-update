@@ -1,6 +1,7 @@
 import { Context, Effect, Layer, PlatformError } from "effect";
 
 import { exitWith } from "../application/command-exit";
+import { PartialCompletionError } from "./exit-codes";
 import { formatCause } from "./format-error";
 
 import type { CliRuntime } from "../services/cli-runtime";
@@ -104,8 +105,6 @@ interface TaggedFailure {
   readonly _tag: string;
   readonly message: string;
   readonly hint?: unknown;
-  /** Machine-readable state the failure left behind; becomes the envelope `data`. */
-  readonly data?: unknown;
 }
 
 const isTaggedFailure = (error: unknown): error is TaggedFailure =>
@@ -116,11 +115,19 @@ const isTaggedFailure = (error: unknown): error is TaggedFailure =>
   "message" in error &&
   typeof error.message === "string";
 
+/** What a {@link PartialCompletionError} adds on top of its wrapped failure. */
+interface CompletedWork {
+  readonly data?: unknown;
+  readonly detail?: string;
+}
+
 /**
  * Map every failure to its exit code + error envelope so the resulting
  * effect's failure channel is `never`. Tags outside the policy exit 1 with the
  * squashed cause; interruption (Ctrl-C at a prompt) is not a failure and passes
- * through to the runtime, which exits 130.
+ * through to the runtime, which exits 130. A {@link PartialCompletionError} is
+ * reported as the failure it wraps (same tag and exit code), plus its `data`
+ * (envelope) and `detail` (human message).
  */
 export const handleCommandErrors = <Requirements>(
   effect: Effect.Effect<unknown, unknown, Requirements>,
@@ -129,20 +136,25 @@ export const handleCommandErrors = <Requirements>(
     const policy = yield* ExitCodePolicy;
     return yield* effect.pipe(
       Effect.asVoid,
-      Effect.catch((error) => {
+      Effect.catch((error_) => {
+        const error = error_ instanceof PartialCompletionError ? error_.failure : error_;
+        const completed: CompletedWork =
+          error_ instanceof PartialCompletionError
+            ? { data: error_.data, detail: error_.detail }
+            : {};
         if (!isTaggedFailure(error)) {
-          return exitWith(1, { tag: "Unknown", message: formatCause(error) });
+          return exitWith(1, { tag: "Unknown", message: formatCause(error), ...completed });
         }
         const code = policy[error._tag];
         if (code === undefined) {
-          return exitWith(1, { tag: "Unknown", message: formatCause(error) });
+          return exitWith(1, { tag: "Unknown", message: formatCause(error), ...completed });
         }
         const format = TAG_MESSAGE[error._tag];
         return exitWith(code, {
           tag: error._tag,
           message: format ? format(error) : error.message,
           hint: typeof error.hint === "string" ? error.hint : undefined,
-          data: error.data,
+          ...completed,
         });
       }),
     );
