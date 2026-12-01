@@ -67,4 +67,39 @@ describe(r2FallibleRead, () => {
       expect(error).toStrictEqual(new R2ReadError({ cause: "timeout" }));
     }),
   );
+
+  it.effect("hands a value that arrives after the budget to discardLate", () =>
+    Effect.gen(function* () {
+      const late = Promise.withResolvers<string>();
+      const discarded: string[] = [];
+      const fiber = yield* Effect.forkChild(
+        Effect.flip(
+          r2FallibleRead(
+            async () => late.promise,
+            (value) => discarded.push(value),
+          ),
+        ),
+      );
+      yield* TestClock.adjust("1 second");
+      expect(yield* Fiber.join(fiber)).toStrictEqual(new R2ReadError({ cause: "timeout" }));
+
+      late.resolve("object");
+      yield* Effect.promise(async () => late.promise);
+      yield* Effect.yieldNow;
+      expect(discarded).toStrictEqual(["object"]);
+    }),
+  );
+
+  it.effect("does not discard a value it returned", () =>
+    Effect.gen(function* () {
+      const discarded: string[] = [];
+      expect(
+        yield* r2FallibleRead(
+          async () => "object",
+          (value) => discarded.push(value),
+        ),
+      ).toBe("object");
+      expect(discarded).toStrictEqual([]);
+    }),
+  );
 });

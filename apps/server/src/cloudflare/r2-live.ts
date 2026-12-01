@@ -24,11 +24,28 @@ const R2_FALLBACK_READ_BUDGET = "1 second";
  * Run an R2 read the caller can do without: fail with {@link R2ReadError}
  * instead of dying, after a short retry and a hard time budget, so the caller
  * can serve its fallback.
+ *
+ * Giving up does not stop the call: an attempt cut off by the budget may still
+ * resolve later. `discardLate` receives that late value, so the caller can
+ * release what it holds (an R2 object's body stream) instead of leaking it.
  */
 export const r2FallibleRead = <Success>(
   operation: () => Promise<Success>,
+  discardLate: (late: Success) => void = () => undefined,
 ): Effect.Effect<Success, R2ReadError> =>
-  Effect.tryPromise({ try: operation, catch: (cause) => new R2ReadError({ cause }) }).pipe(
+  Effect.suspend(() => {
+    const pending = operation();
+    return Effect.tryPromise({
+      try: async () => pending,
+      catch: (cause) => new R2ReadError({ cause }),
+    }).pipe(
+      Effect.onInterrupt(() =>
+        Effect.sync(() => {
+          pending.then(discardLate, () => undefined);
+        }),
+      ),
+    );
+  }).pipe(
     Effect.retry(R2_FALLBACK_RETRY_POLICY),
     Effect.timeoutOrElse({
       duration: R2_FALLBACK_READ_BUDGET,

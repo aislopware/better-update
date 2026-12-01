@@ -84,7 +84,13 @@ export const BundleRepoLive = Layer.succeed(BundleRepo, {
   getPatch: (params) =>
     Effect.gen(function* () {
       const env = yield* cloudflareEnv;
-      const object = yield* r2FallibleRead(async () => env.ASSETS_BUCKET.get(params.key));
+      // A patch that arrives after the budget is never served: cancel its body.
+      const object = yield* r2FallibleRead(
+        async () => env.ASSETS_BUCKET.get(params.key),
+        (late) => {
+          late?.body.cancel().catch(() => undefined);
+        },
+      );
       return object ? toStoredBlob(object) : null;
     }),
 
