@@ -9,6 +9,7 @@ import type { Ignore } from "ignore";
 
 import { CliRuntime } from "../services/cli-runtime";
 import { runBuildHook } from "./build-hooks";
+import { withBuildIdentity } from "./build-identity-env";
 import { withOptionalPermit } from "./optional-mutex";
 import { printHuman } from "./output";
 import { copyProjectTree } from "./staging-copy";
@@ -337,10 +338,9 @@ export const prepareStagingProject = (
       .exists(path.join(workspaceRoot, "package.json"))
       .pipe(Effect.orElseSucceed(() => false));
     if (hasPackageJson) {
-      const commandEnv = yield* runtime.commandEnvironment({
-        ...input.envVars,
-        BETTER_UPDATE_BUILD_WORKINGDIR: stagingRoot,
-      });
+      const commandEnv = yield* runtime.commandEnvironment(
+        withBuildIdentity(input.envVars, { BETTER_UPDATE_BUILD_WORKINGDIR: stagingRoot }),
+      );
       yield* runBuildHook({
         name: "eas-build-pre-install",
         projectRoot,

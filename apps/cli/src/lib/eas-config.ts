@@ -3,6 +3,7 @@ import path from "node:path";
 import { asRecord, asVersionSlot, compact } from "@better-update/type-guards";
 import { FileSystem, Effect } from "effect";
 
+import { formatFromEasBuildType } from "./eas-android-format";
 import { parseDesktopProfile } from "./eas-desktop-config";
 import { parseMacosProfile } from "./eas-macos-config";
 import {
@@ -248,7 +249,7 @@ const parseAndroidProfile = (raw: unknown): EasAndroidProfile | undefined => {
   const buildType = asAndroidBuildType(record["buildType"]);
   const flavor = asStringValue(record["flavor"]);
   const gradleCommand = asStringValue(record["gradleCommand"]);
-  const format = asAndroidFormat(record["format"]);
+  const format = asAndroidFormat(record["format"]) ?? formatFromEasBuildType(record["buildType"]);
   const distribution = asAndroidDistribution(record["distribution"]);
   const universalApk = asBooleanValue(record["universalApk"]);
   const autoIncrement = asAndroidAutoIncrement(record["autoIncrement"]);

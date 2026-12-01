@@ -95,12 +95,16 @@ export const detectPlatformGeneric = (
       return explicit;
     }
     const candidates: Platform[] = [];
-    // A profile section is the strongest signal; otherwise fall back to dir
-    // presence so a single-platform native repo "just builds".
+    // The platforms the profile names are the strongest signal; otherwise fall
+    // back to dir presence so a single-platform native repo "just builds".
+    const declared = context.profile.declaredPlatforms;
     const wantsIos =
-      context.profile.ios !== undefined || context.profile.customCommand?.ios !== undefined;
+      (declared === undefined ? context.profile.ios !== undefined : declared.includes("ios")) ||
+      context.profile.customCommand?.ios !== undefined;
     const wantsAndroid =
-      context.profile.android !== undefined || context.profile.customCommand?.android !== undefined;
+      (declared === undefined
+        ? context.profile.android !== undefined
+        : declared.includes("android")) || context.profile.customCommand?.android !== undefined;
     if (wantsIos && (context.hasIosDir || context.profile.customCommand?.ios !== undefined)) {
       candidates.push("ios");
     }

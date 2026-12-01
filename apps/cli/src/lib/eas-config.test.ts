@@ -136,6 +136,44 @@ describe(resolveEasBuildProfile, () => {
     }),
   );
 
+  it.effect("reads EAS android.buildType apk / app-bundle as the artifact format", () =>
+    Effect.gen(function* () {
+      const config = yield* parseEasConfig(
+        JSON.stringify({
+          build: {
+            base: { distribution: "store" },
+            bff: { extends: "base", distribution: "internal", android: { buildType: "apk" } },
+            bundle: { extends: "base", android: { buildType: "app-bundle" } },
+            explicit: { android: { buildType: "apk", format: "aab" } },
+          },
+        }),
+      );
+      const bff = yield* resolveEasBuildProfile(config, "bff");
+      expect(bff.android?.format).toBe("apk");
+      // The EAS values are artifact kinds, not the Gradle variant.
+      expect(bff.android?.buildType).toBeUndefined();
+      const bundle = yield* resolveEasBuildProfile(config, "bundle");
+      expect(bundle.android?.format).toBe("aab");
+      const explicit = yield* resolveEasBuildProfile(config, "explicit");
+      expect(explicit.android?.format).toBe("aab");
+    }),
+  );
+
+  it.effect("lets an overlay's EAS buildType override the base profile's format", () =>
+    Effect.gen(function* () {
+      const config = yield* parseEasConfig(
+        JSON.stringify({
+          build: {
+            base: { android: { format: "aab" } },
+            apk: { extends: "base", android: { buildType: "apk" } },
+          },
+        }),
+      );
+      const profile = yield* resolveEasBuildProfile(config, "apk");
+      expect(profile.android?.format).toBe("apk");
+    }),
+  );
+
   it.effect("resolves multi-level extends chains", () =>
     Effect.gen(function* () {
       const config = yield* parseEasConfig(

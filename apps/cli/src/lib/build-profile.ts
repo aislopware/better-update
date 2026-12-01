@@ -119,6 +119,14 @@ export interface BuildProfile {
   readonly withoutCredentials?: boolean;
   /** Custom-command escape hatch (per platform) — overrides native build invocation. */
   readonly customCommand?: CustomCommandProfile;
+  /**
+   * Mobile platforms the profile names (an `ios` / `android` section, the
+   * shared `distribution`, `developmentClient`), or both when it names none.
+   * Only used to pick a platform when `--platform` is omitted: `ios` and
+   * `android` are filled in for every mobile profile, as on EAS, so an explicit
+   * `--platform` builds either one.
+   */
+  readonly declaredPlatforms?: readonly Platform[];
 }
 
 export type RawRuntimeVersion = string | { readonly policy: string };
@@ -141,7 +149,7 @@ export interface RuntimeVersionMeta {
   readonly rawRuntimeVersion: RawRuntimeVersion | undefined;
 }
 
-const deriveIosDistribution = (eas: EasBuildProfile): IosDistribution | undefined => {
+const deriveIosDistribution = (eas: EasBuildProfile): IosDistribution => {
   const override = eas.ios?.distribution;
   if (override) {
     return override;
@@ -152,13 +160,11 @@ const deriveIosDistribution = (eas: EasBuildProfile): IosDistribution | undefine
   if (eas.distribution === "internal") {
     return "ad-hoc";
   }
-  if (eas.distribution === "store") {
-    return "app-store";
-  }
-  return undefined;
+  // `store` is also EAS's default when the profile sets no `distribution`.
+  return "app-store";
 };
 
-const deriveAndroidFormat = (eas: EasBuildProfile): "apk" | "aab" | undefined => {
+const deriveAndroidFormat = (eas: EasBuildProfile): "apk" | "aab" => {
   if (eas.android?.format) {
     return eas.android.format;
   }
@@ -171,7 +177,8 @@ const deriveAndroidFormat = (eas: EasBuildProfile): "apk" | "aab" | undefined =>
   if (eas.developmentClient === true) {
     return "apk";
   }
-  return undefined;
+  // EAS default: `distribution: "store"`, built as an app bundle.
+  return "aab";
 };
 
 const deriveAndroidDistribution = (
@@ -192,6 +199,36 @@ const hasIosIntent = (eas: EasBuildProfile): boolean =>
 
 const hasAndroidIntent = (eas: EasBuildProfile): boolean =>
   eas.android !== undefined || eas.distribution !== undefined || eas.developmentClient === true;
+
+const hasDesktopSection = (eas: EasBuildProfile): boolean =>
+  eas.macos !== undefined ||
+  eas.windows !== undefined ||
+  eas.linux !== undefined ||
+  eas.custom?.macos !== undefined ||
+  eas.custom?.windows !== undefined ||
+  eas.custom?.linux !== undefined;
+
+/**
+ * Whether the profile builds iOS / Android at all. EAS treats every build
+ * profile as both, defaulting `distribution` to `store`; the one kind of
+ * profile that is not a mobile profile here is a desktop-only one (a `macos`,
+ * `windows` or `linux` section and nothing mobile).
+ */
+const isMobileProfile = (eas: EasBuildProfile): boolean =>
+  hasIosIntent(eas) ||
+  hasAndroidIntent(eas) ||
+  eas.custom?.ios !== undefined ||
+  eas.custom?.android !== undefined ||
+  !hasDesktopSection(eas);
+
+/** See `BuildProfile.declaredPlatforms`. */
+const declaredMobilePlatforms = (eas: EasBuildProfile): readonly Platform[] => {
+  const declared: readonly Platform[] = [
+    ...(hasIosIntent(eas) || eas.custom?.ios !== undefined ? (["ios"] as const) : []),
+    ...(hasAndroidIntent(eas) || eas.custom?.android !== undefined ? (["android"] as const) : []),
+  ];
+  return declared.length === 0 ? ["ios", "android"] : declared;
+};
 
 const resolveIosAutoIncrement = (eas: EasBuildProfile): IosAutoIncrement | undefined => {
   const override = eas.ios?.autoIncrement;
@@ -235,14 +272,8 @@ const resolveAndroidAutoIncrement = (eas: EasBuildProfile): AndroidAutoIncrement
   return undefined;
 };
 
-const toIosProfile = (eas: EasBuildProfile): IosProfile | undefined => {
-  if (!hasIosIntent(eas)) {
-    return undefined;
-  }
+const toIosProfile = (eas: EasBuildProfile): IosProfile => {
   const distribution = deriveIosDistribution(eas);
-  if (!distribution) {
-    return undefined;
-  }
   const ios: EasIosProfile = eas.ios ?? {};
   const autoIncrement = resolveIosAutoIncrement(eas);
   // EAS parity: `developmentClient: true` forces Xcode `Debug` configuration
@@ -268,14 +299,8 @@ const toIosProfile = (eas: EasBuildProfile): IosProfile | undefined => {
   });
 };
 
-const toAndroidProfile = (eas: EasBuildProfile): AndroidProfile | undefined => {
-  if (!hasAndroidIntent(eas)) {
-    return undefined;
-  }
+const toAndroidProfile = (eas: EasBuildProfile): AndroidProfile => {
   const format = deriveAndroidFormat(eas);
-  if (!format) {
-    return undefined;
-  }
   const android: EasAndroidProfile = eas.android ?? {};
   const distribution = deriveAndroidDistribution(eas, format);
   const autoIncrement = resolveAndroidAutoIncrement(eas);
@@ -344,8 +369,9 @@ const toDesktopProfile = (
 ): DesktopProfile | undefined => section ?? (custom === undefined ? undefined : {});
 
 export const fromGenericProfile = (eas: EasBuildProfile, profileName: string): BuildProfile => {
-  const ios = toIosProfile(eas);
-  const android = toAndroidProfile(eas);
+  const mobile = isMobileProfile(eas);
+  const ios = mobile ? toIosProfile(eas) : undefined;
+  const android = mobile ? toAndroidProfile(eas) : undefined;
   const macos = toMacosProfile(eas);
   const windows = toDesktopProfile(eas.windows, eas.custom?.windows);
   const linux = toDesktopProfile(eas.linux, eas.custom?.linux);
@@ -363,6 +389,7 @@ export const fromGenericProfile = (eas: EasBuildProfile, profileName: string): B
     developmentClient: eas.developmentClient,
     withoutCredentials: eas.withoutCredentials,
     customCommand: eas.custom,
+    declaredPlatforms: mobile ? declaredMobilePlatforms(eas) : undefined,
   });
 };
 

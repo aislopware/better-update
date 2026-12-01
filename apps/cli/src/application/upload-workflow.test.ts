@@ -253,6 +253,8 @@ describe(runUploadWorkflow, () => {
     }),
   );
 
+  // Every mobile profile resolves both platforms (EAS parity); only a
+  // desktop-only profile has no ios section.
   it.effect("fails with BuildProfileError when the profile has no ios section", () =>
     Effect.gen(function* () {
       const project = setupProject({
@@ -260,7 +262,7 @@ describe(runUploadWorkflow, () => {
           build: {
             production: {
               environment: "production",
-              android: { distribution: "direct", format: "apk" },
+              macos: { artifact: "dmg" },
             },
           },
         },

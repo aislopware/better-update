@@ -14,6 +14,8 @@ import type { AppMeta, BuildProfile } from "./platform-build";
 export interface BuildMeta {
   readonly appMeta: AppMeta;
   readonly runtimeVersion: string | undefined;
+  /** Expo config `updates.url` (Expo path only), checked against this project's manifest URL. */
+  readonly updatesUrl?: string | undefined;
 }
 
 /**
@@ -64,5 +66,10 @@ export const resolveExpoBuildMeta = (params: {
       sdkVersion: bumpedConfig.sdkVersion,
       ...compact({ fingerprint: params.fingerprint }),
     });
-    return { appMeta, runtimeVersion };
+    const rawUpdatesUrl = bumpedConfig.updates?.url;
+    return {
+      appMeta,
+      runtimeVersion,
+      updatesUrl: typeof rawUpdatesUrl === "string" ? rawUpdatesUrl : undefined,
+    };
   });

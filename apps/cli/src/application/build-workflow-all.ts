@@ -1,5 +1,6 @@
 import { Effect, Result, Semaphore } from "effect";
 
+import { warnIgnoredEasFields } from "../lib/eas-ignored-fields";
 import { InvalidArgumentError } from "../lib/exit-codes";
 import { platformLogPrefix, withLogPrefix } from "../lib/log-prefix";
 import { printHuman } from "../lib/output";
@@ -53,6 +54,7 @@ export const runBuildWorkflowAll = (options: RunBuildWorkflowAllOptions) =>
 
     // Resolve the profile once so an interactive picker prompts once, not twice.
     const profileName = yield* resolveProfileName(userCwd, options.profileName);
+    yield* warnIgnoredEasFields(userCwd, profileName);
 
     const mutex = yield* Semaphore.make(1);
     const runPlatform = (platform: Platform) =>

@@ -101,16 +101,46 @@ describe(fromGenericProfile, () => {
     expect(profile.android?.distribution).toBe("direct");
   });
 
-  it("returns no ios section when no ios intent (no distribution / no ios / no developmentClient)", () => {
+  it("declares only android for an android-only profile, but still resolves ios (EAS: every profile builds both)", () => {
     const profile = fromGenericProfile({ android: { format: "apk" } }, "android-only");
-    expect(profile.ios).toBeUndefined();
+    expect(profile.declaredPlatforms).toStrictEqual(["android"]);
     expect(profile.android?.format).toBe("apk");
+    expect(profile.ios?.distribution).toBe("app-store");
   });
 
-  it("returns no android section when only ios is intended", () => {
+  it("declares only ios when only ios is intended, with android defaulting to a store bundle", () => {
     const profile = fromGenericProfile({ ios: { distribution: "app-store" } }, "ios-only");
+    expect(profile.declaredPlatforms).toStrictEqual(["ios"]);
     expect(profile.ios?.distribution).toBe("app-store");
+    expect(profile.android?.format).toBe("aab");
+  });
+
+  it("defaults distribution to store when an ios section sets none (ios-simulator profile)", () => {
+    const profile = fromGenericProfile({ ios: { simulator: true } }, "ios-simulator");
+    expect(profile.ios?.distribution).toBe("app-store");
+    expect(profile.ios?.simulator).toBe(true);
+  });
+
+  it("builds both platforms as store from a profile that names no platform (EAS default production)", () => {
+    const profile = fromGenericProfile({ autoIncrement: true }, "production");
+    expect(profile.declaredPlatforms).toStrictEqual(["ios", "android"]);
+    expect(profile.ios?.distribution).toBe("app-store");
+    expect(profile.ios?.autoIncrement).toBe("buildNumber");
+    expect(profile.android?.format).toBe("aab");
+    expect(profile.android?.distribution).toBe("play-store");
+  });
+
+  it("defaults an android section with no format to an app bundle", () => {
+    const profile = fromGenericProfile({ android: { gradleCommand: ":app:bundleRelease" } }, "p");
+    expect(profile.android?.format).toBe("aab");
+  });
+
+  it("leaves a desktop-only profile without mobile sections", () => {
+    const profile = fromGenericProfile({ macos: { artifact: "dmg" } }, "desktop");
+    expect(profile.ios).toBeUndefined();
     expect(profile.android).toBeUndefined();
+    expect(profile.declaredPlatforms).toBeUndefined();
+    expect(profile.macos?.distribution).toBe("developer-id");
   });
 
   it("propagates channel + env from the EAS profile", () => {

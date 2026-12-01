@@ -8,11 +8,13 @@ import type { Semaphore } from "effect";
 import { reserveAndUpload } from "../commands/build/reserve-and-upload";
 import { runStep } from "../commands/build/run-step";
 import { runBuildHook } from "../lib/build-hooks";
+import { withBuildIdentity } from "../lib/build-identity-env";
 import { readBuildProfile } from "../lib/build-profile";
 import { acquireBuildWorkDir } from "../lib/build-work-dir";
 import { clearBuildCaches } from "../lib/clear-cache";
 import { asProjectType, detectProjectType } from "../lib/detect-project-type";
 import { warnIfDevClientMissing } from "../lib/dev-client-check";
+import { warnIgnoredEasFields } from "../lib/eas-ignored-fields";
 import { readEasProjectType } from "../lib/eas-json";
 import { pullEnvVars } from "../lib/env-exporter";
 import { readExpoConfig } from "../lib/expo-config";
@@ -27,6 +29,7 @@ import { readProjectId } from "../lib/project-link";
 import { prepareStagingProject } from "../lib/project-staging";
 import { ensureRepoClean } from "../lib/repo-clean";
 import { resolveProfileName } from "../lib/resolve-profile-name";
+import { warnOnUpdatesUrl } from "../lib/updates-url-check";
 import { printWarn } from "../lib/warning-style";
 import { apiClient } from "../services/api-client";
 import { CliRuntime } from "../services/cli-runtime";
@@ -221,6 +224,8 @@ export const runBuildWorkflow = (options: RunBuildWorkflowOptions) =>
       // Resolve profile name + profile (static, env- and platform-independent).
       const profileName = yield* resolveProfileName(userCwd, options.profileName);
       const profile = yield* readBuildProfile(userCwd, profileName);
+      // `--platform all` (which sets `mutex`) warns once for both platforms.
+      yield* options.mutex ? Effect.void : warnIgnoredEasFields(userCwd, profileName);
 
       if (profile.developmentClient === true) {
         yield* warnIfDevClientMissing(userCwd);
@@ -262,11 +267,10 @@ export const runBuildWorkflow = (options: RunBuildWorkflowOptions) =>
       // exposed to subprocesses (EAS_BUILD_GIT_COMMIT_HASH parity).
       const rawGitContext = yield* readGitContext(userCwd);
 
-      // Build-identity env (mirrors EAS_BUILD*): every subprocess from here on
-      // (dynamic app.config evaluation, install, hooks, prebuild, native build)
-      // can detect the build and its parameters.
-      const envWithBuildId = {
-        ...envVars,
+      // Build-identity env (BETTER_UPDATE_BUILD* + the EAS_BUILD* mirrors, see
+      // lib/build-identity-env): every subprocess from here on (app.config
+      // evaluation, install, hooks, prebuild, native build) sees the build.
+      const envWithBuildId = withBuildIdentity(envVars, {
         BETTER_UPDATE_BUILD: "1",
         BETTER_UPDATE_BUILD_RUNNER: "cli",
         BETTER_UPDATE_BUILD_PLATFORM: platform,
@@ -282,14 +286,14 @@ export const runBuildWorkflow = (options: RunBuildWorkflowOptions) =>
         // non-interactively — so Expo's downstream check is redundant here.
         EXPO_NO_GIT_STATUS: "1",
         ...compact({ BETTER_UPDATE_BUILD_GIT_COMMIT_HASH: rawGitContext.commit }),
-      };
+      });
 
       // Resolve app metadata + OTA runtimeVersion. Expo reads app.json (with the
       // env overlay), applies autoIncrement to the user's tree, and derives a
       // runtimeVersion. Non-Expo reads app metadata from the native files /
       // profile overrides — but still derives a runtimeVersion when an Expo
       // config is present, because a bare project can ship expo-updates too.
-      const { appMeta, runtimeVersion }: BuildMeta = isExpo
+      const { appMeta, runtimeVersion, updatesUrl }: BuildMeta = isExpo
         ? yield* resolveExpoBuildMeta({
             userCwd,
             platform,
@@ -317,10 +321,12 @@ export const runBuildWorkflow = (options: RunBuildWorkflowOptions) =>
             withOptionalPermit(options.mutex),
           );
 
+      yield* warnOnUpdatesUrl({ isExpo, updatesUrl, projectId, channel: updateChannel });
+
       // Platform version env (EAS_BUILD_IOS_* / EAS_BUILD_ANDROID_* parity).
-      const buildEnvVars = {
-        ...envWithBuildId,
-        ...compact(
+      const buildEnvVars = withBuildIdentity(
+        envWithBuildId,
+        compact(
           platform === "ios"
             ? {
                 BETTER_UPDATE_BUILD_IOS_APP_VERSION: appMeta.appVersion,
@@ -331,7 +337,7 @@ export const runBuildWorkflow = (options: RunBuildWorkflowOptions) =>
                 BETTER_UPDATE_BUILD_ANDROID_VERSION_CODE: appMeta.buildNumber,
               },
         ),
-      };
+      );
 
       if (options.clearCache) {
         yield* clearBuildCaches(yield* runtime.commandEnvironment(buildEnvVars));
@@ -353,7 +359,8 @@ export const runBuildWorkflow = (options: RunBuildWorkflowOptions) =>
         projectType,
         ...compact({ copyMutex: options.mutex }),
       });
-      const buildEnv = { ...buildEnvVars, BETTER_UPDATE_BUILD_WORKINGDIR: staging.stagingRoot };
+      const workingDir = { BETTER_UPDATE_BUILD_WORKINGDIR: staging.stagingRoot };
+      const buildEnv = withBuildIdentity(buildEnvVars, workingDir);
 
       yield* runExpoDoctor({
         isExpo,
