@@ -21,7 +21,7 @@ import { readExpoConfig } from "../lib/expo-config";
 import { runFingerprintForPlatform } from "../lib/fingerprint";
 import { formatCause } from "../lib/format-error";
 import { readGitContext } from "../lib/git-context";
-import { withOptionalPermit } from "../lib/optional-mutex";
+import { oncePerBuild, unlessParallel, withOptionalPermit } from "../lib/optional-mutex";
 import { wantsOtaExpoConfig } from "../lib/ota-expo-config";
 import { printHuman, printKeyValue } from "../lib/output";
 import { detectPlatform, detectPlatformGeneric } from "../lib/platform-detect";
@@ -224,8 +224,7 @@ export const runBuildWorkflow = (options: RunBuildWorkflowOptions) =>
       // Resolve profile name + profile (static, env- and platform-independent).
       const profileName = yield* resolveProfileName(userCwd, options.profileName);
       const profile = yield* readBuildProfile(userCwd, profileName);
-      // `--platform all` (which sets `mutex`) warns once for both platforms.
-      yield* options.mutex ? Effect.void : warnIgnoredEasFields(userCwd, profileName);
+      yield* unlessParallel(options.mutex)(warnIgnoredEasFields(userCwd, profileName));
 
       if (profile.developmentClient === true) {
         yield* warnIfDevClientMissing(userCwd);
@@ -267,9 +266,8 @@ export const runBuildWorkflow = (options: RunBuildWorkflowOptions) =>
       // exposed to subprocesses (EAS_BUILD_GIT_COMMIT_HASH parity).
       const rawGitContext = yield* readGitContext(userCwd);
 
-      // Build-identity env (BETTER_UPDATE_BUILD* + the EAS_BUILD* mirrors, see
-      // lib/build-identity-env): every subprocess from here on (app.config
-      // evaluation, install, hooks, prebuild, native build) sees the build.
+      // Build-identity env (BETTER_UPDATE_BUILD* + EAS_BUILD* mirrors, lib/build-identity-env) for
+      // every subprocess: app.config evaluation, install, hooks, prebuild, native build.
       const envWithBuildId = withBuildIdentity(envVars, {
         BETTER_UPDATE_BUILD: "1",
         BETTER_UPDATE_BUILD_RUNNER: "cli",
@@ -321,7 +319,10 @@ export const runBuildWorkflow = (options: RunBuildWorkflowOptions) =>
             withOptionalPermit(options.mutex),
           );
 
-      yield* warnOnUpdatesUrl({ isExpo, updatesUrl, projectId, channel: updateChannel });
+      yield* oncePerBuild(
+        options.mutex,
+        platform,
+      )(warnOnUpdatesUrl({ isExpo, updatesUrl, projectId, channel: updateChannel }));
 
       // Platform version env (EAS_BUILD_IOS_* / EAS_BUILD_ANDROID_* parity).
       const buildEnvVars = withBuildIdentity(

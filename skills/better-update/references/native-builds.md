@@ -141,18 +141,22 @@ is a proxy in front of the server.
 
 The CLI reads `eas.json` the way EAS does:
 
-- **`distribution` defaults to `store`.** Every profile that is not desktop-only builds both iOS
-  (`app-store`) and Android (`.aab`, `play-store`), so a profile with only `ios.simulator: true` or
-  only `autoIncrement` builds with `--platform ios|android`. A desktop-only profile (`macos`,
-  `windows`, `linux`) has no mobile sections.
+- **Every profile that is not desktop-only builds both iOS and Android**, and `distribution`
+  defaults to `store`: with no `distribution` and no `developmentClient` that means iOS `app-store`
+  and Android `.aab` (`play-store`). So a profile with only `ios.simulator: true` or only
+  `autoIncrement` builds with `--platform ios|android`, and `--platform all` builds both even when
+  the profile names one. `internal` / `developmentClient` still mean ad-hoc / development and APK.
+  A desktop-only profile (`macos`, `windows`, `linux`) has no mobile sections.
 - Without `--platform`, a non-Expo project builds the platforms the profile names (an `ios` /
   `android` section, `distribution`, `developmentClient`), intersected with the native dirs present.
+- `builds upload` records an `.apk` as APK and an `.aab` as AAB whatever the profile says.
 - **`android.buildType: "apk" | "app-bundle"`** (EAS's field) selects the artifact like `format`
   does; an explicit `format` wins. `buildType: "debug" | "release"` is the Gradle variant.
 - Settings that only make sense on an EAS worker are **ignored with a warning**, listed per field:
   `node`, `bun`, `yarn`, `pnpm`, `corepack` (the build uses the tools installed on the machine),
-  `image`, `resourceClass`, any other key the CLI does not read, and `cli.appVersionSource:
-  "remote"` (versions always come from the local app config).
+  `image`, `resourceClass`, any other key the CLI does not read at the profile level or in its
+  `ios` / `android` sections, and `cli.appVersionSource: "remote"` (versions always come from the
+  local app config). Keys inside `macos` / `windows` / `linux` are not checked.
 
 ### Android App Bundle → universal APK (device installs)
 

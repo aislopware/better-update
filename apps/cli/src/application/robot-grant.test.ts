@@ -144,6 +144,24 @@ describe(prepareRobotGrant, () => {
     }),
   );
 
+  it.effect("fails before anything is minted on a mistyped passphrase", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup;
+      mocks.promptPassword.mockReturnValue("wrong");
+      const result = yield* Effect.result(
+        prepareRobotGrant(fixture.buildApi({ cutoverAt: null })).pipe(
+          Effect.provide(layers(fixture.file, true)),
+        ),
+      );
+
+      expect(Result.isFailure(result)).toBe(true);
+      if (Result.isFailure(result)) {
+        expect(result.failure.message).toContain("wrong passphrase");
+        expect(result.failure.message).toContain("Nothing was created");
+      }
+    }),
+  );
+
   it.effect("unlocks the credentials and env vaults with one passphrase prompt", () =>
     Effect.gen(function* () {
       const fixture = yield* setup;

@@ -342,10 +342,10 @@ _"Registered but not granted"_ and hands off `credentials access grant <robot-id
 to run later. In short: a Maintainer can mint an OTA-publishing robot; making it
 credential-decrypting takes an admin.
 
-The vault is unlocked **before** the robot is minted. If it is locked and the run cannot prompt for
-the passphrase (a script, `--json`, CI=1 — for example right after a rotation cleared the cached
-key), `robot create` **fails and creates nothing**: run `credentials unlock` first, or pass
-`--no-grant`. With `--json` the result is a single envelope: the credential is `data.robotEnv`, and
+The vault is unlocked **before** the robot is minted. If this device holds vault access but cannot
+unlock it — locked with no way to prompt (a script, `--json`, CI=1, for example right after a
+rotation cleared the cached key), or a mistyped passphrase — `robot create` **fails and creates
+nothing**: run `credentials unlock` first, or pass `--no-grant`. With `--json` the result is a single envelope: the credential is `data.robotEnv`, and
 `data.granted` / `data.envGranted` are false with the reason in `data.grantError` /
 `data.envGrantError` when a grant did not happen.
 

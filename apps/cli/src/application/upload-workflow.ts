@@ -61,7 +61,30 @@ const resolveIosTarget = (
     };
   });
 
-const resolveAndroidTarget = (profile: BuildProfile, appMeta: AppMeta, projectRoot: string) =>
+/**
+ * The uploaded file says what it is: `.apk` or `.aab` decides the recorded
+ * format, and the profile's `format` only applies to any other extension.
+ * Every mobile profile resolves an Android section now (EAS defaults it to a
+ * store bundle), so trusting the profile alone would record an APK uploaded
+ * against, say, an iOS-only profile as an AAB.
+ */
+export const androidUploadFormat = (
+  artifactPath: string,
+  profileFormat: "apk" | "aab",
+): "apk" | "aab" => {
+  const lower = artifactPath.toLowerCase();
+  if (lower.endsWith(".apk")) {
+    return "apk";
+  }
+  return lower.endsWith(".aab") ? "aab" : profileFormat;
+};
+
+const resolveAndroidTarget = (
+  profile: BuildProfile,
+  appMeta: AppMeta,
+  projectRoot: string,
+  artifactPath: string,
+) =>
   Effect.gen(function* () {
     if (!profile.android) {
       return yield* new BuildProfileError({
@@ -77,7 +100,7 @@ const resolveAndroidTarget = (profile: BuildProfile, appMeta: AppMeta, projectRo
     yield* warnOnGradleMismatch(gradleConfig, appMeta.androidPackage);
     const bundleId = gradleConfig?.applicationId ?? appMeta.androidPackage;
     const target: BuildTarget =
-      profile.android.format === "aab"
+      androidUploadFormat(artifactPath, profile.android.format) === "aab"
         ? { platform: "android", distribution: "play-store", artifactFormat: "aab" }
         : { platform: "android", distribution: "direct", artifactFormat: "apk" };
     return { target, bundleId };
@@ -215,7 +238,7 @@ export const runUploadWorkflow = (options: RunUploadWorkflowOptions) =>
     const { target, bundleId } =
       options.platform === "ios"
         ? yield* resolveIosTarget(profile, appMeta)
-        : yield* resolveAndroidTarget(profile, appMeta, projectRoot);
+        : yield* resolveAndroidTarget(profile, appMeta, projectRoot, options.artifactPath);
 
     yield* printHuman(`Hashing ${options.artifactPath}...`);
     const { sha256, byteSize } = yield* sha256File(options.artifactPath);

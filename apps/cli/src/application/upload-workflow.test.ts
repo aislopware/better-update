@@ -17,7 +17,7 @@ import { CliRuntime } from "../services/cli-runtime";
 import { DeviceUnlockMemoLive } from "../services/device-unlock-memo";
 import { IdentityStore } from "../services/identity-store";
 import { PresignedUploadClient } from "../services/presigned-upload";
-import { runUploadWorkflow } from "./upload-workflow";
+import { androidUploadFormat, runUploadWorkflow } from "./upload-workflow";
 
 import type { ApiClient } from "../services/api-client";
 
@@ -234,6 +234,17 @@ const runWorkflow = (
 };
 
 // ── tests ─────────────────────────────────────────────────────────
+
+describe(androidUploadFormat, () => {
+  it("records the format the file extension says, whatever the profile defaults to", () => {
+    expect(androidUploadFormat("/tmp/app-release.apk", "aab")).toBe("apk");
+    expect(androidUploadFormat("/tmp/App-Release.AAB", "apk")).toBe("aab");
+  });
+
+  it("falls back to the profile format for any other extension", () => {
+    expect(androidUploadFormat("/tmp/artifact.bin", "apk")).toBe("apk");
+  });
+});
 
 describe(runUploadWorkflow, () => {
   it.effect("fails with ArtifactNotFoundError when the artifact is missing", () =>

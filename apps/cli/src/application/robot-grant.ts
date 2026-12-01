@@ -8,7 +8,9 @@ import {
   orgHasCutOver,
   unlockEnvVaultKeyInteractive,
 } from "./env-vault-access";
+import { activeRecipient } from "./identity";
 import {
+  VAULT_NOT_RECIPIENT_GUIDANCE,
   VAULT_NOT_SET_UP_GUIDANCE,
   forgetCachedVaultKey,
   grantRecipient,
@@ -29,9 +31,12 @@ import type { ApiClient } from "../services/api-client";
  * warning was suppressed too: `granted: false` was the only trace. Unlocking
  * first turns that into an error while there is still nothing to clean up.
  *
- * Only that case fails. A device that is not a vault recipient, or an org with
- * no vault, still gets its robot (a Maintainer may mint one without being able
- * to grant it), and the reason is reported.
+ * Membership is checked before the unlock. A device that is not a vault
+ * recipient, or an org with no vault, still gets its robot (a Maintainer may
+ * mint one without being able to grant it), and the reason is reported. Once
+ * the device is known to hold a wrap, any unlock failure (locked with no way
+ * to prompt, a mistyped passphrase, a wrap it can no longer open) stops the
+ * command before anything is created.
  */
 export type RobotGrantPlan =
   | {
@@ -44,7 +49,7 @@ export type RobotGrantPlan =
 
 export type RobotGrantSession = Extract<RobotGrantPlan, { readonly kind: "ready" }>;
 
-const lockedFailure = (cause: unknown) =>
+const unlockFailure = (cause: unknown) =>
   new IdentityError({
     message:
       `Cannot grant the new robot vault access: ${formatCause(cause)} Nothing was created. ` +
@@ -52,7 +57,7 @@ const lockedFailure = (cause: unknown) =>
       "create the robot without vault access and grant it later.",
   });
 
-/** Fail on a vault that is locked and cannot prompt; turn any other unlock failure into its reason. */
+/** Fail on a vault that is locked and cannot prompt; leave any other failure to the caller. */
 const failIfLocked = <Value, Err extends { readonly _tag: string }, Req>(
   unlock: Effect.Effect<Value, Err, Req>,
 ) =>
@@ -60,26 +65,45 @@ const failIfLocked = <Value, Err extends { readonly _tag: string }, Req>(
     Effect.as<string | undefined>(undefined),
     Effect.catch((error) =>
       error._tag === "InteractiveProhibitedError"
-        ? Effect.fail(lockedFailure(error))
+        ? Effect.fail(unlockFailure(error))
         : Effect.succeed(formatCause(error)),
     ),
   );
 
 /**
+ * Why this device cannot grant credentials-vault access, or `undefined` when
+ * it holds a wrap on the current vault. Network only: no passphrase involved.
+ */
+const vaultMembershipGap = (api: ApiClient) =>
+  Effect.gen(function* () {
+    if (!(yield* orgVaultExists(api))) {
+      return VAULT_NOT_SET_UP_GUIDANCE;
+    }
+    const recipient = yield* activeRecipient;
+    const { items } = yield* api.userEncryptionKeys.list();
+    const own = items.find((key) => key.publicKey === recipient.publicKey);
+    if (own === undefined) {
+      return "This device's encryption key is not registered.";
+    }
+    return yield* api.orgVault.getWrap({ params: { keyId: own.id } }).pipe(
+      Effect.as<string | undefined>(undefined),
+      Effect.catchTag("NotFound", () => Effect.succeed(VAULT_NOT_RECIPIENT_GUIDANCE)),
+    );
+  });
+
+/**
  * Unlock the credentials vault (and, after the env cutover, the env vault) so
- * the grants after creation run without a prompt. Fails only when a vault is
- * locked and this run cannot ask for the passphrase.
+ * the grants after creation run without a prompt. A device with no access is
+ * reported as `unavailable`; a device with access that cannot unlock fails.
  */
 export const prepareRobotGrant = (api: ApiClient) =>
   Effect.gen(function* () {
-    if (!(yield* orgVaultExists(api))) {
-      return { kind: "unavailable", reason: VAULT_NOT_SET_UP_GUIDANCE } satisfies RobotGrantPlan;
+    const gap = yield* vaultMembershipGap(api);
+    if (gap !== undefined) {
+      return { kind: "unavailable", reason: gap } satisfies RobotGrantPlan;
     }
     const orgId = yield* getActiveOrgId(api);
-    const unavailable = yield* failIfLocked(unlockVaultKeyInteractive(api, { orgId }));
-    if (unavailable !== undefined) {
-      return { kind: "unavailable", reason: unavailable } satisfies RobotGrantPlan;
-    }
+    yield* unlockVaultKeyInteractive(api, { orgId }).pipe(Effect.mapError(unlockFailure));
     const envCutOver = yield* orgHasCutOver(api);
     // Any env failure other than a lock is left to the env grant, which reports it.
     yield* envCutOver ? failIfLocked(unlockEnvVaultKeyInteractive(api, orgId)) : Effect.void;
