@@ -193,6 +193,9 @@ updates that are already live after the message, and the `--json` error envelope
 Re-run with `--platform <failedPlatform>` to publish the rest (it becomes a new group), or revert
 the live update(s). Once anything is live the CLI never auto-logs-in and retries (that would publish
 the live platform again); an expired session on the first platform still triggers the login retry.
+A platform counts as live once its update row is created, so a failure in its later phases
+(sourcemap upload, patch precompute) also lists it, even on the first platform. On Ctrl-C after a
+platform is live, the live updates are printed to stderr before the command exits.
 
 ### Other update subcommands
 
@@ -245,9 +248,23 @@ better-update update insights <groupId> [--period <1d|7d|30d|90d>]   # traffic/a
   reads the config.
 - `--runtime-version <v>` reverts the newest group that has an update on `<v>`, and only its updates
   on `<v>`: under `nativeVersion` (`5.1.9(12)` on iOS, `5.1.9(34)` on Android) it reverts one platform.
-  It also picks the runtime of a `--type embedded` directive.
+  It also picks the runtime of a `--type embedded` directive; there, one value across platforms that
+  resolve different runtimes (or cannot be resolved) is refused: add `--platform`. The same applies
+  to `update rollback`.
 - The previous updates are republished as their whole group when they are exactly that group;
   otherwise one by one (each becomes its own group), so no platform outside the revert is touched.
+- When the update before is a rollback directive (the server never republishes one), that platform
+  gets a fresh rollback-to-embedded directive on its runtime instead.
+- Refused before anything is published (exit 2): an update being reverted is mid-rollout
+  (0 < % < 100; end it with `update rollout revert` / `update rollout complete` first), or the update
+  before is code-signed or carries a precomputed manifest (`revert` cannot re-sign: re-publish that
+  commit with `update publish --private-key-path`, or `update promote <id> --channel …` with the
+  signed-manifest files; a signed directive → `update rollback --private-key-path`).
+- When it takes several calls and one fails after another went live, it fails with the original
+  error's tag and exit code, lists what went live (`--json`: `data: { published, remainingPlatforms }`)
+  and prints the `update revert --group <reverted group> --platform <p>` to finish. Do NOT re-run the
+  same revert: the live update is now the newest, so a re-run would revert it and bring the bad
+  update back. Ctrl-C after something went live prints the same list.
 - `--group` requires each of the group's updates (∩ `--platform`) to be the newest on its own
   (platform, runtime) track. When none has an earlier update, it publishes rollback-to-embedded
   directives for exactly the group's platforms and runtimes. When only some do, it refuses: revert

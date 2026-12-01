@@ -107,7 +107,22 @@ better-update update revert --branch production --type published --runtime-versi
 
 Under `nativeVersion` the runtime differs per platform (`5.1.9(12)` on iOS, `5.1.9(34)` on
 Android), so `--runtime-version` reverts only the platform it names; the other platform is left
-alone (the previous update is republished on its own rather than with its whole group).
+alone (the previous update is republished on its own rather than with its whole group). With
+`--type embedded` (and `update rollback`), one `--runtime-version` for platforms that resolve
+different runtimes is refused: add `--platform`.
+
+### What `update revert` refuses, and partial reverts
+
+- If the update before is a rollback directive, the revert publishes a fresh rollback-to-embedded
+  directive for that platform and runtime (directives are never republished).
+- It refuses before publishing anything when an update being reverted is mid-rollout (end the
+  rollout first with `update rollout revert` or `update rollout complete`), or when the update
+  before is code-signed (`revert` cannot re-sign: re-publish with `update publish --private-key-path`
+  or `update promote` with signed-manifest files).
+- A revert that takes several calls (previous updates in different groups) can stop part way. It
+  then fails with the original error, lists the live updates (`--json` `data.published`) and the
+  `update revert --group … --platform …` command that finishes the rest. **Do not re-run the same
+  revert**: the republished update is now the newest, so a re-run would undo it.
 
 ## Decision table: symptom → action
 

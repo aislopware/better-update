@@ -118,7 +118,10 @@ error envelope's `data`:
 
 Finish with `update publish --platform android` (a new group), or undo the live iOS update. Once
 anything is live the CLI never auto-logs-in and retries, since that would publish iOS a second time.
-A failure on the first platform leaves nothing live and carries no `data`.
+A platform is live once its update row exists: a failure in its later phases (sourcemap upload,
+patch precompute) still lists it, even when it is the first platform. A failure before the first
+row exists leaves nothing live and carries no `data`. Ctrl-C after a platform went live prints the
+live updates to stderr before exiting.
 
 ## Promote an update across channels
 
