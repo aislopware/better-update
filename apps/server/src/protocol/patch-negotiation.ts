@@ -120,6 +120,34 @@ export const selectPatchCandidates = (
 export const isFullBundleSharedCacheable = (request: PatchRequest, toUpdateId: string): boolean =>
   !request.supportsBsdiff || selectPatchCandidates(request, toUpdateId).length === 0;
 
+/** Why a full bundle was served instead of a patch (see application/resolve-bundle.ts). */
+export type PatchFallback = "not-attempted" | "missing" | "failed";
+
+/**
+ * How a FULL bundle response may be cached:
+ *
+ * - `immutable`: no request with these `Vary` inputs can ever get a patch, so
+ *   the content-addressed bytes are shared for a year.
+ * - `short`: it could have been a patch, but none is in R2 yet (patches upload
+ *   after the update row, and some projects never upload one). Shared for a
+ *   few minutes, so a fleet downloading a fresh update still hits the edge,
+ *   and a patch uploaded later is served once the copy expires.
+ * - `private`: the patch read FAILED. Kept out of shared caches so the next
+ *   request tries the patch again.
+ */
+export type FullBundleCachePolicy = "immutable" | "short" | "private";
+
+export const fullBundleCachePolicy = (
+  request: PatchRequest,
+  toUpdateId: string,
+  patchFallback: PatchFallback,
+): FullBundleCachePolicy => {
+  if (isFullBundleSharedCacheable(request, toUpdateId)) {
+    return "immutable";
+  }
+  return patchFallback === "failed" ? "private" : "short";
+};
+
 /**
  * Response headers declaring a bsdiff patch body (RFC 3229 IM header +
  * the base update the patch was computed against).

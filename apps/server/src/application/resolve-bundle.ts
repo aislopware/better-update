@@ -7,7 +7,7 @@ import {
 } from "../protocol/patch-negotiation";
 import { BundleRepo, ManifestRepo } from "../repositories";
 
-import type { PatchRequest } from "../protocol/patch-negotiation";
+import type { PatchFallback, PatchRequest } from "../protocol/patch-negotiation";
 import type { StoredBlob } from "../repositories/bundle";
 
 // Multi-repo orchestration for the Expo OTA bundle route (A-IM negotiation).
@@ -38,7 +38,7 @@ export interface BundleResolutionPatch {
  *     the CLI uploads patches after the update row lands).
  *   - `failed`: the patch read errored or ran out of its time budget.
  */
-export type PatchFallback = "not-attempted" | "missing" | "failed";
+export type { PatchFallback } from "../protocol/patch-negotiation";
 
 /** Serve the full launch bundle (backward-compatible fallback). */
 export interface BundleResolutionFull {

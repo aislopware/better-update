@@ -1,7 +1,8 @@
-import { resolveReplicaFirst, toResponse } from "./bundle";
+import { toResponse } from "./bundle";
 
 import type { BundleResolution } from "../application/resolve-bundle";
 import type { StoredBlob } from "../cloudflare/asset-storage";
+import type { FullBundleCachePolicy } from "../protocol/patch-negotiation";
 
 // Item 3: opt-in HTTP 226 IM Used for bsdiff patch responses. `toResponse` is
 // the pure status/header selector — it maps a resolved BundleResolution to a
@@ -36,8 +37,8 @@ const notFoundResolution: BundleResolution = { kind: "not-found" };
 
 const CACHE_TAGS = "project:proj-1,update:bbbb2222-0000-0000-0000-000000000000";
 
-const respond = (emit226: boolean, sharedCacheable = true) =>
-  toResponse({ emit226, cacheTags: CACHE_TAGS, sharedCacheable });
+const respond = (emit226: boolean, policy: FullBundleCachePolicy = "immutable") =>
+  toResponse({ emit226, cacheTags: CACHE_TAGS, cachePolicy: () => policy });
 
 describe("bundle toResponse — Item 3 HTTP 226 opt-in", () => {
   describe("flag OFF (default)", () => {
@@ -130,10 +131,15 @@ describe("bundle toResponse — Workers Cache tags", () => {
     expect(respond(true)(patchResolution).headers.get("cache-tag")).toBeNull();
   });
 
-  // A full bundle answered to a patch-capable request is a fallback: shared, it
-  // would answer that device cohort from cache even after the patch exists.
-  it("keeps a full bundle out of shared caches when the request could take a patch", () => {
-    const response = respond(false, false)({ ...fullResolution, patchFallback: "failed" });
+  it("shares a full bundle briefly, tagged, while its patch is not uploaded yet", () => {
+    const response = respond(false, "short")({ ...fullResolution, patchFallback: "missing" });
+    expect(response.headers.get("cache-control")).toBe("public, max-age=300");
+    expect(response.headers.get("cache-tag")).toBe(CACHE_TAGS);
+  });
+
+  // A failed patch read must not pin that device cohort to the full bundle.
+  it("keeps a full bundle out of shared caches when the patch read failed", () => {
+    const response = respond(false, "private")({ ...fullResolution, patchFallback: "failed" });
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
     expect(response.headers.get("cache-tag")).toBeNull();
@@ -146,34 +152,5 @@ describe("bundle toResponse — Workers Cache tags", () => {
     const response = respond(false)(notFoundResolution);
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(response.headers.get("cache-tag")).toBeNull();
-  });
-});
-
-describe(resolveReplicaFirst, () => {
-  const full = { kind: "full", fallback: "not-attempted" } as unknown as BundleResolution;
-  const notFound: BundleResolution = { kind: "not-found" };
-
-  it("serves what the replica found without touching the primary", async () => {
-    const starts: string[] = [];
-    const resolution = await resolveReplicaFirst(async (start) => {
-      starts.push(start);
-      return full;
-    });
-    expect(resolution).toBe(full);
-    expect(starts).toStrictEqual(["replica"]);
-  });
-
-  it("asks the primary when a lagging replica has not seen the update yet", async () => {
-    const starts: string[] = [];
-    const resolution = await resolveReplicaFirst(async (start) => {
-      starts.push(start);
-      return start === "replica" ? notFound : full;
-    });
-    expect(resolution).toBe(full);
-    expect(starts).toStrictEqual(["replica", "primary"]);
-  });
-
-  it("answers not-found when the primary agrees", async () => {
-    await expect(resolveReplicaFirst(async () => notFound)).resolves.toStrictEqual(notFound);
   });
 });

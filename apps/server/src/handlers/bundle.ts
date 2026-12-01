@@ -1,18 +1,22 @@
 import { Effect, Layer, Match } from "effect";
 
 import { resolveBundle } from "../application/resolve-bundle";
-import { makeD1Session, makeReplicaD1Session, provideCloudflareEnv } from "../cloudflare/context";
+import { provideCloudflareEnv } from "../cloudflare/context";
 import { trackDelivery } from "../cloudflare/delivery-runtime";
 import { bundleCacheTags } from "../domain/cache-tags";
 import {
-  isFullBundleSharedCacheable,
+  fullBundleCachePolicy,
   parsePatchRequest,
   patchResponseHeaders,
 } from "../protocol/patch-negotiation";
 import { BundleRepoLive, ManifestRepoLive } from "../repositories";
 
 import type { BundleResolution } from "../application/resolve-bundle";
-import type { PatchRequest } from "../protocol/patch-negotiation";
+import type {
+  FullBundleCachePolicy,
+  PatchFallback,
+  PatchRequest,
+} from "../protocol/patch-negotiation";
 
 // Imperative shell for the Expo OTA bundle route (RFC-3229 / A-IM bsdiff
 // content negotiation). The launch asset URL in the manifest now points here
@@ -32,11 +36,31 @@ const BUNDLE_CONTENT_TYPE = "application/octet-stream";
 // so they are safe to cache forever.
 const IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable";
 
+// A full bundle answered to a request that could have taken a patch, when no
+// patch is in R2 yet: shared briefly so the edge still absorbs a fleet's burst
+// of downloads, and short so a patch uploaded later gets served.
+const SHORT_SHARED_CACHE_CONTROL = "public, max-age=300";
+
 // The same bytes, but kept out of every SHARED cache (Workers Cache, proxies)
-// while the device's own HTTP cache may still keep them. Used for a full bundle
-// answered to a request that could have taken a patch: see
-// isFullBundleSharedCacheable for why that copy must not be shared.
+// while the device's own HTTP cache may still keep them. Used when the patch
+// read failed, so the next request tries the patch again.
 const PRIVATE_IMMUTABLE_CACHE_CONTROL = "private, max-age=31536000, immutable";
+
+const FULL_BUNDLE_CACHE_CONTROL: Readonly<Record<FullBundleCachePolicy, string>> = {
+  immutable: IMMUTABLE_CACHE_CONTROL,
+  short: SHORT_SHARED_CACHE_CONTROL,
+  private: PRIVATE_IMMUTABLE_CACHE_CONTROL,
+};
+
+// Shared copies carry `Cache-Tag` so an update-group delete purges them; a
+// private one is never stored, so it gets none.
+const fullBundleHeaders = (
+  policy: FullBundleCachePolicy,
+  cacheTags: string,
+): Readonly<Record<string, string>> =>
+  policy === "private"
+    ? { "cache-control": FULL_BUNDLE_CACHE_CONTROL[policy] }
+    : { "cache-control": FULL_BUNDLE_CACHE_CONTROL[policy], "cache-tag": cacheTags };
 
 // A-IM content negotiation means this ONE bundle URL returns DIFFERENT bodies
 // depending on whether the client advertised `a-im: bsdiff` and which base update
@@ -101,12 +125,11 @@ const HTTP_226_IM_USED = 226;
 // delete can purge their Workers Cache copies (domain/cache-tags.ts) —
 // key-side invalidation (cache_version) never reaches a URL-keyed front cache.
 // Patches are no-store, so a tag on them would never be stored.
-// `sharedCacheable` (isFullBundleSharedCacheable) picks between the public and
-// the private full-bundle response; a private one is never stored, so untagged.
+// `cachePolicy` (fullBundleCachePolicy) picks how a full bundle may be cached.
 export const toResponse = (options: {
   readonly emit226: boolean;
   readonly cacheTags: string;
-  readonly sharedCacheable: boolean;
+  readonly cachePolicy: (patchFallback: PatchFallback) => FullBundleCachePolicy;
 }) =>
   Match.type<BundleResolution>().pipe(
     Match.discriminator("kind")("not-found", () => notFoundResponse()),
@@ -120,9 +143,7 @@ export const toResponse = (options: {
     Match.discriminator("kind")("full", (resolution) =>
       blobResponse(
         resolution.blob,
-        options.sharedCacheable
-          ? { "cache-tag": options.cacheTags }
-          : { "cache-control": PRIVATE_IMMUTABLE_CACHE_CONTROL },
+        fullBundleHeaders(options.cachePolicy(resolution.patchFallback), options.cacheTags),
       ),
     ),
     Match.exhaustive,
@@ -137,20 +158,6 @@ const resolve = (patchRequest: PatchRequest, projectId: string, updateId: string
     updateId,
   }).pipe(Effect.provide(BundleServicesLive));
 
-/**
- * Resolve on the nearest D1 replica, and once more on the primary when that
- * finds nothing. A device asks for the bundle right after the manifest named
- * it, and the replica this request lands on may not have the update row yet:
- * a just-published update must never 404. Genuine misses are rare enough that
- * the second lookup costs nothing in aggregate.
- */
-export const resolveReplicaFirst = async (
-  lookup: (start: "replica" | "primary") => Promise<BundleResolution>,
-): Promise<BundleResolution> => {
-  const fromReplica = await lookup("replica");
-  return fromReplica.kind === "not-found" ? lookup("primary") : fromReplica;
-};
-
 export const handleBundleRequest = async (
   request: Request,
   env: Env,
@@ -160,14 +167,13 @@ export const handleBundleRequest = async (
 ): Promise<Response> => {
   const startTime = Date.now();
   const patchRequest = parsePatchRequest(request.headers);
-  const resolution = await resolveReplicaFirst(async (start) =>
-    Effect.runPromise(
-      provideCloudflareEnv(
-        resolve(patchRequest, projectId, updateId),
-        env,
-        start === "replica" ? makeReplicaD1Session(env) : makeD1Session(env),
-      ),
-    ),
+  // On the PRIMARY, not a replica. A shared copy of this response lives until
+  // its TTL or a Cache-Tag purge, and an update-group delete purges right after
+  // committing: a lagging replica could still resolve the deleted update and
+  // re-store it after the purge. The Worker only runs on an edge-cache miss,
+  // so the primary's round trip is paid once per variant, not per download.
+  const resolution = await Effect.runPromise(
+    provideCloudflareEnv(resolve(patchRequest, projectId, updateId), env),
   );
   // Fire-and-forget, after the decision and before the Response: what the
   // manifest dataset cannot see is which of patch/full/404 a device actually
@@ -175,9 +181,9 @@ export const handleBundleRequest = async (
   //
   // Known gap: a full bundle answered by Workers Cache never reaches this line.
   // That cache runs BEFORE the Worker (cloudflare.config.ts `cache.enabled`), so
-  // a hit invokes no code and writes no data point. It only affects requests
-  // that cannot take a patch (isFullBundleSharedCacheable); patches and
-  // patch-capable fallbacks are never stored, so they are always counted.
+  // a hit invokes no code and writes no data point. Patches and failed-read
+  // fallbacks are never stored, so they are always counted; a patch-capable
+  // full bundle is stored for minutes at most (fullBundleCachePolicy).
   // Counting hits needs a source outside the Worker: zone HTTP-request
   // analytics or Logpush filtered on this path + `CacheCacheStatus`, or giving
   // up the front cache for an in-Worker Cache API lookup (pays an invocation
@@ -189,6 +195,6 @@ export const handleBundleRequest = async (
   return toResponse({
     emit226: env.EMIT_HTTP_226 === "true",
     cacheTags: bundleCacheTags({ projectId, updateId }).join(","),
-    sharedCacheable: isFullBundleSharedCacheable(patchRequest, updateId),
+    cachePolicy: (patchFallback) => fullBundleCachePolicy(patchRequest, updateId, patchFallback),
   })(resolution);
 };

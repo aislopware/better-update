@@ -231,9 +231,13 @@ describe("bundle route — patch failures fall back to the full bundle", () => {
     for (const response of [missing, failed]) {
       expect(response.status).toBe(200);
       expect(response.headers.get("im")).toBeNull();
-      expect(response.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
-      expect(response.headers.get("cache-tag")).toBeNull();
     }
+    // Not uploaded yet: shared for minutes, so a later patch still gets served.
+    expect(missing.headers.get("cache-control")).toBe("public, max-age=300");
+    expect(missing.headers.get("cache-tag")).toBe(`project:${projectId},update:${toUpdateId}`);
+    // A failed read: never shared, so the next request retries the patch.
+    expect(failed.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
+    expect(failed.headers.get("cache-tag")).toBeNull();
   });
 
   it("still lets a request that cannot take a patch share the cached full bundle", async () => {

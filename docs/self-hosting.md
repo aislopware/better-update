@@ -182,8 +182,9 @@ export BETTER_UPDATE_ASSET_CDN_URL=https://updates.example.com
   `PUT /accounts/{account_id}/d1/database/{database_id}` with
   `{"read_replication":{"mode":"auto"}}`). Every request starts its D1 session
   on the primary, so the CLI's multi-request flows and the publish coordinator
-  always read what was just written. Only the device routes (manifest, bundle)
-  start on the nearest replica: after a publish, rollback or delete a device
-  can see the previous state for as long as its replica lags, which D1 does not
-  bound (usually well under a second). A bundle lookup that misses on a replica
-  is retried on the primary, so a just-published update never 404s.
+  always read what was just written. Only the manifest route starts on the
+  nearest replica: after a publish, rollback or delete a device can see the
+  previous state for as long as its replica lags, which D1 does not bound
+  (usually well under a second). The bundle route stays on the primary: its
+  responses live in the edge cache, and a lagging replica could re-store a
+  deleted update after its purge.

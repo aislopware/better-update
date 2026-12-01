@@ -1,4 +1,5 @@
 import {
+  fullBundleCachePolicy,
   isFullBundleSharedCacheable,
   isValidPatchKey,
   parsePatchRequest,
@@ -204,6 +205,27 @@ describe(isFullBundleSharedCacheable, () => {
         "t",
       ),
     ).toBe(false);
+  });
+});
+
+describe(fullBundleCachePolicy, () => {
+  const request = (init: Record<string, string>) => parsePatchRequest(headersFrom(init));
+  const patchCapable = request({ "a-im": "bsdiff", "expo-current-update-id": "cur" });
+
+  it("caches for a year when no request with these Vary inputs can get a patch", () => {
+    expect(fullBundleCachePolicy(request({}), "t", "not-attempted")).toBe("immutable");
+  });
+
+  // An embedded-launch device, or a project that never uploads patches, still
+  // has its downloads absorbed by the edge, just not for a year.
+  it("shares briefly when the patch is simply not in R2 (yet)", () => {
+    expect(fullBundleCachePolicy(patchCapable, "t", "missing")).toBe("short");
+    // No platform header: no patch was attempted, but one with it could be.
+    expect(fullBundleCachePolicy(patchCapable, "t", "not-attempted")).toBe("short");
+  });
+
+  it("keeps it out of shared caches when the patch read failed", () => {
+    expect(fullBundleCachePolicy(patchCapable, "t", "failed")).toBe("private");
   });
 });
 
