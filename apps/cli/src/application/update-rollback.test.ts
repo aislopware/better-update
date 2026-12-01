@@ -45,13 +45,46 @@ const setupProject = () => {
   return { dir, dispose: () => rmSync(dir, { recursive: true, force: true }) };
 };
 
-const makeApi = (created: Record<string, unknown>[]): ApiClient =>
+interface Existing {
+  readonly platform: "ios" | "android";
+  readonly runtimeVersion: string;
+}
+
+// What branch "production" already serves; a rollback target outside it warns.
+const SERVED: readonly Existing[] = [
+  { platform: "ios", runtimeVersion: "2.0.0(12)" },
+  { platform: "android", runtimeVersion: "2.0.0(34)" },
+  { platform: "ios", runtimeVersion: "1.9.0(11)" },
+];
+
+const makeApi = (created: Record<string, unknown>[], served: readonly Existing[]): ApiClient =>
   ({
     updates: {
       create: ({ payload }: { readonly payload: Record<string, unknown> }) =>
         Effect.sync(() => {
           created.push(payload);
           return { id: `upd_${String(payload["platform"])}` };
+        }),
+      list: ({
+        query,
+      }: {
+        readonly query: { readonly platform?: string; readonly runtimeVersion?: string };
+      }) => {
+        const items = served.filter(
+          (update) =>
+            (query.platform === undefined || update.platform === query.platform) &&
+            (query.runtimeVersion === undefined || update.runtimeVersion === query.runtimeVersion),
+        );
+        return Effect.succeed({ items, total: items.length, page: 1, limit: 100 });
+      },
+    },
+    branches: {
+      list: () =>
+        Effect.succeed({
+          items: [{ id: "br_example", name: "production" }],
+          total: 1,
+          page: 1,
+          limit: 100,
         }),
     },
     "env-vars": { export: () => Effect.succeed({ items: [] }) },
@@ -95,6 +128,7 @@ const layers = (dir: string, api: ApiClient) =>
 const rollback = (
   options: Partial<Parameters<typeof runUpdateRollback>[0]>,
   onCreated?: (created: RollbackCreated) => Effect.Effect<void>,
+  served: readonly Existing[] = SERVED,
 ) => {
   const project = setupProject();
   const created: Record<string, unknown>[] = [];
@@ -115,7 +149,7 @@ const rollback = (
     onCreated,
     ...options,
   }).pipe(
-    Effect.provide(layers(project.dir, makeApi(created))),
+    Effect.provide(layers(project.dir, makeApi(created, served))),
     Effect.ensuring(
       Effect.sync(() => {
         process.chdir(originalCwd);
@@ -172,6 +206,36 @@ describe(runUpdateRollback, () => {
       expect(reported).toStrictEqual([
         { platform: "android", updateId: "upd_android", groupId: result.groupId },
       ]);
+    });
+  });
+
+  // The reported footgun: the checkout resolves a runtime the branch has no
+  // update on, so the directive would reach nobody running an update.
+  it.effect("warns, naming the runtimes the branch serves, when a target has no update", () => {
+    const { effect, created } = rollback({ platform: "ios" }, undefined, [
+      { platform: "ios", runtimeVersion: "2.1.0(13)" },
+    ]);
+    return Effect.gen(function* () {
+      const result = yield* effect;
+      expect(created).toMatchObject([{ platform: "ios", runtimeVersion: "2.0.0(12)" }]);
+      expect(result.warnings).toHaveLength(1);
+      expect(result.warnings[0]).toContain("no ios update on runtime version 2.0.0(12)");
+      expect(result.warnings[0]).toContain("2.1.0(13)");
+      expect(result.warnings[0]).toContain("--runtime-version");
+    });
+  });
+
+  it.effect("does not warn when every target has an update on the branch", () => {
+    const { effect } = rollback({});
+    return Effect.gen(function* () {
+      expect((yield* effect).warnings).toStrictEqual([]);
+    });
+  });
+
+  it.effect("exact targets skip the check (they come from the branch's own updates)", () => {
+    const { effect } = rollback({ targets: { ios: "9.9.9(1)" } }, undefined, []);
+    return Effect.gen(function* () {
+      expect((yield* effect).warnings).toStrictEqual([]);
     });
   });
 });

@@ -18,10 +18,12 @@ import { resolveUpdatePlatforms } from "../lib/update-platforms";
 import { apiClient } from "../services/api-client";
 import { CliRuntime } from "../services/cli-runtime";
 import { resolveConfigRuntimeVersion } from "./config-runtime-versions";
+import { confirmRollbackTargets } from "./rollback-target-check";
 
 import type { Platform } from "../lib/build-profile";
 import type {
   AuthRequiredError,
+  InteractiveProhibitedError,
   BuildProfileError,
   EnvExportError,
   ProjectNotLinkedError,
@@ -35,6 +37,7 @@ import type { UpdatePlatformOption } from "../lib/update-platforms";
 import type { ApiClientService } from "../services/api-client";
 import type { DeviceUnlockMemo } from "../services/device-unlock-memo";
 import type { IdentityStore } from "../services/identity-store";
+import type { RollbackTarget } from "./rollback-target-check";
 
 interface CreateRollbackParams {
   readonly branch: string;
@@ -69,14 +72,11 @@ export interface RunUpdateRollbackOptions {
   // app.json (parity with `update publish --private-key-path`). Mutually
   // exclusive with the --*-file escape hatch above.
   readonly privateKeyPath: string | undefined;
-  // Runtime version to roll back instead of the one the config resolves
-  // (`update revert --runtime-version`). Refused across several platforms
-  // unless they all resolve that same runtime (one value cannot fit
-  // `nativeVersion`'s per-platform runtimes).
+  // Runtime version to roll back instead of the config's (`--runtime-version`).
+  // Refused across platforms that resolve different runtimes (`nativeVersion`).
   readonly runtimeVersion: string | undefined;
-  // Exact targets: roll back ONLY these platforms (∩ `platform`), each at its
-  // runtime; the config decides neither. `update revert` passes the reverted
-  // updates' own platforms and runtimes so nothing else gets a directive.
+  // Exact targets: ONLY these platforms (∩ `platform`), each at its runtime.
+  // `update revert` passes the reverted updates' own platforms and runtimes.
   readonly targets: PlatformRuntimeVersions | undefined;
   // Called as each platform's directive is created (it is live from then on),
   // so a caller can report it if a later platform fails.
@@ -95,6 +95,8 @@ export interface UpdateRollbackResult {
   readonly branch: string;
   readonly commitTime: string;
   readonly results: readonly RollbackResultItem[];
+  /** Targets the branch had no update on: their directive changes nothing for devices elsewhere. */
+  readonly warnings: readonly string[];
 }
 
 interface SignedRollbackPayload {
@@ -333,6 +335,7 @@ export const runUpdateRollback = (
   | BuildProfileError
   | EnvExportError
   | RuntimeVersionError
+  | InteractiveProhibitedError
   | UpdateRollbackError,
   | ApiClientService
   | CliRuntime
@@ -438,18 +441,34 @@ export const runUpdateRollback = (
     const groupId = randomUUID();
     const message = options.message ?? "Rollback to embedded via better-update CLI";
 
-    const results = yield* Effect.forEach(
+    // Per platform, before anything is created: `nativeVersion` resolves
+    // `version(ios.buildNumber | android.versionCode)`, different per platform.
+    const rollbackTargets = yield* Effect.forEach(
       platforms,
       (platform) =>
         Effect.gen(function* () {
-          // Resolve the runtimeVersion PER platform: the `nativeVersion` policy
-          // yields `version(buildNumber)` where buildNumber is ios.buildNumber
-          // for iOS and android.versionCode for Android, so the value differs by
-          // platform and must be recomputed for each rollback target.
           const runtimeVersion =
             targets?.[platform] ??
             options.runtimeVersion ??
             (yield* resolveConfigRuntimeVersion({ config, platform, projectRoot }));
+          return { platform, runtimeVersion } satisfies RollbackTarget;
+        }),
+      { concurrency: 1 },
+    );
+    // Exact targets come from the branch's own updates; a configured one may not.
+    const warnings =
+      targets === undefined
+        ? yield* confirmRollbackTargets({
+            projectId,
+            branch: options.branch,
+            targets: rollbackTargets,
+          })
+        : [];
+
+    const results = yield* Effect.forEach(
+      rollbackTargets,
+      ({ platform, runtimeVersion }) =>
+        Effect.gen(function* () {
           const created = yield* createRollbackForPlatform({
             branch: options.branch,
             projectId,
@@ -475,5 +494,6 @@ export const runUpdateRollback = (
       branch: options.branch,
       commitTime,
       results,
+      warnings,
     } as const satisfies UpdateRollbackResult;
   });

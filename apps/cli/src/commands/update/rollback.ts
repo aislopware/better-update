@@ -6,6 +6,15 @@ import { printHuman, printHumanTable } from "../../lib/output";
 import { optionalFlag } from "../../lib/params";
 import { runCommand } from "../../lib/run-command";
 
+// The runtime the app config resolves is the default, and it can differ from the
+// one the last publish used (an unset APP_VERSION, a bumped package.json).
+const runtimeVersionFlag = Flag.String("runtime-version").pipe(
+  Flag.withDescription(
+    "Runtime version to roll back (default: what the app config resolves per platform). Warns, or asks interactively, when the branch has no update on it",
+  ),
+  optionalFlag,
+);
+
 interface RollbackParsedArgs {
   readonly branch: string;
   readonly platform: "ios" | "android" | "all";
@@ -16,6 +25,7 @@ interface RollbackParsedArgs {
   readonly ["signature-file"]: string | undefined;
   readonly ["certificate-chain-file"]: string | undefined;
   readonly ["private-key-path"]: string | undefined;
+  readonly ["runtime-version"]: string | undefined;
 }
 
 const buildRollbackRun = (args: RollbackParsedArgs) =>
@@ -30,13 +40,13 @@ const buildRollbackRun = (args: RollbackParsedArgs) =>
       signatureFile: args["signature-file"],
       certificateChainFile: args["certificate-chain-file"],
       privateKeyPath: args["private-key-path"],
-      runtimeVersion: undefined,
+      runtimeVersion: args["runtime-version"],
       targets: undefined,
       onCreated: undefined,
     });
 
     yield* printHuman(
-      `Created rollback group ${result.groupId} on branch "${result.branch}" at ${result.commitTime}.`,
+      `Created rollback group ${result.groupId} on branch "${result.branch}" at ${result.commitTime} for runtime version ${result.results.map((entry) => `${entry.runtimeVersion} (${entry.platform})`).join(", ")}.`,
     );
     yield* printHuman("");
     yield* printHumanTable(
@@ -69,6 +79,7 @@ export const rollBackToEmbeddedCommand = Command.make(
       ),
       optionalFlag,
     ),
+    "runtime-version": runtimeVersionFlag,
   },
   (args) => buildRollbackRun(args).pipe(runCommand({ json: "value" })),
 ).pipe(
@@ -100,6 +111,7 @@ export const rollbackCommand = Command.make(
       ),
       optionalFlag,
     ),
+    "runtime-version": runtimeVersionFlag,
   },
   (args) => buildRollbackRun(args).pipe(runCommand({ json: "value" })),
 ).pipe(Command.withDescription("Roll back updates on a branch"));

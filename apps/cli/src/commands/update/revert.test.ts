@@ -7,7 +7,7 @@ import { makeOutputModeLayer } from "../../lib/output-mode";
 import { retryOnceAfterLogin } from "../../lib/run-command";
 import { failureError } from "../../lib/test-utils";
 import { UpdateCommandError } from "./helpers";
-import { revertBranchToPublished, revertGroup } from "./revert-plan";
+import { revertBranchToEmbedded, revertBranchToPublished, revertGroup } from "./revert-plan";
 
 import type { ConfigRuntimeResolution } from "../../application/config-runtime-versions";
 import type { PlatformRuntimeVersions } from "../../lib/revert-target";
@@ -256,6 +256,97 @@ describe(revertBranchToPublished, () => {
         yield* run;
         expect(republished).toMatchObject([{ sourceGroupId: "grp_a" }]);
       });
+    });
+  });
+});
+
+describe(revertBranchToEmbedded, () => {
+  const embeddedRevert = (
+    rows: readonly Row[],
+    options: {
+      readonly runtimeVersion?: string;
+      readonly configRuntime: Effect.Effect<ConfigRuntimeResolution>;
+      readonly platform?: "ios" | "android" | "all";
+    },
+  ) => {
+    const { api, republished } = stubApi(rows);
+    const { embedded, rollbackToEmbedded } = embeddedStub();
+    const run = revertBranchToEmbedded({
+      api,
+      projectId: "proj_example",
+      branchId: "br_example",
+      branchName: "production",
+      platform: options.platform ?? "all",
+      runtimeVersion: options.runtimeVersion,
+      configRuntime: options.configRuntime,
+      message: undefined,
+      rollbackToEmbedded,
+    }).pipe(Effect.provide(makeOutputModeLayer(false)));
+    return { run, republished, embedded };
+  };
+
+  // The reported case: the latest update is on 5.1.9 while the checkout
+  // resolves 5.1.6 (APP_VERSION unset). The directive must target 5.1.9.
+  it.effect("targets the reverted update's runtime, not the checkout's", () => {
+    const settings = config({ ios: "5.1.6" });
+    const { run, embedded, republished } = embeddedRevert(
+      [row("grp_919_bad", "5.1.9"), row("grp_919_good", "5.1.9")],
+      { configRuntime: settings.effect, platform: "ios" },
+    );
+    return Effect.gen(function* () {
+      yield* run;
+      expect(embedded).toStrictEqual([{ ios: "5.1.9" }]);
+      expect(republished).toStrictEqual([]);
+      // One runtime on the branch: the config is never consulted.
+      expect(settings.reads).toStrictEqual([]);
+    });
+  });
+
+  it.effect("one directive per platform, each on its own runtime", () => {
+    const { run, embedded } = embeddedRevert(
+      [row("grp_new", "5.1.9(12)", "ios"), row("grp_new", "5.1.9(40)", "android")],
+      { configRuntime: config({}).effect },
+    );
+    return Effect.gen(function* () {
+      yield* run;
+      expect(embedded).toStrictEqual([{ ios: "5.1.9(12)", android: "5.1.9(40)" }]);
+    });
+  });
+
+  it.effect(
+    "refuses when the checkout disagrees with the newest group on a multi-runtime branch",
+    () => {
+      const { run, embedded } = embeddedRevert(twoRuntimes, {
+        configRuntime: config({ ios: "5.1.8" }).effect,
+      });
+      return Effect.gen(function* () {
+        const error = failureError(yield* Effect.exit(run));
+        expect(error?.message).toContain("is for runtime version 5.1.9");
+        expect(embedded).toStrictEqual([]);
+      });
+    },
+  );
+
+  it.effect("--runtime-version targets that runtime's latest update", () => {
+    const { run, embedded } = embeddedRevert(twoRuntimes, {
+      runtimeVersion: "5.1.8",
+      configRuntime: config({ ios: "5.1.9" }).effect,
+    });
+    return Effect.gen(function* () {
+      yield* run;
+      expect(embedded).toStrictEqual([{ ios: "5.1.8" }]);
+    });
+  });
+
+  it.effect("refuses, publishing nothing, when the branch has no update to revert", () => {
+    const { run, embedded } = embeddedRevert([], {
+      configRuntime: config({ ios: "5.1.6" }).effect,
+    });
+    return Effect.gen(function* () {
+      const error = failureError(yield* Effect.exit(run));
+      expect(error).toBeInstanceOf(UpdateCommandError);
+      expect(error?.message).toContain("nothing was published");
+      expect(embedded).toStrictEqual([]);
     });
   });
 });

@@ -11,7 +11,7 @@ import { promptSelect, promptText } from "../../lib/prompts";
 import { runCommand } from "../../lib/run-command";
 import { apiClient } from "../../services/api-client";
 import { resolveNamedResourceId, UpdateCommandError } from "./helpers";
-import { revertBranchToPublished, revertGroup } from "./revert-plan";
+import { revertBranchToEmbedded, revertBranchToPublished, revertGroup } from "./revert-plan";
 
 import type { RollbackCreated } from "../../application/update-rollback";
 import type { PlatformRuntimeVersions } from "../../lib/revert-target";
@@ -48,9 +48,8 @@ const revertToEmbedded = (options: {
   readonly platform: "ios" | "android" | "all";
   readonly environment: string;
   readonly message: string | undefined;
-  readonly runtimeVersion: string | undefined;
-  readonly targets: PlatformRuntimeVersions | undefined;
-  readonly onCreated: ((created: RollbackCreated) => Effect.Effect<void>) | undefined;
+  readonly targets: PlatformRuntimeVersions;
+  readonly onCreated: (created: RollbackCreated) => Effect.Effect<void>;
 }) =>
   Effect.gen(function* () {
     const result = yield* runUpdateRollback({
@@ -63,7 +62,7 @@ const revertToEmbedded = (options: {
       signatureFile: undefined,
       certificateChainFile: undefined,
       privateKeyPath: undefined,
-      runtimeVersion: options.runtimeVersion,
+      runtimeVersion: undefined,
       targets: options.targets,
       onCreated: options.onCreated,
     });
@@ -87,7 +86,7 @@ const embeddedStep =
     readonly message: string;
     readonly onCreated: (created: RollbackCreated) => Effect.Effect<void>;
   }) =>
-    revertToEmbedded({ ...options, platform, environment, runtimeVersion: undefined });
+    revertToEmbedded({ ...options, platform, environment });
 
 const isRevertChoice = (value: string): value is RevertChoice =>
   value === "published" || value === "embedded";
@@ -176,18 +175,7 @@ export const revertCommand = Command.make(
           defaultValue: "",
         }).pipe(Effect.orElseSucceed(() => "")));
       const messageOrUndefined = message.length === 0 ? undefined : message;
-      if (rawChoice === "embedded") {
-        return yield* revertToEmbedded({
-          branchName,
-          platform: args.platform,
-          environment: args.environment,
-          message: messageOrUndefined,
-          runtimeVersion,
-          targets: undefined,
-          onCreated: undefined,
-        });
-      }
-      return yield* revertBranchToPublished({
+      const branchRevert = {
         api,
         projectId,
         branchId: yield* resolveBranchId(api, projectId, branchName),
@@ -200,7 +188,12 @@ export const revertCommand = Command.make(
         }),
         message: messageOrUndefined,
         rollbackToEmbedded: embeddedStep(args.platform, args.environment),
-      });
+      };
+      // Both targets work from the branch's own updates: the runtime reverted
+      // is the one the newest update was published for, not the local config's.
+      return rawChoice === "embedded"
+        ? yield* revertBranchToEmbedded(branchRevert)
+        : yield* revertBranchToPublished(branchRevert);
     },
     runCommand({ json: "value" }),
   ),

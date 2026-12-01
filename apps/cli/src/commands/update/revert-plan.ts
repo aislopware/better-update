@@ -130,6 +130,57 @@ export const revertBranchToPublished = <Value, Err, R, ConfigR>(params: {
   });
 
 /**
+ * `update revert --branch X --type embedded`. Publishes a rollback-to-embedded
+ * directive for the platforms and runtimes of the update(s) being reverted —
+ * the newest group on the chosen runtime, selected exactly like the published
+ * revert — never for the runtime the local app config happens to resolve,
+ * which can differ from the one the last publish used.
+ */
+export const revertBranchToEmbedded = <Value, Err, R, ConfigR>(params: {
+  readonly api: ApiClient;
+  readonly projectId: string;
+  readonly branchId: string;
+  readonly branchName: string;
+  readonly platform: PlatformOption;
+  readonly runtimeVersion: string | undefined;
+  readonly configRuntime: Effect.Effect<ConfigRuntimeResolution, never, ConfigR>;
+  readonly message: string | undefined;
+  readonly rollbackToEmbedded: RollbackToEmbedded<Value, Err, R>;
+}) =>
+  Effect.gen(function* () {
+    const { api, branchId, branchName, runtimeVersion } = params;
+    const branchUpdates = yield* listBranchUpdates(api, params.projectId, branchId);
+    const inScope = branchUpdates.filter(inPlatformScope(params.platform));
+    const items = yield* resolveBranchItems({
+      inScope,
+      branchName,
+      runtimeVersion,
+      configRuntime: params.configRuntime,
+    });
+    if (items.length === 0) {
+      const forRuntime =
+        runtimeVersion === undefined ? "" : ` for runtime version ${runtimeVersion}`;
+      return yield* new UpdateCommandError({
+        message: `Branch "${branchName}" has no update${forRuntime} to revert; nothing was published. To roll back a runtime with no update on this branch, use \`better-update update rollback --branch ${branchName} --runtime-version <version>\`.`,
+      });
+    }
+    const targets = runtimeVersionsOf(items);
+    yield* printHuman(
+      `Rolling back to the embedded update for runtime version ${describeRuntimeVersions(targets)}.`,
+    );
+    return yield* executeRevert({
+      api,
+      actions: [{ _tag: "RollBackToEmbedded", targets }],
+      steps: [],
+      latest: items,
+      branchId,
+      branchName,
+      message: params.message,
+      rollbackToEmbedded: params.rollbackToEmbedded,
+    });
+  });
+
+/**
  * `update revert --group G` (EAS `update:rollback [GROUP_ID]` parity). Each of
  * the group's updates (∩ --platform) must be the newest on its own (platform,
  * runtime) track; each is undone with the update before it on that track, or
