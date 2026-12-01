@@ -3,6 +3,25 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.72.1](https://github.com/aislopware/better-update/compare/%40better-update%2Fserver%400.72.0...%40better-update%2Fserver%400.72.1) (2026-12-01)
+
+### Bug Fixes
+
+* **server:** cancel a patch body that arrives after the read budget ([ba49cb6](https://github.com/aislopware/better-update/commit/ba49cb67ff200e4b5f47687b3b7ccdd9e5be5700))
+* **server:** fall back to the full bundle on patch failure, keep fallbacks out of cache ([60bb5d0](https://github.com/aislopware/better-update/commit/60bb5d0522cd4c13bb287d534574ba2c14e14449))
+* **server:** keep the bundle route on the primary and cache fallbacks briefly ([8469d0b](https://github.com/aislopware/better-update/commit/8469d0b95bce47e8764649e8066abc4a04ca6a13))
+* **server:** key the manifest cache by channel id ([2bb1621](https://github.com/aislopware/better-update/commit/2bb1621438bfb112aa745f6aaf29758fb9f62cdb))
+* **server:** purge deleted bundles again after in-flight responses land ([08f09d2](https://github.com/aislopware/better-update/commit/08f09d249acc1de54d678c0014174a5a6bd99d3c))
+* **server:** refuse manifests and runtime versions a device cannot load ([be432d1](https://github.com/aislopware/better-update/commit/be432d1b1f68498ed9a42d375cc243cbf162d75f))
+* **server:** retire a replaced embedded baseline instead of serving it ([eaaff5a](https://github.com/aislopware/better-update/commit/eaaff5aedb19dbdc1d31274a273336df32113ab8))
+* **server:** start manifest sessions on the primary ([3c8cb48](https://github.com/aislopware/better-update/commit/3c8cb48e2d2659da09954d35b0608adaf9e41168))
+
+### Performance Improvements
+
+* **server:** cut manifest round trips and make D1 replicas safe to enable ([40a97ab](https://github.com/aislopware/better-update/commit/40a97ab319e8342adc13161d27e49b7ab708b2b0))
+* **server:** read the bundle route from the nearest D1 replica ([014c700](https://github.com/aislopware/better-update/commit/014c7008a02e06dd7e7f237c7b1536090c9619ab))
+* **server:** stop better-auth introspecting the schema on every request ([94b9097](https://github.com/aislopware/better-update/commit/94b90971e31c4c083809bf5bb459efa57b52366f))
+
 ## [0.72.0](https://github.com/aislopware/better-update/compare/%40better-update%2Fserver%400.71.0...%40better-update%2Fserver%400.72.0) (2026-11-30)
 
 ### Features

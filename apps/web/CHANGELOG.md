@@ -3,6 +3,10 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.89.1](https://github.com/aislopware/better-update/compare/%40better-update%2Fweb%400.89.0...%40better-update%2Fweb%400.89.1) (2026-12-01)
+
+**Note:** Version bump only for package @better-update/web
+
 ## [0.89.0](https://github.com/aislopware/better-update/compare/%40better-update%2Fweb%400.88.2...%40better-update%2Fweb%400.89.0) (2026-11-11)
 
 ### Features

@@ -3,6 +3,17 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.91.2](https://github.com/aislopware/better-update/compare/%40better-update%2Fcli%400.91.1...%40better-update%2Fcli%400.91.2) (2026-12-01)
+
+### Bug Fixes
+
+* **cli:** count a published platform live once its row exists ([4654c71](https://github.com/aislopware/better-update/commit/4654c7161de901188716639736869ef85199129b))
+* **cli:** keep the original error on a partial publish, never retry it ([3c145da](https://github.com/aislopware/better-update/commit/3c145dac68340a9d613bfbb86bbdb48891164a87))
+* **cli:** refuse unsafe reverts and report partial ones ([e02c910](https://github.com/aislopware/better-update/commit/e02c910cef25ff970158348d7e4d4b70e6602431))
+* **cli:** report already-live updates when publish fails part way ([0f61c07](https://github.com/aislopware/better-update/commit/0f61c07c62f60459481ef2699a0c24220b9b1f2b))
+* **cli:** revert a branch per runtime version, not across runtimes ([7fff09d](https://github.com/aislopware/better-update/commit/7fff09df192bcae751ce7c7d00b5661c700515f4))
+* **cli:** revert per platform and runtime, defaulting to the newest group ([1f693a1](https://github.com/aislopware/better-update/commit/1f693a1b46c95b81e4c0eecbf84d67dc1742f5f9))
+
 ## [0.91.1](https://github.com/aislopware/better-update/compare/%40better-update%2Fcli%400.91.0...%40better-update%2Fcli%400.91.1) (2026-12-01)
 
 ### Bug Fixes
