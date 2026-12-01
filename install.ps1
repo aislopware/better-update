@@ -10,6 +10,9 @@
 #                              (default: aislopware/better-update; a fork that
 #                              ships its own binaries points this at itself)
 #   BETTER_UPDATE_NO_MODIFY_PATH  set to 1 to leave the user PATH alone
+#   BETTER_UPDATE_SKIP_CHECKSUM   set to 1 to install without verifying the binary
+#                                 against the release's SHA256SUMS (by default a
+#                                 missing or unverifiable checksum aborts)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
@@ -64,16 +67,20 @@ try {
   $file = Join-Path $tmp $asset
   try { Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile $file } catch { Fail "download failed: $base/$asset" }
 
-  $sums = Join-Path $tmp 'SHA256SUMS'
-  $haveSums = $true
-  try { Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $sums } catch { $haveSums = $false }
-  if ($haveSums) {
+  # Fail closed: CI runs this with signing secrets in its environment, so an
+  # unverifiable binary is never installed. SHA256SUMS comes from the same
+  # release, so this catches a corrupt or swapped download, not a tampered release.
+  if ($env:BETTER_UPDATE_SKIP_CHECKSUM -eq '1') {
+    Write-Warning "BETTER_UPDATE_SKIP_CHECKSUM=1, installing $asset without verifying its checksum"
+  } else {
+    $skipHint = 'set BETTER_UPDATE_SKIP_CHECKSUM=1 to install without verifying'
+    $sums = Join-Path $tmp 'SHA256SUMS'
+    try { Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $sums } catch { Fail "could not download $base/SHA256SUMS to verify $asset ($skipHint)" }
     $line = Get-Content $sums | Where-Object { $_ -match "\s\*?$([Regex]::Escape($asset))$" } | Select-Object -First 1
-    if ($line) {
-      $expected = ($line -split '\s+')[0].ToLowerInvariant()
-      $actual = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant()
-      if ($expected -ne $actual) { Fail "checksum mismatch for $asset" }
-    }
+    if (-not $line) { Fail "$asset is not listed in $base/SHA256SUMS ($skipHint)" }
+    $expected = ($line -split '\s+')[0].ToLowerInvariant()
+    $actual = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant()
+    if ($expected -ne $actual) { Fail "checksum mismatch for ${asset}: expected $expected, got $actual" }
   }
 
   # --- install --------------------------------------------------------------

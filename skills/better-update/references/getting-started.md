@@ -31,11 +31,16 @@ CLI's upgrade notice prints the uninstall + install one-liner for such a copy.
 The install script downloads from the project's GitHub Releases into `~/.local/bin` (or `$XDG_BIN_HOME`; add it
 to `PATH` if the script says so). Knobs, all via environment:
 
-| Variable                    | Effect                                                            |
-| --------------------------- | ----------------------------------------------------------------- |
-| `BETTER_UPDATE_VERSION`     | pin a version (`0.80.0`) instead of the latest — use this in CI   |
-| `BETTER_UPDATE_INSTALL_DIR` | install somewhere else (e.g. `/usr/local/bin`)                    |
-| `BETTER_UPDATE_REPO`        | download from another GitHub repo (a fork shipping its own build) |
+| Variable                      | Effect                                                            |
+| ----------------------------- | ----------------------------------------------------------------- |
+| `BETTER_UPDATE_VERSION`       | pin a version (`0.80.0`) instead of the latest — use this in CI   |
+| `BETTER_UPDATE_INSTALL_DIR`   | install somewhere else (e.g. `/usr/local/bin`)                    |
+| `BETTER_UPDATE_REPO`          | download from another GitHub repo (a fork shipping its own build) |
+| `BETTER_UPDATE_SKIP_CHECKSUM` | `1` installs without checking the binary against SHA256SUMS       |
+
+The script checks the binary against the release's `SHA256SUMS` and aborts, installing nothing, when
+the file cannot be downloaded, does not list the binary, does not match, or no SHA-256 tool
+(`sha256sum`, `shasum`, `openssl`) is available.
 
 Upgrading is rerunning the script; the CLI prints a notice with the command when a newer release
 exists (opt out with `BETTER_UPDATE_DISABLE_UPDATE_NOTIFIER=1`).

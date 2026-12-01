@@ -11,6 +11,9 @@
 #   BETTER_UPDATE_REPO         GitHub owner/repo to download from
 #                              (default: aislopware/better-update; a fork that
 #                              ships its own binaries points this at itself)
+#   BETTER_UPDATE_SKIP_CHECKSUM  set to 1 to install without verifying the
+#                              binary against the release's SHA256SUMS (by
+#                              default a missing or unverifiable checksum aborts)
 set -eu
 
 REPO="${BETTER_UPDATE_REPO:-aislopware/better-update}"
@@ -84,18 +87,31 @@ log "Downloading better-update $version ($target)…"
 curl -fsSL --progress-bar -o "$tmp/$asset" "$base/$asset" ||
   die "download failed: $base/$asset"
 
-if curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" 2>/dev/null; then
-  expected="$(grep " $asset\$" "$tmp/SHA256SUMS" | cut -d' ' -f1)"
+# --- verify -----------------------------------------------------------------
+# Fail closed: CI runs this with signing secrets in its environment, so an
+# unverifiable binary is never installed. SHA256SUMS comes from the same
+# release, so this catches a corrupt or swapped download, not a tampered release.
+sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then
-    actual="$(sha256sum "$tmp/$asset" | cut -d' ' -f1)"
+    sha256sum "$1" | cut -d' ' -f1
   elif command -v shasum >/dev/null 2>&1; then
-    actual="$(shasum -a 256 "$tmp/$asset" | cut -d' ' -f1)"
-  else
-    actual=""
+    shasum -a 256 "$1" | cut -d' ' -f1
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 -r "$1" | cut -d' ' -f1
   fi
-  if [ -n "$expected" ] && [ -n "$actual" ] && [ "$expected" != "$actual" ]; then
-    die "checksum mismatch for $asset"
-  fi
+}
+
+if [ "${BETTER_UPDATE_SKIP_CHECKSUM:-}" = 1 ]; then
+  log "warning: BETTER_UPDATE_SKIP_CHECKSUM=1, installing $asset without verifying its checksum"
+else
+  skip_hint="set BETTER_UPDATE_SKIP_CHECKSUM=1 to install without verifying"
+  curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" 2>/dev/null ||
+    die "could not download $base/SHA256SUMS to verify $asset ($skip_hint)"
+  expected="$(awk -v name="$asset" '$2 == name || $2 == "*" name { print tolower($1); exit }' "$tmp/SHA256SUMS")"
+  [ -n "$expected" ] || die "$asset is not listed in $base/SHA256SUMS ($skip_hint)"
+  actual="$(sha256_of "$tmp/$asset" || true)"
+  [ -n "$actual" ] || die "no SHA-256 tool found to verify $asset: install sha256sum, shasum or openssl ($skip_hint)"
+  [ "$expected" = "$actual" ] || die "checksum mismatch for $asset: expected $expected, got $actual"
 fi
 
 # --- install ----------------------------------------------------------------
