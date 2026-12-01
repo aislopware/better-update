@@ -4,7 +4,11 @@ import { resolveBundle } from "../application/resolve-bundle";
 import { provideCloudflareEnv } from "../cloudflare/context";
 import { trackDelivery } from "../cloudflare/delivery-runtime";
 import { bundleCacheTags } from "../domain/cache-tags";
-import { parsePatchRequest, patchResponseHeaders } from "../protocol/patch-negotiation";
+import {
+  isFullBundleSharedCacheable,
+  parsePatchRequest,
+  patchResponseHeaders,
+} from "../protocol/patch-negotiation";
 import { BundleRepoLive, ManifestRepoLive } from "../repositories";
 
 import type { BundleResolution } from "../application/resolve-bundle";
@@ -28,26 +32,30 @@ const BUNDLE_CONTENT_TYPE = "application/octet-stream";
 // so they are safe to cache forever.
 const IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable";
 
+// The same bytes, but kept out of every SHARED cache (Workers Cache, proxies)
+// while the device's own HTTP cache may still keep them. Used for a full bundle
+// answered to a request that could have taken a patch: see
+// isFullBundleSharedCacheable for why that copy must not be shared.
+const PRIVATE_IMMUTABLE_CACHE_CONTROL = "private, max-age=31536000, immutable";
+
 // A-IM content negotiation means this ONE bundle URL returns DIFFERENT bodies
 // depending on whether the client advertised `a-im: bsdiff` and which base update
 // it holds. Without protection, a cache could replay a cached PATCH body for a
 // later FULL (no-`a-im`) request — the device would treat the bsdiff patch as a
 // full bundle, fail its SHA-256 integrity check, and brick the update.
 //
-// TWO layers defend against this, because no single one covers every cache:
-//   - `Vary` (here) is honored by standards-compliant intermediaries and the
-//     Android OkHttp client cache, keeping a patch entry from being reused for the
-//     fallback request.
-//   - `no-store` on patch responses (below) is what protects the CLOUDFLARE EDGE,
-//     which IGNORES `Vary` on non-`accept-encoding` headers.
-// Full bundles are content-addressed (byte-identical for every requester) and stay
-// immutable-cacheable.
+// TWO layers defend against this:
+//   - `Vary` (here) keys every Vary-honoring cache on the negotiation inputs:
+//     Workers Cache (the HTTP cache in front of this Worker, which keeps one
+//     variant per distinct value of each listed request header), standards-
+//     compliant intermediaries, and the Android OkHttp client cache.
+//   - `no-store` on patch responses (below), so a patch is never stored at all —
+//     including by a cache that does NOT honour Vary on custom headers (the zone
+//     CDN cache, should the route ever be fronted by one).
 const BUNDLE_VARY = "a-im, expo-current-update-id, expo-embedded-update-id";
 
 // Patch bodies are negotiated per-request (the base depends on what the device
-// currently holds), so no shared cache may ever treat one as reusable. `no-store`
-// is the load-bearing edge protection (the Cloudflare edge ignores `Vary` on these
-// custom headers); `BUNDLE_VARY` additionally guards Vary-honoring caches.
+// currently holds), so no shared cache may ever treat one as reusable.
 const PATCH_CACHE_CONTROL = "no-store";
 
 // The 404 must never be cached: with Workers Cache enabled a stored miss for a
@@ -93,7 +101,13 @@ const HTTP_226_IM_USED = 226;
 // delete can purge their Workers Cache copies (domain/cache-tags.ts) —
 // key-side invalidation (cache_version) never reaches a URL-keyed front cache.
 // Patches are no-store, so a tag on them would never be stored.
-export const toResponse = (options: { readonly emit226: boolean; readonly cacheTags: string }) =>
+// `sharedCacheable` (isFullBundleSharedCacheable) picks between the public and
+// the private full-bundle response; a private one is never stored, so untagged.
+export const toResponse = (options: {
+  readonly emit226: boolean;
+  readonly cacheTags: string;
+  readonly sharedCacheable: boolean;
+}) =>
   Match.type<BundleResolution>().pipe(
     Match.discriminator("kind")("not-found", () => notFoundResponse()),
     Match.discriminator("kind")("patch", (resolution) =>
@@ -104,7 +118,12 @@ export const toResponse = (options: { readonly emit226: boolean; readonly cacheT
       ),
     ),
     Match.discriminator("kind")("full", (resolution) =>
-      blobResponse(resolution.blob, { "cache-tag": options.cacheTags }),
+      blobResponse(
+        resolution.blob,
+        options.sharedCacheable
+          ? { "cache-tag": options.cacheTags }
+          : { "cache-control": PRIVATE_IMMUTABLE_CACHE_CONTROL },
+      ),
     ),
     Match.exhaustive,
   );
@@ -133,6 +152,16 @@ export const handleBundleRequest = async (
   // Fire-and-forget, after the decision and before the Response: what the
   // manifest dataset cannot see is which of patch/full/404 a device actually
   // received, and how many bytes that cost.
+  //
+  // Known gap: a full bundle answered by Workers Cache never reaches this line.
+  // That cache runs BEFORE the Worker (cloudflare.config.ts `cache.enabled`), so
+  // a hit invokes no code and writes no data point. It only affects requests
+  // that cannot take a patch (isFullBundleSharedCacheable); patches and
+  // patch-capable fallbacks are never stored, so they are always counted.
+  // Counting hits needs a source outside the Worker: zone HTTP-request
+  // analytics or Logpush filtered on this path + `CacheCacheStatus`, or giving
+  // up the front cache for an in-Worker Cache API lookup (pays an invocation
+  // per download).
   trackDelivery({ env, projectId, updateId, request: patchRequest, resolution, startTime });
   // Opt-in 226 emission, gated by the EMIT_HTTP_226 var (Cloudflare vars are
   // strings). Default "false"/absent -> 200 for patches. Only affects the
@@ -140,5 +169,6 @@ export const handleBundleRequest = async (
   return toResponse({
     emit226: env.EMIT_HTTP_226 === "true",
     cacheTags: bundleCacheTags({ projectId, updateId }).join(","),
+    sharedCacheable: isFullBundleSharedCacheable(patchRequest, updateId),
   })(resolution);
 };

@@ -1,6 +1,7 @@
 import { it } from "@effect/vitest";
 import { Effect } from "effect";
 
+import { R2ReadError } from "../lib/r2-helpers";
 import { parsePatchRequest } from "../protocol/patch-negotiation";
 import { BundleRepo } from "../repositories/bundle";
 import { ManifestRepo } from "../repositories/manifest";
@@ -41,9 +42,13 @@ const manifestRepo = (params: { readonly launchAsset: LaunchAssetRow | null }) =
 const bundleRepo = (params: {
   readonly patchKeys: ReadonlySet<string>;
   readonly fullBundle: StoredBlob | null;
+  readonly patchReadFails?: boolean;
 }) =>
   BundleRepo.of({
-    getPatch: ({ key }) => Effect.succeed(params.patchKeys.has(key) ? blob(key) : null),
+    getPatch: ({ key }) =>
+      params.patchReadFails
+        ? Effect.fail(new R2ReadError({ cause: "R2 unavailable" }))
+        : Effect.succeed(params.patchKeys.has(key) ? blob(key) : null),
     getFullBundle: () => Effect.succeed(params.fullBundle),
     listObjects: () => Effect.succeed({ objects: [], truncated: false, cursor: undefined }),
     deleteObjects: () => Effect.void,
@@ -182,7 +187,69 @@ describe(resolveBundle, () => {
           bundleRepo({ patchKeys: new Set(), fullBundle: blob("full") }),
         ),
       );
-      expect(result.kind).toBe("full");
+      expect(result).toMatchObject({ kind: "full", patchFallback: "missing" });
+    }),
+  );
+
+  // The full bundle is always behind a patch: a failed patch read degrades to
+  // it rather than failing the download.
+  it.effect("falls back to the full bundle when the patch read fails", () =>
+    Effect.gen(function* () {
+      const patchKey = `patches/proj/1.0.0/ios/${BASE_CURRENT}__${TARGET}.bsdiff`;
+      const result = yield* resolveBundle({
+        request: parsePatchRequest(
+          headers({
+            "a-im": "bsdiff",
+            "expo-platform": "ios",
+            "expo-current-update-id": BASE_CURRENT,
+            "expo-runtime-version": "1.0.0",
+          }),
+        ),
+        projectId: "proj",
+        updateId: TARGET,
+      }).pipe(
+        Effect.provideService(ManifestRepo, manifestRepo({ launchAsset: launchRow("1.0.0") })),
+        Effect.provideService(
+          BundleRepo,
+          bundleRepo({
+            patchKeys: new Set([patchKey]),
+            fullBundle: blob("full"),
+            patchReadFails: true,
+          }),
+        ),
+      );
+      expect(result).toMatchObject({ kind: "full", patchFallback: "failed" });
+    }),
+  );
+
+  it.effect("marks a full bundle not-attempted when the client cannot take a patch", () =>
+    Effect.gen(function* () {
+      const run = (init: Record<string, string>) =>
+        resolveBundle({
+          request: parsePatchRequest(headers(init)),
+          projectId: "proj",
+          updateId: TARGET,
+        }).pipe(
+          Effect.provideService(ManifestRepo, manifestRepo({ launchAsset: launchRow("1.0.0") })),
+          // A failing patch read proves no read was even attempted.
+          Effect.provideService(
+            BundleRepo,
+            bundleRepo({ patchKeys: new Set(), fullBundle: blob("full"), patchReadFails: true }),
+          ),
+        );
+      const noBsdiff = yield* run({
+        "expo-platform": "ios",
+        "expo-current-update-id": BASE_CURRENT,
+      });
+      const noBase = yield* run({ "a-im": "bsdiff", "expo-platform": "ios" });
+      const selfBase = yield* run({
+        "a-im": "bsdiff",
+        "expo-platform": "ios",
+        "expo-current-update-id": TARGET,
+      });
+      for (const result of [noBsdiff, noBase, selfBase]) {
+        expect(result).toMatchObject({ kind: "full", patchFallback: "not-attempted" });
+      }
     }),
   );
 

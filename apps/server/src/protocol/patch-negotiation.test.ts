@@ -1,4 +1,5 @@
 import {
+  isFullBundleSharedCacheable,
   isValidPatchKey,
   parsePatchRequest,
   patchR2Key,
@@ -166,6 +167,43 @@ describe(selectPatchCandidates, () => {
 
   it("returns empty when there is no current update", () => {
     expect(selectPatchCandidates(req({}), "target")).toStrictEqual([]);
+  });
+});
+
+describe(isFullBundleSharedCacheable, () => {
+  const request = (init: Record<string, string>) => parsePatchRequest(headersFrom(init));
+
+  it("shares the full bundle with a client that does not offer bsdiff", () => {
+    expect(isFullBundleSharedCacheable(request({ "expo-current-update-id": "cur" }), "t")).toBe(
+      true,
+    );
+  });
+
+  it("shares it when bsdiff is offered but no base is usable", () => {
+    expect(isFullBundleSharedCacheable(request({ "a-im": "bsdiff" }), "t")).toBe(true);
+    expect(
+      isFullBundleSharedCacheable(
+        request({ "a-im": "bsdiff", "expo-current-update-id": "T" }),
+        "t",
+      ),
+    ).toBe(true);
+  });
+
+  // Platform is not in Vary: a request without it shares a cache variant with
+  // one that has it, so it must not decide cacheability.
+  it("keeps it private whenever a patch could have been served", () => {
+    expect(
+      isFullBundleSharedCacheable(
+        request({ "a-im": "bsdiff", "expo-current-update-id": "cur", "expo-platform": "ios" }),
+        "t",
+      ),
+    ).toBe(false);
+    expect(
+      isFullBundleSharedCacheable(
+        request({ "a-im": "bsdiff", "expo-current-update-id": "cur" }),
+        "t",
+      ),
+    ).toBe(false);
   });
 });
 

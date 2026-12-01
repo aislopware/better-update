@@ -3,9 +3,10 @@ import { Context, Effect, Layer } from "effect";
 import { cloudflareEnv } from "../cloudflare/context";
 import { r2Checksums, r2ListCursor } from "../cloudflare/r2-accessors";
 import { toDbNull } from "../lib/nullable";
-import { r2Operation, toChecksumSha256Base64 } from "../lib/r2-helpers";
+import { r2FallibleRead, r2Operation, toChecksumSha256Base64 } from "../lib/r2-helpers";
 
 import type { StoredBlob } from "../cloudflare/asset-storage";
+import type { R2ReadError } from "../lib/r2-helpers";
 
 // Re-export so the application/ layer can reference the blob shape returned by
 // this port without importing cloudflare/ (which the hexagonal boundary forbids).
@@ -29,8 +30,14 @@ export interface BundleObjectListing {
 }
 
 export interface BundleRepository {
-  /** R2 GET a precomputed bsdiff patch by its full object key. null => miss. */
-  readonly getPatch: (params: { readonly key: string }) => Effect.Effect<StoredBlob | null>;
+  /**
+   * R2 GET a precomputed bsdiff patch by its full object key. null => miss.
+   * Fails with R2ReadError (after a short retry and time budget) rather than
+   * dying: the full bundle is always behind a patch, so the caller falls back.
+   */
+  readonly getPatch: (params: {
+    readonly key: string;
+  }) => Effect.Effect<StoredBlob | null, R2ReadError>;
 
   /**
    * R2 GET the full launch bundle by its content hash. Reuses the existing
@@ -76,7 +83,7 @@ export const BundleRepoLive = Layer.succeed(BundleRepo, {
   getPatch: (params) =>
     Effect.gen(function* () {
       const env = yield* cloudflareEnv;
-      const object = yield* r2Operation(async () => env.ASSETS_BUCKET.get(params.key));
+      const object = yield* r2FallibleRead(async () => env.ASSETS_BUCKET.get(params.key));
       return object ? toStoredBlob(object) : null;
     }),
 

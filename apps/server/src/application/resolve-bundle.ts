@@ -30,10 +30,21 @@ export interface BundleResolutionPatch {
   readonly blob: StoredBlob;
 }
 
+/**
+ * Why a full bundle went out instead of a patch:
+ *   - `not-attempted`: the client did not offer bsdiff, or offered no usable
+ *     base (no current update, no platform, or it already runs the target).
+ *   - `missing`: no precomputed patch exists for the device's base (yet —
+ *     the CLI uploads patches after the update row lands).
+ *   - `failed`: the patch read errored or ran out of its time budget.
+ */
+export type PatchFallback = "not-attempted" | "missing" | "failed";
+
 /** Serve the full launch bundle (backward-compatible fallback). */
 export interface BundleResolutionFull {
   readonly kind: "full";
   readonly blob: StoredBlob;
+  readonly patchFallback: PatchFallback;
 }
 
 export type BundleResolution =
@@ -43,10 +54,20 @@ export type BundleResolution =
 
 const notFound: BundleResolution = { kind: "not-found" };
 
+const NOT_ATTEMPTED: PatchFallback = "not-attempted";
+const MISSING: PatchFallback = "missing";
+const FAILED: PatchFallback = "failed";
+
+interface FoundPatch {
+  readonly baseUpdateId: string;
+  readonly blob: StoredBlob;
+}
+
 /**
  * Probe the patch base candidate ([current] only — SDK-56 rejects any base that
  * is not the device's currently-launched update) and return the precomputed
- * patch present in R2, or null when none matches.
+ * patch present in R2, or why none can be served. A failed read is not an
+ * error here: the full bundle is always behind a patch, so it degrades to that.
  */
 const resolvePatch = (params: {
   readonly request: PatchRequest;
@@ -58,11 +79,14 @@ const resolvePatch = (params: {
   Effect.gen(function* () {
     const bundleRepo = yield* BundleRepo;
     const candidates = selectPatchCandidates(params.request, params.updateId);
+    if (candidates.length === 0) {
+      return NOT_ATTEMPTED;
+    }
 
     // Probe candidates in order; first hit wins, short-circuiting the rest.
     return yield* Effect.reduce(
       candidates,
-      (): { readonly baseUpdateId: string; readonly blob: StoredBlob } | null => null,
+      (): FoundPatch | null => null,
       (found, baseUpdateId) =>
         found === null
           ? bundleRepo
@@ -77,12 +101,21 @@ const resolvePatch = (params: {
               })
               .pipe(Effect.map((blob) => (blob === null ? null : { baseUpdateId, blob })))
           : Effect.succeed(found),
+    ).pipe(
+      Effect.map((found): FoundPatch | PatchFallback => found ?? MISSING),
+      Effect.catchTag("R2ReadError", (error) =>
+        Effect.logWarning("Patch read failed; serving the full bundle", {
+          projectId: params.projectId,
+          updateId: params.updateId,
+          cause: String(error.cause),
+        }).pipe(Effect.as(FAILED)),
+      ),
     );
   });
 
 /**
  * Resolve what to serve for a bundle request: a bsdiff patch when the client
- * supports it and a matching precomputed patch exists, otherwise the full
+ * supports it and a matching precomputed patch can be read, otherwise the full
  * launch bundle. Returns not-found when the update id is unknown or the
  * request's runtime version does not match the update's runtime version.
  */
@@ -111,26 +144,27 @@ export const resolveBundle = (params: {
       return notFound;
     }
 
-    if (params.request.supportsBsdiff && params.request.platform !== undefined) {
-      const patch = yield* resolvePatch({
-        request: params.request,
-        projectId: params.projectId,
-        runtimeVersion: launchAsset.runtime_version,
-        platform: params.request.platform,
-        updateId: params.updateId,
-      });
-      if (patch !== null) {
-        return {
-          kind: "patch",
-          baseUpdateId: patch.baseUpdateId,
-          blob: patch.blob,
-        } satisfies BundleResolutionPatch;
-      }
+    const patch =
+      params.request.supportsBsdiff && params.request.platform !== undefined
+        ? yield* resolvePatch({
+            request: params.request,
+            projectId: params.projectId,
+            runtimeVersion: launchAsset.runtime_version,
+            platform: params.request.platform,
+            updateId: params.updateId,
+          })
+        : NOT_ATTEMPTED;
+    if (typeof patch === "object") {
+      return {
+        kind: "patch",
+        baseUpdateId: patch.baseUpdateId,
+        blob: patch.blob,
+      } satisfies BundleResolutionPatch;
     }
 
     const blob = yield* bundleRepo.getFullBundle({ hash: launchAsset.hash });
     if (blob === null) {
       return notFound;
     }
-    return { kind: "full", blob } satisfies BundleResolutionFull;
+    return { kind: "full", blob, patchFallback: patch } satisfies BundleResolutionFull;
   });

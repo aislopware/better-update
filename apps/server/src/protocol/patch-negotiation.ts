@@ -103,6 +103,24 @@ export const selectPatchCandidates = (
 };
 
 /**
+ * Whether a FULL bundle answered to this request may go into a shared cache.
+ *
+ * Workers Cache keys a stored response by URL plus the values of the request
+ * headers it names in `Vary` (`a-im`, `expo-current-update-id`,
+ * `expo-embedded-update-id`). A full bundle answered to a request that could
+ * have taken a patch (bsdiff offered, and a usable base) is only a fallback —
+ * the patch was missing (it uploads after the update row lands) or its read
+ * failed. Stored, it would answer every later request with the same headers —
+ * every device on that base — for the full immutable TTL, so the patch would
+ * never be served to them. Only a request that can never get a patch, whatever
+ * R2 holds, may share the cached copy. `expo-platform` is not in `Vary`, so it
+ * is deliberately ignored here: a request without it shares a variant with one
+ * that has it.
+ */
+export const isFullBundleSharedCacheable = (request: PatchRequest, toUpdateId: string): boolean =>
+  !request.supportsBsdiff || selectPatchCandidates(request, toUpdateId).length === 0;
+
+/**
  * Response headers declaring a bsdiff patch body (RFC 3229 IM header +
  * the base update the patch was computed against).
  */

@@ -57,11 +57,22 @@ describe(trackDelivery, () => {
   });
 
   it("records a full bundle with no base", () => {
-    const point = track({ kind: "full", blob: blob(1_000_000) });
+    const point = track({ kind: "full", blob: blob(1_000_000), patchFallback: "missing" });
 
     expect(point.blobs[3]).toBe("full");
     expect(point.blobs[5]).toBe("");
     expect(point.doubles[0]).toBe(1_000_000);
+  });
+
+  // blob8 explains a `full`: a failed patch read must stay visible even though
+  // the device got a working bundle. Appended after blob7 so existing
+  // positional queries are untouched.
+  it("records why a full bundle was served instead of a patch", () => {
+    for (const patchFallback of ["not-attempted", "missing", "failed"] as const) {
+      expect(track({ kind: "full", blob: blob(1), patchFallback }).blobs[7]).toBe(patchFallback);
+    }
+    expect(track({ kind: "patch", baseUpdateId: "base-id", blob: blob(1) }).blobs[7]).toBe("");
+    expect(track({ kind: "not-found" }).blobs[7]).toBe("");
   });
 
   // A 404 sent no body: it must not inflate bytes-served.
@@ -74,15 +85,18 @@ describe(trackDelivery, () => {
 
   // The hit-rate denominator: patches served over requests that could take one.
   it("records whether the client advertised bsdiff support", () => {
-    expect(track({ kind: "full", blob: blob(1) }).blobs[6]).toBe("1");
+    expect(track({ kind: "full", blob: blob(1), patchFallback: "missing" }).blobs[6]).toBe("1");
     expect(
-      track({ kind: "full", blob: blob(1) }, patchRequest({ supportsBsdiff: false })).blobs[6],
+      track(
+        { kind: "full", blob: blob(1), patchFallback: "missing" },
+        patchRequest({ supportsBsdiff: false }),
+      ).blobs[6],
     ).toBe("0");
   });
 
   it("buckets a request with no current-update id under one anonymous key", () => {
     const point = track(
-      { kind: "full", blob: blob(1) },
+      { kind: "full", blob: blob(1), patchFallback: "missing" },
       patchRequest({ currentUpdateId: undefined }),
     );
 
@@ -100,7 +114,7 @@ describe(trackDelivery, () => {
         projectId: PROJECT_ID,
         updateId: UPDATE_ID,
         request: patchRequest(),
-        resolution: { kind: "full", blob: blob(1) },
+        resolution: { kind: "full", blob: blob(1), patchFallback: "missing" },
         startTime: Date.now(),
       });
     }).not.toThrow();

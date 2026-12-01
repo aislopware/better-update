@@ -30,6 +30,9 @@ const deliveredBytes = (resolution: BundleResolution): number =>
 const baseUpdateId = (resolution: BundleResolution): string =>
   resolution.kind === "patch" ? resolution.baseUpdateId : "";
 
+const patchFallback = (resolution: BundleResolution): string =>
+  resolution.kind === "full" ? resolution.patchFallback : "";
+
 /**
  * Record one bundle-route delivery. Called after the resolution is known and
  * before the Response is handed back — `writeDataPoint` is deferred by Analytics
@@ -67,6 +70,10 @@ export const trackDelivery = (params: {
         // existed. Patch hit-rate is (patch deliveries / bsdiff-capable
         // requests), and without this the denominator is unknowable.
         request.supportsBsdiff ? "1" : "0",
+        // Why a `full` went out instead of a patch (`not-attempted` | `missing` |
+        // `failed`), empty otherwise. Appended last so every existing positional
+        // query (blob1/4/7) keeps its meaning; rows written before it read "".
+        patchFallback(resolution),
       ],
       doubles: [deliveredBytes(resolution), Date.now() - params.startTime],
     });

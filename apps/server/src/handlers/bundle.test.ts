@@ -26,13 +26,18 @@ const patchResolution: BundleResolution = {
   blob: blob(4),
 };
 
-const fullResolution: BundleResolution = { kind: "full", blob: blob(8) };
+const fullResolution: BundleResolution = {
+  kind: "full",
+  blob: blob(8),
+  patchFallback: "not-attempted",
+};
 
 const notFoundResolution: BundleResolution = { kind: "not-found" };
 
 const CACHE_TAGS = "project:proj-1,update:bbbb2222-0000-0000-0000-000000000000";
 
-const respond = (emit226: boolean) => toResponse({ emit226, cacheTags: CACHE_TAGS });
+const respond = (emit226: boolean, sharedCacheable = true) =>
+  toResponse({ emit226, cacheTags: CACHE_TAGS, sharedCacheable });
 
 describe("bundle toResponse — Item 3 HTTP 226 opt-in", () => {
   describe("flag OFF (default)", () => {
@@ -123,6 +128,18 @@ describe("bundle toResponse — Workers Cache tags", () => {
   it("does not tag patch responses (never stored)", () => {
     expect(respond(false)(patchResolution).headers.get("cache-tag")).toBeNull();
     expect(respond(true)(patchResolution).headers.get("cache-tag")).toBeNull();
+  });
+
+  // A full bundle answered to a patch-capable request is a fallback: shared, it
+  // would answer that device cohort from cache even after the patch exists.
+  it("keeps a full bundle out of shared caches when the request could take a patch", () => {
+    const response = respond(false, false)({ ...fullResolution, patchFallback: "failed" });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
+    expect(response.headers.get("cache-tag")).toBeNull();
+    expect(response.headers.get("vary")).toBe(
+      "a-im, expo-current-update-id, expo-embedded-update-id",
+    );
   });
 
   it("keeps the 404 non-cacheable and untagged", () => {
