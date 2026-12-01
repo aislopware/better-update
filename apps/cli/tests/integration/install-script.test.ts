@@ -141,6 +141,21 @@ describe("install.sh checksum verification", () => {
     expect(result.stderr).toContain(`${ASSET} is not listed`);
   });
 
+  it("accepts the binary-mode marker, an uppercase hash and CRLF line ends", () => {
+    const result = runInstall({
+      sums: `${sha256(BINARY).toUpperCase()} *${ASSET}\r\n`,
+      shaTools: SHA_TOOLS,
+    });
+    expect(result).toMatchObject({ status: 0, installed: true });
+  });
+
+  it("does not take a longer asset name that starts with this one", () => {
+    const result = runInstall({ sums: `${sha256(BINARY)}  ${ASSET}-musl\n`, shaTools: SHA_TOOLS });
+    expect(result.status).not.toBe(0);
+    expect(result.installed).toBe(false);
+    expect(result.stderr).toContain(`${ASSET} is not listed`);
+  });
+
   it("refuses when no SHA-256 tool is available", () => {
     const result = runInstall({ sums: validSums, shaTools: [] });
     expect(result.status).not.toBe(0);

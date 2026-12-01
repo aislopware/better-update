@@ -76,7 +76,7 @@ try {
     $skipHint = 'set BETTER_UPDATE_SKIP_CHECKSUM=1 to install without verifying'
     $sums = Join-Path $tmp 'SHA256SUMS'
     try { Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $sums } catch { Fail "could not download $base/SHA256SUMS to verify $asset ($skipHint)" }
-    $line = Get-Content $sums | Where-Object { $_ -match "\s\*?$([Regex]::Escape($asset))$" } | Select-Object -First 1
+    $line = Get-Content $sums | Where-Object { $_ -cmatch "\s\*?$([Regex]::Escape($asset))$" } | Select-Object -First 1
     if (-not $line) { Fail "$asset is not listed in $base/SHA256SUMS ($skipHint)" }
     $expected = ($line -split '\s+')[0].ToLowerInvariant()
     $actual = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant()

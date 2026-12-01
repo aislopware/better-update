@@ -107,10 +107,12 @@ else
   skip_hint="set BETTER_UPDATE_SKIP_CHECKSUM=1 to install without verifying"
   curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" 2>/dev/null ||
     die "could not download $base/SHA256SUMS to verify $asset ($skip_hint)"
-  expected="$(awk -v name="$asset" '$2 == name || $2 == "*" name { print tolower($1); exit }' "$tmp/SHA256SUMS")"
+  expected="$(awk -v name="$asset" '{ sub(/\r$/, "") } $2 == name || $2 == "*" name { print tolower($1); exit }' "$tmp/SHA256SUMS")"
   [ -n "$expected" ] || die "$asset is not listed in $base/SHA256SUMS ($skip_hint)"
+  command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || command -v openssl >/dev/null 2>&1 ||
+    die "no SHA-256 tool found to verify $asset: install sha256sum, shasum or openssl ($skip_hint)"
   actual="$(sha256_of "$tmp/$asset" || true)"
-  [ -n "$actual" ] || die "no SHA-256 tool found to verify $asset: install sha256sum, shasum or openssl ($skip_hint)"
+  [ -n "$actual" ] || die "could not compute the SHA-256 of $asset"
   [ "$expected" = "$actual" ] || die "checksum mismatch for $asset: expected $expected, got $actual"
 fi
 

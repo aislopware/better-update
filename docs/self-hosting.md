@@ -160,6 +160,27 @@ export BETTER_UPDATE_ASSET_CDN_URL=https://updates.example.com
   vault and notarizes it (`BU_CLI_SIGNING_CERTIFICATE_ID` /
   `BU_CLI_NOTARY_ASC_KEY_ID` pick the credentials). Without it the binary ships
   ad-hoc signed, and macOS asks again for Keychain access after every update.
+- **Zone rules for device traffic.** Three zone rules that live in the
+  dashboard, not the repo. Set them on your app host (`BU_APP_HOST`) and asset
+  host (`BU_ASSET_CDN_HOST`):
+  - **Compression Rule** for `starts_with(http.request.uri.path, "/manifest/")`
+    on the app host, with `http.response.content_type.media_type eq
+    "application/octet-stream"`, algorithms `zstd`, `brotli`, `gzip`. Without
+    it, launch bundles go out uncompressed: Cloudflare does not compress
+    `application/octet-stream` by default. Never force an encoding: iOS
+    advertises and decodes only `gzip`/`deflate`/`br`, and a body it cannot
+    decode fails the asset hash check (see
+    `docs/specs/server/19-bundle-diffing.md`).
+  - **Cache Rule** for `starts_with(http.request.uri.path, "/assets/")` on the
+    asset host: eligible for cache, edge TTL one year for 2xx, no caching for
+    errors. Asset keys carry no file extension, so the default cache never
+    stores them. They are content-addressed, so a year is safe.
+  - **WAF skip** of the managed rulesets for `GET`/`HEAD` on
+    `/manifest/*` of the app host. After a crash, `expo-updates` sends the
+    error text in `expo-fatal-error` on its next manifest request, and the
+    managed rules block text that looks like XSS or SQL. That request is the
+    one that delivers the fix or the rollback. Rate limiting and DDoS rules
+    stay on.
 - **Legal pages.** `/terms` and `/privacy` are the upstream operator's documents
   (governed by Vietnamese law, naming the upstream operator). If you run a public
   instance, rewrite `apps/web/src/routes/{terms,privacy}.tsx` for your own entity
