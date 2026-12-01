@@ -281,8 +281,8 @@ better-update credentials access recover [--key AGE-SECRET-KEY-1…]   # recover
 better-update credentials access recovery rotate [--yes]            # mint a new offline recovery key
 
 # Local cached-key session (so you aren't prompted every command)
-better-update credentials unlock [--duration 15m|2h|1h30m]   # cache the vault key in the OS keychain (default 15m, max 24h)
-better-update credentials lock                               # clear the cached key
+better-update credentials unlock [--duration 15m|2h|1h30m]   # cache the vault key (and the env-vault key, post-cutover) in the OS keychain (default 15m, max 24h)
+better-update credentials lock                               # clear both cached keys
 better-update credentials status                            # is the vault unlocked? remaining TTL
 ```
 
@@ -338,9 +338,16 @@ Because the keypair is generated in-process, there is no third-party public key 
 Minting only takes **Maintainer on the project**; the vault **grant** additionally takes an **org
 admin who is a vault recipient** (`vaultAccess:*` is an org-admin rule). A plain Maintainer running
 `robot create` still gets the robot and the one-time bundle — the grant step degrades to
-_"Registered but not granted"_ (it never sinks the command) and hands off
-`credentials access grant <robot-id>` for an org admin to run later. In short: a Maintainer can mint
-an OTA-publishing robot; making it credential-decrypting takes an admin.
+_"Registered but not granted"_ and hands off `credentials access grant <robot-id>` for an org admin
+to run later. In short: a Maintainer can mint an OTA-publishing robot; making it
+credential-decrypting takes an admin.
+
+The vault is unlocked **before** the robot is minted. If it is locked and the run cannot prompt for
+the passphrase (a script, `--json`, CI=1 — for example right after a rotation cleared the cached
+key), `robot create` **fails and creates nothing**: run `credentials unlock` first, or pass
+`--no-grant`. With `--json` the result is a single envelope: the credential is `data.robotEnv`, and
+`data.granted` / `data.envGranted` are false with the reason in `data.grantError` /
+`data.envGrantError` when a grant did not happen.
 
 Post-cutover orgs keep env-var values under a **separate env vault**, so credentials-vault access
 alone does not decrypt env vars in CI — `robot create` therefore also self-links the new robot as an

@@ -406,8 +406,8 @@ better-update credentials access <list|grant|grant-env|rotate|revoke|recover|rec
 #   access grant <recipient> [--yes] — BOTH vaults post-cutover (credentials + env) · access revoke <recipient> [--yes] · access rotate [--yes]
 #   access grant-env <recipient> [--yes] — env vault only; backfill a recipient granted before `grant` covered both (idempotent)
 #   access recover [--key <AGE-SECRET-KEY-1…>] · access recovery rotate [--yes]
-better-update credentials unlock [--duration <e.g. 15m|2h|1h30m>]          # cache the vault key in the OS keychain (default 15m, max 24h)
-better-update credentials lock                                             # clear the cached vault key
+better-update credentials unlock [--duration <e.g. 15m|2h|1h30m>]          # cache the vault key (+ env-vault key post-cutover, one prompt) in the OS keychain (default 15m, max 24h)
+better-update credentials lock                                             # clear the cached vault keys (credentials + env)
 better-update credentials status                                          # is the vault unlocked? remaining TTL
 ```
 

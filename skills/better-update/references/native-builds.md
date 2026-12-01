@@ -130,6 +130,30 @@ The `runtimeVersion` side is **best-effort**: no Expo config, an unreadable one,
 no `runtimeVersion` all leave the field empty and print a warning at most — a project that does not
 publish OTA never gets a red build over bookkeeping.
 
+**`updates.url` is not rewritten** (EAS does not rewrite it either). The binary fetches updates from
+whatever the Expo config says, so an Expo build that ships `expo-updates` **warns** when
+`updates.url` is missing or is not this project's manifest URL (`<server>/manifest/<projectId>`),
+e.g. still `https://u.expo.dev/…` after a move from EAS. Fix it with `better-update update configure
+--force` (a dynamic `app.config.ts` gets the fields to paste). Ignore the warning only if that URL
+is a proxy in front of the server.
+
+### How eas.json build profiles map
+
+The CLI reads `eas.json` the way EAS does:
+
+- **`distribution` defaults to `store`.** Every profile that is not desktop-only builds both iOS
+  (`app-store`) and Android (`.aab`, `play-store`), so a profile with only `ios.simulator: true` or
+  only `autoIncrement` builds with `--platform ios|android`. A desktop-only profile (`macos`,
+  `windows`, `linux`) has no mobile sections.
+- Without `--platform`, a non-Expo project builds the platforms the profile names (an `ios` /
+  `android` section, `distribution`, `developmentClient`), intersected with the native dirs present.
+- **`android.buildType: "apk" | "app-bundle"`** (EAS's field) selects the artifact like `format`
+  does; an explicit `format` wins. `buildType: "debug" | "release"` is the Gradle variant.
+- Settings that only make sense on an EAS worker are **ignored with a warning**, listed per field:
+  `node`, `bun`, `yarn`, `pnpm`, `corepack` (the build uses the tools installed on the machine),
+  `image`, `resourceClass`, any other key the CLI does not read, and `cli.appVersionSource:
+  "remote"` (versions always come from the local app config).
+
 ### Android App Bundle → universal APK (device installs)
 
 A `play-store` profile produces an `.aab`. Google Play takes it; a phone cannot install one. So for
@@ -188,9 +212,17 @@ unchanged: `eas-build-pre-install`, `eas-build-post-install`, `eas-build-on-succ
 
 Build subprocesses (including dynamic `app.config.ts`) also see `BETTER_UPDATE_BUILD=1`,
 `BETTER_UPDATE_BUILD_PLATFORM`, `BETTER_UPDATE_BUILD_PROFILE`, `BETTER_UPDATE_BUILD_PROJECT_ID`,
-`BETTER_UPDATE_BUILD_GIT_COMMIT_HASH`, `BETTER_UPDATE_BUILD_WORKINGDIR`, and the platform version pair
+`BETTER_UPDATE_BUILD_RUNNER=cli`, `BETTER_UPDATE_BUILD_GIT_COMMIT_HASH`,
+`BETTER_UPDATE_BUILD_WORKINGDIR`, and the platform version pair
 (`BETTER_UPDATE_BUILD_IOS_APP_VERSION`/`_IOS_BUILD_NUMBER` or
-`BETTER_UPDATE_BUILD_ANDROID_VERSION_NAME`/`_ANDROID_VERSION_CODE`) — mirroring the `EAS_BUILD*` set.
+`BETTER_UPDATE_BUILD_ANDROID_VERSION_NAME`/`_ANDROID_VERSION_CODE`).
+
+The same values are set under the names `eas build --local` uses — `EAS_BUILD=1`,
+`EAS_BUILD_PLATFORM`, `EAS_BUILD_PROFILE`, `EAS_BUILD_GIT_COMMIT_HASH`, `EAS_BUILD_WORKINGDIR` and
+the `EAS_BUILD_IOS_*` / `EAS_BUILD_ANDROID_*` version pair — so an app config that validates its env
+only when `EAS_BUILD` is set does so here too. `EAS_BUILD_RUNNER` and `EAS_BUILD_PROJECT_ID` (an Expo
+project id) are not set. A value you set yourself (profile `env`, remote env var) wins; set
+`"EAS_BUILD": ""` in the profile `env` to opt out.
 
 ### Staging, install and build-time switches
 
