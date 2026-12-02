@@ -3,6 +3,17 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.92.0](https://github.com/aislopware/better-update/compare/%40better-update%2Fcli%400.91.3...%40better-update%2Fcli%400.92.0) (2026-12-02)
+
+### Features
+
+* **cli:** warn when devices cannot patch against an embedded baseline ([598ec9b](https://github.com/aislopware/better-update/commit/598ec9bef62c0acbd4c62d027e6c6a696bb650c1))
+
+### Bug Fixes
+
+* **install:** fail closed when the binary's checksum cannot be verified ([b6791cd](https://github.com/aislopware/better-update/commit/b6791cd93ac6b60c6c47551f2169f54428dae736))
+* **install:** tolerate CRLF sums, match names exactly, name a failed digest ([703be75](https://github.com/aislopware/better-update/commit/703be759a29e2af712b0560d1644e4844f3c0b68))
+
 ## [0.91.3](https://github.com/aislopware/better-update/compare/%40better-update%2Fcli%400.91.2...%40better-update%2Fcli%400.91.3) (2026-12-01)
 
 ### Bug Fixes

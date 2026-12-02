@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.72.3](https://github.com/aislopware/better-update/compare/%40better-update%2Fserver%400.72.2...%40better-update%2Fserver%400.72.3) (2026-12-02)
+
+### Performance Improvements
+
+* **server:** read the manifest route from the nearest D1 replica ([6b8e506](https://github.com/aislopware/better-update/commit/6b8e50646cb850c4bd1eecafe1980609bb360bee))
+
 ## [0.72.2](https://github.com/aislopware/better-update/compare/%40better-update%2Fserver%400.72.1...%40better-update%2Fserver%400.72.2) (2026-12-01)
 
 ### Bug Fixes
