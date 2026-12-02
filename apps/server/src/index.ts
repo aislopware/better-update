@@ -215,7 +215,7 @@ export default {
     }
   },
 
-  scheduled(_event, env, ctx) {
-    ctx.waitUntil(handleScheduled(env));
+  scheduled(event, env, ctx) {
+    ctx.waitUntil(handleScheduled(env, event.cron));
   },
 } satisfies ExportedHandler<Env>;

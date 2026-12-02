@@ -617,6 +617,11 @@ export interface ProtectedEnvironment {
   organization_id: string;
 }
 
+export interface ReplicaHeartbeat {
+  beat_at: number;
+  id: Generated<number | null>;
+}
+
 export interface RobotAccount {
   bearer_key_hash: string;
   bearer_start: string;
@@ -798,6 +803,7 @@ export interface DB {
   projects: Projects;
   projects_fts: ProjectsFts;
   protected_environment: ProtectedEnvironment;
+  replica_heartbeat: ReplicaHeartbeat;
   robot_account: RobotAccount;
   session: Session;
   submissions: Submissions;

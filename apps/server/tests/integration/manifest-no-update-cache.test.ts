@@ -144,10 +144,11 @@ describe("caching across a re-created channel", () => {
   });
 });
 
-// A rollback or delete must reach the next poll even with read replication on:
-// a session that starts on a lagging replica would keep serving the bad update.
+// A rollback or delete must reach the next poll even with read replication on.
+// The handler reads the nearest replica only while the replica clock (stamped
+// on the primary every minute) is recent, else it re-reads on the primary.
 describe("D1 session of the manifest route", () => {
-  it("starts on the primary", async () => {
+  const recordSessions = () => {
     const constraints: string[] = [];
     const recordingDb = new Proxy(env.DB, {
       get: (target, property) => {
@@ -161,13 +162,32 @@ describe("D1 session of the manifest route", () => {
         return typeof value === "function" ? value.bind(target) : value;
       },
     });
+    return { constraints, workerEnv: { ...env, DB: recordingDb } };
+  };
 
-    const response = await poll(projectId, { ...env, DB: recordingDb });
+  const setHeartbeat = async (beatAt: number) =>
+    exec(`UPDATE "replica_heartbeat" SET "beat_at" = ? WHERE "id" = 1`, beatAt);
+
+  afterEach(async () => setHeartbeat(0));
+
+  it("falls back to the primary while the replica clock is stale", async () => {
+    await setHeartbeat(0);
+    const { constraints, workerEnv } = recordSessions();
+
+    const response = await poll(projectId, workerEnv);
 
     expect(response.status).toBe(200);
-    // The router opens one session and the manifest handler its own; neither
-    // may start on a replica.
-    expect(constraints.length).toBeGreaterThan(0);
-    expect(constraints.filter((constraint) => constraint !== "first-primary")).toStrictEqual([]);
+    // Router session, then the handler's replica attempt and its primary re-read.
+    expect(constraints).toStrictEqual(["first-primary", "first-unconstrained", "first-primary"]);
+  });
+
+  it("answers from the replica session while the replica clock is recent", async () => {
+    await setHeartbeat(Date.now());
+    const { constraints, workerEnv } = recordSessions();
+
+    const response = await poll(projectId, workerEnv);
+
+    expect(response.status).toBe(200);
+    expect(constraints).toStrictEqual(["first-primary", "first-unconstrained"]);
   });
 });

@@ -201,9 +201,17 @@ export BETTER_UPDATE_ASSET_CDN_URL=https://updates.example.com
   `cf deploy --prebuilt`, so a changed id can never ship from a stale build.
 - **D1 read replication.** Safe to turn on (D1 > database > Settings, or
   `PUT /accounts/{account_id}/d1/database/{database_id}` with
-  `{"read_replication":{"mode":"auto"}}`). Every request, the device routes
-  included, starts its D1 session on the primary, so the CLI's multi-request
-  flows, the publish coordinator and a rollback or delete are seen at once.
-  Later queries in the same session may run on the nearest replica that has
-  caught up with that first read, so a manifest cache miss pays one round
-  trip to the primary and reads the rest nearby.
+  `{"read_replication":{"mode":"auto"}}`). Every request except the manifest
+  route starts its D1 session on the primary, so the CLI's multi-request
+  flows and the publish coordinator see every committed write. The manifest
+  route (`/manifest/*`, polled by every device) reads the nearest replica
+  first, so devices far from the primary's region skip that round trip. It
+  trusts the replica only while the replica clock is recent: a cron stamps
+  `replica_heartbeat` on the primary every minute, and a replica whose copy of
+  that stamp is older than 150 s (`MAX_REPLICA_LAG_MS`), or that does not know
+  the channel, is skipped for a primary read. A rollback, delete or publish
+  therefore reaches devices within that bound (usually within seconds), not on
+  the very next poll. With replication off the replica session simply runs on
+  the primary. The every-minute cron is part of the Worker config; if it
+  stops, the stamp goes stale and the route falls back to the primary on
+  every request (slower, never wrong).

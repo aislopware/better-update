@@ -86,7 +86,13 @@ export default defineConfig(({ mode }) => {
       observability: { enabled: true, issues: { enabled: true } },
       // Same default Wrangler applied: workers.dev only when there are no routes.
       workersDev: config.zoneId.length === 0,
-      triggers: [...routes(config), triggers.scheduled({ schedule: "0 3 * * *" })],
+      triggers: [
+        ...routes(config),
+        // Both must match src/lib/cron-schedules.ts, which handleScheduled
+        // dispatches on (Node loads this file, so it cannot import it).
+        triggers.scheduled({ schedule: "0 3 * * *" }),
+        triggers.scheduled({ schedule: "* * * * *" }),
+      ],
       // Both coordinators were created with `new_sqlite_classes` (Wrangler
       // migration tag v1); this map replaces that migration history. The
       // Worker reaches them through `exports` from "cloudflare:workers"

@@ -148,6 +148,7 @@ export type ProjectProtocolMetadata = WithNonNullId<Gen.ProjectProtocolMetadata>
 export type Projects = WithNonNullId<Gen.Projects>;
 export type ProjectsFts = WithNonNullId<Gen.ProjectsFts>;
 export type ProtectedEnvironment = WithNonNullId<Gen.ProtectedEnvironment>;
+export type ReplicaHeartbeat = Gen.ReplicaHeartbeat;
 export type RobotAccount = WithNonNullId<Narrow<Gen.RobotAccount, { project_role: ProjectRole }>>;
 export type Session = WithNonNullId<Gen.Session>;
 export type Submissions = WithNonNullId<
@@ -219,6 +220,7 @@ export interface DB {
   projects: Projects;
   projects_fts: ProjectsFts;
   protected_environment: ProtectedEnvironment;
+  replica_heartbeat: ReplicaHeartbeat;
   robot_account: RobotAccount;
   session: Session;
   submissions: Submissions;

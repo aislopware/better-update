@@ -1,10 +1,11 @@
-import { Effect, Match } from "effect";
+import { Clock, Data, Effect, Match } from "effect";
 
 import type { BadRequest, NotFound } from "@better-update/api";
 
 import { makeD1Session, provideCloudflareRequestContext } from "../cloudflare/context";
 import { manifestRuntime } from "../cloudflare/manifest-runtime";
 import { matchesFilters, skipFailedUpdates } from "../domain/manifest-filters";
+import { isReplicaFresh } from "../domain/replica-freshness";
 import { deriveScopeKey } from "../domain/scope-key";
 import {
   dropUnsignedWhenExpected,
@@ -47,6 +48,19 @@ import type { ChannelRow, UpdateRow } from "../repositories/manifest";
 import type { ProjectProtocolMetadataRepo } from "../repositories/project-protocol-metadata";
 import type { ManifestFilters, TrackManifestResponse } from "./manifest-helpers";
 import type { ManifestCacheStorage } from "./manifest-layer";
+
+/**
+ * Where a manifest request reads D1 from. `replica`: the nearest read replica,
+ * trusted only while its heartbeat is recent (domain/replica-freshness.ts).
+ * `primary`: every committed write, at the cost of a round trip to the
+ * primary's region (~220 ms from Europe while the primary is in APAC).
+ */
+export type ManifestReadSource = "replica" | "primary";
+
+/** The replica that answered is behind (or did not know the channel): read the primary instead. */
+export class ReplicaBehind extends Data.TaggedError("ReplicaBehind")<{
+  readonly reason: "stale" | "channel-unknown";
+}> {}
 
 const trackNoUpdate = (branchId: string, track: TrackManifestResponse) => {
   track(branchId, "", "no_update");
@@ -319,13 +333,14 @@ const resolveRequestResponse = (params: {
 const serveRequest = (
   request: Request,
   projectId: string,
+  readSource: ManifestReadSource,
+  startTime: number,
 ): Effect.Effect<
   Response,
-  BadRequest | NotFound,
+  BadRequest | NotFound | ReplicaBehind,
   ManifestRepo | ManifestCacheStorage | CryptoService | ProjectProtocolMetadataRepo
 > =>
   Effect.gen(function* () {
-    const startTime = Date.now();
     const runtime = yield* manifestRuntime;
     const ph = yield* parseProtocolHeaders(request.headers);
     const accept = ph.accept ?? "*/*";
@@ -335,11 +350,15 @@ const serveRequest = (
 
     // Surface the channel-name fallback (don't route to `production` silently): a
     // build that ships without `expo-channel-name` in updates.requestHeaders lands
-    // here on every poll, so this warns operators to fix the build config.
-    if (ph.channelDefaulted) {
-      yield* Effect.logWarning(
-        `expo-channel-name absent for project ${projectId}; defaulting to the "${ph.channelName}" channel`,
-      );
+    // here on every poll, so this warns operators to fix the build config. Once
+    // per request: a replica attempt warns only once it is the one answering.
+    const warnChannelDefaulted = ph.channelDefaulted
+      ? Effect.logWarning(
+          `expo-channel-name absent for project ${projectId}; defaulting to the "${ph.channelName}" channel`,
+        )
+      : Effect.void;
+    if (readSource === "primary") {
+      yield* warnChannelDefaulted;
     }
 
     // scopeKey is derived server-side, never read from a request header. Fall
@@ -354,11 +373,25 @@ const serveRequest = (
     // (handleCacheMiss). undefined => no row / no scalar keys => no header +
     // permissive matchesFilters (the safe default).
     const repo = yield* ManifestRepo;
-    const channel = yield* repo.resolveChannel({
-      projectId,
-      channelName: ph.channelName,
-      fallbackScopeKey,
-    });
+    // On a replica, a missing channel may just not have replicated yet, and a
+    // stale heartbeat means the replica may be missing a rollback or delete:
+    // both re-read on the primary. Nothing has been tracked or cached yet.
+    const channel = yield* repo
+      .resolveChannel({ projectId, channelName: ph.channelName, fallbackScopeKey })
+      .pipe(
+        Effect.mapError((notFound): NotFound | ReplicaBehind =>
+          readSource === "replica" ? new ReplicaBehind({ reason: "channel-unknown" }) : notFound,
+        ),
+      );
+    if (
+      readSource === "replica" &&
+      !isReplicaFresh(channel.heartbeat_at, yield* Clock.currentTimeMillis)
+    ) {
+      return yield* new ReplicaBehind({ reason: "stale" });
+    }
+    if (readSource === "replica") {
+      yield* warnChannelDefaulted;
+    }
     const track = runtime.createTracker({ projectId, ph, startTime });
     const scopeKey = channel.scope_key ?? fallbackScopeKey;
     const filters = parseManifestFiltersJson(channel.manifest_filters_json);
@@ -408,35 +441,58 @@ const timedOut = () =>
     Effect.as(jsonError(503, "SERVICE_UNAVAILABLE", "Manifest lookup timed out; retry later")),
   );
 
+/** One attempt at a manifest request; request errors become their HTTP answers. */
 export const serve = (
   request: Request,
   projectId: string,
+  readSource: ManifestReadSource = "primary",
+  startTime: number = Date.now(),
 ): Effect.Effect<
   Response,
-  never,
+  ReplicaBehind,
   ManifestRepo | ManifestCacheStorage | CryptoService | ProjectProtocolMetadataRepo
 > =>
-  Effect.match(serveRequest(request, projectId), {
-    onFailure: toManifestErrorResponse,
-    onSuccess: (response) => response,
-  }).pipe(Effect.timeoutOrElse({ duration: MANIFEST_DEADLINE_MS, orElse: timedOut }));
+  serveRequest(request, projectId, readSource, startTime).pipe(
+    Effect.catchTags({
+      BadRequest: (error) => Effect.succeed(toManifestErrorResponse(error)),
+      NotFound: (error) => Effect.succeed(toManifestErrorResponse(error)),
+    }),
+  );
+
+/**
+ * Try the replica, re-read on the primary when it is behind, all inside one
+ * MANIFEST_DEADLINE_MS: the device's launch budget does not restart with the
+ * fallback.
+ */
+export const serveReplicaFirst = <Requirements>(
+  attempt: (readSource: ManifestReadSource) => Effect.Effect<Response, ReplicaBehind, Requirements>,
+): Effect.Effect<Response, never, Requirements> =>
+  attempt("replica").pipe(
+    // A primary read never raises ReplicaBehind.
+    Effect.catchTag("ReplicaBehind", () => attempt("primary").pipe(Effect.orDie)),
+    Effect.timeoutOrElse({ duration: MANIFEST_DEADLINE_MS, orElse: timedOut }),
+  );
 
 export const serveManifest = async (
   request: Request,
   env: Env,
   ctx: ExecutionContext,
   projectId: string,
-): Promise<Response> =>
-  Effect.runPromise(
-    provideCloudflareRequestContext(
-      serve(request, projectId).pipe(Effect.provide(ManifestServicesLive)),
-      env,
-      ctx,
-      request,
-      // First query on the PRIMARY: a replica that lags a rollback or delete
-      // would keep serving the bad update (its bundle row still exists) and
-      // could cache it under the new cache_version. Later queries in the
-      // session may use a replica that has seen at least that first read.
-      makeD1Session(env),
+): Promise<Response> => {
+  // Taken once, so analytics latency includes a replica attempt that fell back.
+  const startTime = Date.now();
+  return Effect.runPromise(
+    serveReplicaFirst((readSource) =>
+      provideCloudflareRequestContext(
+        serve(request, projectId, readSource, startTime).pipe(Effect.provide(ManifestServicesLive)),
+        env,
+        ctx,
+        request,
+        // A replica session reads the nearest replica; the primary one sees every
+        // committed write (and later queries may use a replica that has caught up
+        // with that first read).
+        makeD1Session(env, readSource === "replica" ? "first-unconstrained" : undefined),
+      ),
     ),
   );
+};

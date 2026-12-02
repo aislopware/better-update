@@ -22,6 +22,9 @@ export interface ChannelRow {
   // The project's stored expo-manifest-filters for the effective scope key
   // (project_protocol_metadata), read in the same query; NULL without a row.
   manifest_filters_json: string | null;
+  // The replica clock (migration 0110), read in the same round trip so the
+  // manifest route can tell whether the replica that answered is behind.
+  heartbeat_at: number | null;
 }
 
 export interface UpdateRow {
@@ -143,6 +146,7 @@ export const ManifestRepoLive = Layer.succeed(ManifestRepo, {
                 ),
               ),
           )
+          .leftJoin("replica_heartbeat as h", (join) => join.on("h.id", "=", 1))
           .select([
             "c.id",
             "c.branch_id",
@@ -151,6 +155,7 @@ export const ManifestRepoLive = Layer.succeed(ManifestRepo, {
             "c.is_paused",
             "p.scope_key",
             "m.manifest_filters_json",
+            "h.beat_at as heartbeat_at",
           ])
           .where("c.project_id", "=", params.projectId)
           .where("c.name", "=", params.channelName)

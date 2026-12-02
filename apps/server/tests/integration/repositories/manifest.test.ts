@@ -258,6 +258,7 @@ describe("ManifestRepo — D1 integration (Kysely + session)", () => {
       is_paused: 1,
       scope_key: SCOPE_KEY,
       manifest_filters_json: '{"brand":"one"}',
+      heartbeat_at: expect.any(Number),
     });
   });
 
