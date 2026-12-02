@@ -71,6 +71,32 @@ can easily share one, and the slug used to decide the target.
 
 The `*-file-{ios,android}` variants exist when you want a different signed payload per platform.
 
+## Embedded baselines (patches for devices still on the binary's bundle)
+
+`update embedded:upload --platform <p> --bundle <path> --embedded-id <uuid>` registers the JS
+bundle baked into a native build, keyed by its `app.manifest` id. Every later publish then also
+diffs against it (`--patch-base-window 0` = only against it), so a device still running the
+binary's own bundle downloads a patch instead of the full bundle.
+
+Only some devices can apply that patch, and the server cannot tell which (no request header carries
+the expo-updates release), so it offers the patch to every device on the binary:
+
+- **expo-updates 55.0.31 / 56.0.27 / 57.0.23 / 58.0.1 or later**: applies it against the bundle
+  inside the app binary. Nothing to configure.
+- **Older 55–58 releases**: apply it only when the binary was built with
+  `EX_UPDATES_COPY_EMBEDDED_ASSETS=1` (iOS: `"updatesCopyEmbeddedAssets": "true"` in
+  `ios/Podfile.properties.json`; Android: `EX_UPDATES_COPY_EMBEDDED_ASSETS=true` in
+  `android/gradle.properties`, or the env var at build time). Without it the patch fails on the
+  device, which then downloads the full bundle: insights count one patch **and** one full download
+  per device, so the baseline costs bandwidth instead of saving it.
+- **Before 55**: no bsdiff support; the baseline is never used.
+
+`embedded:upload` reads the project's installed `expo-updates` and the native copy flag (plus the
+env var in its own shell) and warns when the patch would fail. It never blocks. If the warning
+applies, upgrade expo-updates (or set the flag) and rebuild, or delete the baseline with
+`update embedded:delete <uuid>` so publishes stop diffing against it. Rebuilding is needed either
+way: the fix is in the binary's native code, so an OTA update cannot change it.
+
 ## Runtime version
 
 The CLI reads `runtimeVersion` from `app.json` (or computes it via the configured policy) and stores

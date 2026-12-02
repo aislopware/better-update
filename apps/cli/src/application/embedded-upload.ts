@@ -5,6 +5,7 @@ import { fromHex, toBase64Url } from "@better-update/encoding";
 import { FileSystem, Effect } from "effect";
 
 import { readRuntimeVersionMeta } from "../lib/build-profile";
+import { warnIfEmbeddedPatchUnsupported } from "../lib/embedded-patch-support";
 import { pullEnvVars } from "../lib/env-exporter";
 import { UpdatePublishError } from "../lib/exit-codes";
 import { extractSlug, readExpoConfig } from "../lib/expo-config";
@@ -147,12 +148,10 @@ const prepareEmbeddedLaunchAsset = ({
  * the binary's app.manifest UUID (options.embeddedId), so the device's
  * expo-embedded-update-id matches this row.
  *
- * SHIP-DORMANT: this is pure data correctness — it serves nothing new to GA
- * clients. The embedded baseline is probed only when expo's (currently-unreleased)
- * embedded-base patch opt-in ships AND a precomputed embedded-base patch object
- * exists in R2 (which this flow does NOT create). See the command-file header for
- * the build-pipeline + device-verify prerequisites; this flow does NOT claim
- * GA-client functionality.
+ * Publish then diffs new updates against it (`--patch-base-window`), so a
+ * device still on the binary's own bundle downloads a patch. Whether the device
+ * can apply it depends on its expo-updates release, which the server cannot
+ * see: warnIfEmbeddedPatchUnsupported checks the project's instead.
  */
 export const runEmbeddedUpload = (options: RunEmbeddedUploadOptions) =>
   Effect.gen(function* () {
@@ -175,6 +174,12 @@ export const runEmbeddedUpload = (options: RunEmbeddedUploadOptions) =>
         message: `Embedded bundle not found at ${bundlePath}. Pass --bundle <path> pointing at the launch bundle baked into the native build.`,
       });
     }
+
+    yield* warnIfEmbeddedPatchUnsupported({
+      projectRoot,
+      platform: options.platform,
+      envValue: yield* runtime.getEnv("EX_UPDATES_COPY_EMBEDDED_ASSETS"),
+    });
 
     // Same resolver as publish/status (env > eas.json > Expo `extra`), so the
     // baseline lands in the project every other command reports.

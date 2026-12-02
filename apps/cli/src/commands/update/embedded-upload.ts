@@ -72,6 +72,6 @@ export const embeddedUploadCommand = Command.make(
   ),
 ).pipe(
   Command.withDescription(
-    "Register the native build's embedded launch bundle as a (currently-dormant) patch baseline, pinned to the binary's app.manifest UUID (isEmbedded update)",
+    "Register the native build's embedded launch bundle as a patch baseline, pinned to the binary's app.manifest UUID (isEmbedded update). Devices patch against it with expo-updates 55.0.31 / 56.0.27 / 57.0.23 / 58.0.1+, or an older one built with EX_UPDATES_COPY_EMBEDDED_ASSETS",
   ),
 );

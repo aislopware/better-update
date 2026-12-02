@@ -224,6 +224,7 @@ better-update update configure [--runtime-policy <p>] [--check-automatically <v>
                                [--request-header KEY=VALUE …] [--force]   # write expo-updates config into the Expo config
 better-update update embedded:upload --platform <ios|android> --bundle <path> --embedded-id <uuid> \
                                [--branch <name>] [--channel <name>] [--runtime-version <v>] [--message <text>] [--environment <name>=production] [--auto]
+                               # warns when the installed expo-updates cannot patch against it (see publishing.md)
 better-update update embedded:list [--branch <name>] [--platform <ios|android>] [--runtime-version <v>] [--limit <n>=20]
 better-update update embedded:view <embeddedId>              # details for one registered baseline
 better-update update embedded:delete <embeddedId>            # unregister a baseline (existing bsdiff patches keep serving)
