@@ -1,7 +1,5 @@
 import { Clock, Data, Effect, Match } from "effect";
 
-import type { BadRequest, NotFound } from "@better-update/api";
-
 import { makeD1Session, provideCloudflareRequestContext } from "../cloudflare/context";
 import { manifestRuntime } from "../cloudflare/manifest-runtime";
 import { matchesFilters, skipFailedUpdates } from "../domain/manifest-filters";
@@ -12,7 +10,7 @@ import {
   isUnsignedButSignatureExpected,
 } from "../domain/signature-policy";
 import { runtimeVersionError } from "../domain/update-publish-validation";
-import { resolveUpdateRollout } from "../domain/update-rollout";
+import { isSameForEveryDevice, resolveUpdateRollout } from "../domain/update-rollout";
 import { parseProtocolHeaders } from "../protocol/headers";
 import { parseManifestFiltersJson } from "../protocol/sfv";
 import { ManifestRepo } from "../repositories/manifest";
@@ -23,7 +21,7 @@ import {
   storeCachedResponse,
   storeNoUpdate,
 } from "./manifest-cache";
-import { respond, responseTypeFor } from "./manifest-helpers";
+import { emitManifestFilters, responseTypeFor } from "./manifest-helpers";
 import { ManifestServicesLive } from "./manifest-layer";
 import {
   buildDirectiveResponse,
@@ -42,10 +40,10 @@ import {
 } from "./manifest-render";
 
 import type { CryptoService } from "../domain/crypto-service";
+import type { BadRequest, NotFound } from "../errors";
 import type { Platform } from "../models";
 import type { ProtocolHeaders } from "../protocol/headers";
 import type { ChannelRow, UpdateRow } from "../repositories/manifest";
-import type { ProjectProtocolMetadataRepo } from "../repositories/project-protocol-metadata";
 import type { ManifestFilters, TrackManifestResponse } from "./manifest-helpers";
 import type { ManifestCacheStorage } from "./manifest-layer";
 
@@ -144,19 +142,47 @@ const buildUpdateResponse = (params: {
       useMultipart,
     });
   });
-const isCacheable = (candidates: readonly UpdateRow[]) =>
-  candidates.every((candidate) => candidate.rollout_percentage === 100);
 
-const handleCacheMiss = (params: {
+interface CacheMissParams {
   readonly projectId: string;
   readonly resolvedBranchId: string;
   readonly cacheKey: string;
   readonly ph: ProtocolHeaders;
   readonly filters: ManifestFilters | undefined;
   readonly track: TrackManifestResponse;
-}): Effect.Effect<Response, NotFound, ManifestRepo | ManifestCacheStorage | CryptoService> =>
+}
+
+/** Answer with the chosen update, and store the response when it serves every device alike. */
+const answerWithUpdate = (
+  params: CacheMissParams & { readonly update: UpdateRow; readonly cacheable: boolean },
+): Effect.Effect<Response, never, ManifestRepo | ManifestCacheStorage> =>
   Effect.gen(function* () {
-    const { projectId, resolvedBranchId, cacheKey, ph, filters, track } = params;
+    const { update, cacheable, projectId, resolvedBranchId, cacheKey, ph, track } = params;
+    const isCurrent = ph.currentUpdateId !== undefined && update.id === ph.currentUpdateId;
+    if (isCurrent && !cacheable) {
+      return trackNoUpdate(resolvedBranchId, track);
+    }
+
+    const response = yield* buildUpdateResponse({ update, projectId, ph });
+    const responseType = responseTypeFor(update);
+    if (cacheable && response.status === 200) {
+      yield* storeCachedResponse(cacheKey, response, { updateId: update.id, responseType });
+    }
+
+    // Decided after the store: most devices already run the latest update, and
+    // without this their polls would never fill the cache.
+    if (isCurrent) {
+      return trackNoUpdate(resolvedBranchId, track);
+    }
+    track(resolvedBranchId, update.id, responseType);
+    return response;
+  });
+
+const handleCacheMiss = (
+  params: CacheMissParams,
+): Effect.Effect<Response, NotFound, ManifestRepo | ManifestCacheStorage | CryptoService> =>
+  Effect.gen(function* () {
+    const { resolvedBranchId, cacheKey, ph, filters, track } = params;
     const repo = yield* ManifestRepo;
 
     const candidates = yield* repo.resolveUpdates({
@@ -214,17 +240,12 @@ const handleCacheMiss = (params: {
       return trackNoUpdate(resolvedBranchId, track);
     }
 
-    // FINAL anti-brick guard. resolveRolledOutUpdate's rollout-fallback branch
-    // re-queries D1 (resolveFullyRolledOutUpdate) for the latest 100%-rollout
-    // row, which BYPASSES the in-memory servable narrowing above. So the chosen
-    // update — if it came from that fallback — could be a reported-failed or
-    // filter-excluded update. Re-assert both invariants on the final pick: if it
-    // is reported-failed or fails the filter, return 204 (never serve it). The
-    // common direct-pick path (update is already in `servable`) passes trivially.
-    // The rollout fallback (resolveFullyRolledOutUpdate) re-queries D1 and bypasses
-    // the in-memory servable narrowing, so re-assert the same invariants on the
-    // final pick: reported-failed, filter-excluded, OR unsigned-while-signature-
-    // expected (a code-signing client hard-fails on an unsigned manifest) => 204.
+    // FINAL anti-brick guard. The rollout fallback (resolveFullyRolledOutUpdate)
+    // re-queries D1 and bypasses the in-memory servable narrowing above, so
+    // re-assert the same invariants on the final pick: reported-failed,
+    // filter-excluded, OR unsigned-while-signature-expected (a code-signing client
+    // hard-fails on an unsigned manifest) => 204. A pick from `servable` passes
+    // trivially.
     if (
       ph.recentFailedUpdateIds.includes(update.id) ||
       !matchesFilters(parseJson(update.metadata_json), filters) ||
@@ -233,27 +254,15 @@ const handleCacheMiss = (params: {
       return trackNoUpdate(resolvedBranchId, track);
     }
 
-    if (ph.currentUpdateId && update.id === ph.currentUpdateId) {
-      return trackNoUpdate(resolvedBranchId, track);
-    }
-
-    const response = yield* buildUpdateResponse({ update, projectId, ph });
-    const responseType = responseTypeFor(update);
-    track(resolvedBranchId, update.id, responseType);
-
-    // A per-device skip result must NOT poison the shared per-tenant cache, so a
-    // manifest produced while the device reported failed ids is never written.
-    // (matchesFilters narrowing is tenant-scoped via scopeKey — already a cache
-    // dimension — so it stays cacheable.)
-    if (
-      response.status === 200 &&
-      ph.recentFailedUpdateIds.length === 0 &&
-      isCacheable(candidates)
-    ) {
-      yield* storeCachedResponse(cacheKey, response, { updateId: update.id, responseType });
-    }
-
-    return response;
+    // One stored response answers every device on this key, so it may be stored
+    // only when the pick does not depend on the device. A device that reported
+    // failed ids narrowed the candidates for itself alone. The filters are the
+    // tenant's, and scopeKey is part of the key.
+    return yield* answerWithUpdate({
+      ...params,
+      update,
+      cacheable: ph.recentFailedUpdateIds.length === 0 && isSameForEveryDevice(servable),
+    });
   });
 
 const serveCachedOrFresh = (params: {
@@ -338,7 +347,7 @@ const serveRequest = (
 ): Effect.Effect<
   Response,
   BadRequest | NotFound | ReplicaBehind,
-  ManifestRepo | ManifestCacheStorage | CryptoService | ProjectProtocolMetadataRepo
+  ManifestRepo | ManifestCacheStorage | CryptoService
 > =>
   Effect.gen(function* () {
     const runtime = yield* manifestRuntime;
@@ -369,7 +378,7 @@ const serveRequest = (
     });
     // The channel AND the per-(project, scopeKey) manifest filters in one D1
     // round trip, the only one a cache hit makes. The filters are both EMITTED
-    // on the response (respond) and applied to candidate selection
+    // on the response (emitManifestFilters) and applied to candidate selection
     // (handleCacheMiss). undefined => no row / no scalar keys => no header +
     // permissive matchesFilters (the safe default).
     const repo = yield* ManifestRepo;
@@ -397,11 +406,7 @@ const serveRequest = (
     const filters = parseManifestFiltersJson(channel.manifest_filters_json);
 
     if (channel.is_paused === 1) {
-      return yield* respond(trackNoUpdate(channel.branch_id, track), ph, {
-        projectId,
-        scopeKey,
-        filters,
-      });
+      return emitManifestFilters(trackNoUpdate(channel.branch_id, track), filters);
     }
 
     const resolvedBranchId = yield* resolveBranchId(channel, ph);
@@ -415,7 +420,7 @@ const serveRequest = (
       filters,
       track,
     });
-    return yield* respond(response, ph, { projectId, scopeKey, filters });
+    return emitManifestFilters(response, filters);
   });
 
 const toManifestErrorResponse = Match.type<BadRequest | NotFound>().pipe(
@@ -447,11 +452,7 @@ export const serve = (
   projectId: string,
   readSource: ManifestReadSource = "primary",
   startTime: number = Date.now(),
-): Effect.Effect<
-  Response,
-  ReplicaBehind,
-  ManifestRepo | ManifestCacheStorage | CryptoService | ProjectProtocolMetadataRepo
-> =>
+): Effect.Effect<Response, ReplicaBehind, ManifestRepo | ManifestCacheStorage | CryptoService> =>
   serveRequest(request, projectId, readSource, startTime).pipe(
     Effect.catchTags({
       BadRequest: (error) => Effect.succeed(toManifestErrorResponse(error)),

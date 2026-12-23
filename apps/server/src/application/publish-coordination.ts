@@ -1,8 +1,11 @@
 import { Effect } from "effect";
 
+import { Conflict } from "../errors";
 import { toDbNull } from "../lib/nullable";
 import { BranchRepo, ChannelRepo, ProjectRepo, UpdateRepo } from "../repositories";
-import { clockSkewConflict } from "./clock-skew-guard";
+import { resolvePublishTime } from "./clock-skew-guard";
+import { publishRefusal } from "./publish-refusal";
+import { signedIdConflict } from "./signed-id-conflict";
 
 import type {
   CoordinatorResult,
@@ -35,6 +38,9 @@ const channelLinkedElsewhereMessage = (branchName: string) =>
 
 const channelAlreadyExistsMessage = (branchName: string) =>
   `Channel "${branchName}" already exists in this project`;
+
+const branchDeletedMessage = (branchName: string) =>
+  `Branch "${branchName}" was deleted while it was being published to. Publish again.`;
 
 const conflict = <Value>(message: string): CoordinatorResult<Value> => ({ ok: false, message });
 
@@ -95,9 +101,7 @@ const resolveBranch = (params: {
               name: params.branchName,
             });
             if (branch === null) {
-              return yield* Effect.die(
-                new Error("Branch conflict detected but branch could not be reloaded"),
-              );
+              return yield* new Conflict({ message: branchDeletedMessage(params.branchName) });
             }
             return { id: branch.id, created: false } as const;
           }),
@@ -132,9 +136,7 @@ const resolveChannel = (params: {
               name: params.branchName,
             });
             if (channel === null) {
-              return yield* Effect.die(
-                new Error("Channel conflict detected but channel could not be reloaded"),
-              );
+              return yield* new Conflict({ message: branchDeletedMessage(params.branchName) });
             }
             return { id: channel.id, created: false } as const;
           }),
@@ -187,59 +189,6 @@ const getNextLaunchHash = (params: {
 }): string | null =>
   params.isRollback ? null : toDbNull(params.assets.find((asset) => asset.isLaunch)?.hash);
 
-const embeddedIdInUseMessage = (id: string) =>
-  `Update id "${id}" is already in use by another update; the embedded baseline id (the binary's app.manifest UUID) must be unique`;
-
-/**
- * Reconcile a pinned embedded-baseline id BEFORE the insert so the PRIMARY KEY
- * write never blows up into a 500. Runs inside the publish DO's single-writer
- * lock, so the read-then-act below has no concurrent writer to race.
- *
- *  • no pinned id / no existing row → proceed (insert as-is).
- *  • existing row, SAME (branch, runtimeVersion, platform) → idempotent
- *    re-register: delete the prior row so the pinned-id insert lands cleanly
- *    (re-uploading the same --embedded-id after a reset/retry/CI step is a
- *    normal operator workflow, not a 500).
- *  • existing row, DIFFERENT tuple (other branch/project, or other rtv/platform)
- *    → Conflict: never overwrite another update's row across the trust boundary.
- *
- * Returns null to proceed, or a conflict message to abort with a clean 409.
- */
-const reconcileEmbeddedBaselineId = (params: {
-  readonly id: string | undefined;
-  readonly branchId: string;
-  readonly runtimeVersion: string;
-  readonly platform: "ios" | "android";
-}) =>
-  Effect.gen(function* () {
-    if (params.id === undefined) {
-      return null;
-    }
-
-    const updateRepo = yield* UpdateRepo;
-    const existing = yield* updateRepo
-      .findById({ id: params.id })
-      .pipe(Effect.catchTag("NotFound", () => Effect.succeed(null)));
-
-    if (existing === null) {
-      return null;
-    }
-
-    const sameTuple =
-      existing.branchId === params.branchId &&
-      existing.runtimeVersion === params.runtimeVersion &&
-      existing.platform === params.platform;
-
-    if (!sameTuple) {
-      return embeddedIdInUseMessage(params.id);
-    }
-
-    // Same (branch, rtv, platform): idempotent replace under the single-writer
-    // lock so the pinned-id insert below does not trip the PK constraint.
-    yield* updateRepo.deleteById({ id: params.id });
-    return null;
-  });
-
 export const ensureBranchChannel = (params: {
   readonly projectId: string;
   readonly branchName: string;
@@ -283,22 +232,25 @@ export const ensureBranchChannel = (params: {
       channelId: channel.id,
       channelCreated: channel.created,
     });
-  });
+  }).pipe(
+    Effect.catchTag("Conflict", ({ message }) =>
+      Effect.succeed(conflict<EnsureBranchChannelResult>(message)),
+    ),
+  );
 
 export const publishUpdate = (params: PublishOperation) =>
   Effect.gen(function* () {
     const updateRepo = yield* UpdateRepo;
-    const channelRepo = yield* ChannelRepo;
     const projectRepo = yield* ProjectRepo;
 
-    const activeRollout = yield* updateRepo.hasActiveRollout({
-      branchId: params.branchId,
-      platform: params.platform,
-      runtimeVersion: params.runtimeVersion,
+    const isEmbedded = params.isEmbedded ?? false;
+    const refusal = yield* publishRefusal({
+      ...params,
+      isEmbedded,
+      rolloutMessage: params.conflictMessage,
     });
-
-    if (activeRollout) {
-      return conflict<PublishedUpdateEffectResult>(params.conflictMessage);
+    if (refusal !== null) {
+      return conflict<PublishedUpdateEffectResult>(refusal);
     }
 
     const previousLaunchHash = yield* updateRepo.findLatestLaunchAssetHash({
@@ -307,54 +259,22 @@ export const publishUpdate = (params: PublishOperation) =>
       runtimeVersion: params.runtimeVersion,
     });
 
-    const isEmbedded = params.isEmbedded ?? false;
-    // Exactly one embedded baseline may exist per (branch, runtimeVersion,
-    // platform): retire any prior baseline before inserting this one so the
-    // partial unique index does not conflict and the client's
-    // `expo-embedded-update-id` resolves to the current binary's baseline.
-    if (isEmbedded) {
-      // Reconcile the pinned app.manifest UUID first: re-registering the SAME
-      // embedded id for the SAME tuple is idempotent (replace), but reusing it
-      // for a DIFFERENT tuple/project is a clean Conflict — not a PK-collision
-      // 500. This runs under the publish DO single-writer lock (no race).
-      const embeddedConflict = yield* reconcileEmbeddedBaselineId({
-        id: params.id,
-        branchId: params.branchId,
-        runtimeVersion: params.runtimeVersion,
-        platform: params.platform,
-      });
-      if (embeddedConflict !== null) {
-        return conflict<PublishedUpdateEffectResult>(embeddedConflict);
-      }
-
-      yield* updateRepo.retireEmbeddedBaseline({
-        branchId: params.branchId,
-        platform: params.platform,
-        runtimeVersion: params.runtimeVersion,
-      });
-    }
-
-    // Refuse a precomputed publish (signed manifest / rollback directive) whose
-    // commitTime would lose to the row the server currently serves on the
-    // device's commitTime selection (see clockSkewConflict). Runs under the
-    // publish DO single-writer lock, so this read-then-insert has no concurrent
-    // writer.
-    const skew = yield* clockSkewConflict({
+    const publishTime = yield* resolvePublishTime({
       manifestBody: params.manifestBody,
       directiveBody: params.directiveBody,
       isEmbedded,
       branchId: params.branchId,
       platform: params.platform,
       runtimeVersion: params.runtimeVersion,
-    });
-    if (skew !== null) {
-      return conflict<PublishedUpdateEffectResult>(skew);
+    }).pipe(Effect.result);
+    if (publishTime._tag === "Failure") {
+      return conflict<PublishedUpdateEffectResult>(publishTime.failure.message);
     }
 
+    // A PK collision (a client-chosen id taken since the check above, or on the
+    // unsigned path) is a typed Conflict: a clean 409 instead of a crashed DO.
     const insertResult = yield* updateRepo
       .insert({
-        // Honour a client-chosen id (signed renders bind to it) or let the repo
-        // generate one (unsigned path).
         ...(params.id === undefined ? {} : { id: params.id }),
         branchId: params.branchId,
         runtimeVersion: params.runtimeVersion,
@@ -373,13 +293,9 @@ export const publishUpdate = (params: PublishOperation) =>
         gitCommit: params.gitCommit,
         gitDirty: params.gitDirty,
         isEmbedded,
+        createdAt: new Date(publishTime.success).toISOString(),
         assets: params.assets,
       })
-      // Backstop for the non-embedded pinned-id path (signed renders supply a
-      // client id): a PK collision surfaces as a typed Conflict from insert(),
-      // converted here to a clean 409 instead of crashing the DO. The embedded
-      // path is already reconciled above, so this only fires for a non-embedded
-      // pinned-id collision.
       .pipe(Effect.result);
 
     if (insertResult._tag === "Failure") {
@@ -387,7 +303,6 @@ export const publishUpdate = (params: PublishOperation) =>
     }
     const update = insertResult.success;
 
-    yield* channelRepo.bumpCacheVersionByBranch({ branchId: params.branchId });
     // Last activity is WHEN the publish happened (server clock), not the row's
     // created_at — which is now the served commitTime and may be back/forward-
     // dated relative to real time under the publishCreatedAt invariant.
@@ -408,8 +323,17 @@ export const republishUpdate = (
 ) =>
   Effect.gen(function* () {
     const updateRepo = yield* UpdateRepo;
-    const channelRepo = yield* ChannelRepo;
     const projectRepo = yield* ProjectRepo;
+
+    const idConflicts = yield* Effect.forEach(
+      params.updates,
+      (update) => signedIdConflict({ id: update.id, branchId: params.branchId }),
+      { concurrency: "unbounded" },
+    );
+    const idConflict = idConflicts.find((message) => message !== null);
+    if (idConflict) {
+      return conflict<RepublishedUpdatesEffectResult>(idConflict);
+    }
 
     const rolloutStates = yield* Effect.forEach(
       params.updates,
@@ -426,50 +350,56 @@ export const republishUpdate = (
       return conflict<RepublishedUpdatesEffectResult>(params.conflictMessage);
     }
 
-    // Same clock-skew guard as publishUpdate, per destination tuple: a signed
-    // republish carries a replacement manifest whose createdAt the CLI re-stamps
-    // at republish time, so reject one not strictly newer than the row the
-    // destination currently serves. Unsigned republishes get a fresh server-clock
-    // created_at and are exempt (servedCommitTime null).
-    const skews = yield* Effect.forEach(
+    const publishTimes = yield* Effect.forEach(
       params.updates,
       (update) =>
-        clockSkewConflict({
-          manifestBody: update.manifestBody,
-          directiveBody: update.directiveBody,
-          isEmbedded: false,
-          branchId: params.branchId,
-          platform: update.platform,
-          runtimeVersion: update.runtimeVersion,
-        }),
+        Effect.map(
+          resolvePublishTime({
+            manifestBody: update.manifestBody,
+            directiveBody: update.directiveBody,
+            isEmbedded: false,
+            branchId: params.branchId,
+            platform: update.platform,
+            runtimeVersion: update.runtimeVersion,
+          }),
+          (publishMs) => ({ update, publishMs }),
+        ),
       { concurrency: "unbounded" },
-    );
-    const skew = skews.find((message) => message !== null);
-    if (skew) {
-      return conflict<RepublishedUpdatesEffectResult>(skew);
+    ).pipe(Effect.result);
+    if (publishTimes._tag === "Failure") {
+      return conflict<RepublishedUpdatesEffectResult>(publishTimes.failure.message);
     }
 
-    const updates = yield* updateRepo.insertBatch({
-      branchId: params.branchId,
-      groupId: crypto.randomUUID(),
-      updates: params.updates.map((update) => ({
-        runtimeVersion: update.runtimeVersion,
-        platform: update.platform,
-        message: params.message ?? update.message,
-        metadataJson: update.metadataJson,
-        extraJson: update.extraJson,
-        rolloutPercentage: 100,
-        isRollback: false,
-        signature: toDbNull(update.signature),
-        certificateChain: toDbNull(update.certificateChain),
-        manifestBody: toDbNull(update.manifestBody),
-        directiveBody: toDbNull(update.directiveBody),
-        fingerprintHash: toDbNull(update.fingerprintHash),
-        assets: update.assets,
-      })),
-    });
+    const insertResult = yield* updateRepo
+      .insertBatch({
+        branchId: params.branchId,
+        groupId: crypto.randomUUID(),
+        updates: publishTimes.success.map(({ update, publishMs }, index) => ({
+          id: update.id,
+          // `+ index`: two copies on one tuple must not tie, or the device would
+          // never move from one to the other.
+          createdAt: new Date(publishMs + index).toISOString(),
+          runtimeVersion: update.runtimeVersion,
+          platform: update.platform,
+          message: params.message ?? update.message,
+          metadataJson: update.metadataJson,
+          extraJson: update.extraJson,
+          rolloutPercentage: params.rolloutPercentage,
+          isRollback: false,
+          signature: toDbNull(update.signature),
+          certificateChain: toDbNull(update.certificateChain),
+          manifestBody: toDbNull(update.manifestBody),
+          directiveBody: toDbNull(update.directiveBody),
+          fingerprintHash: toDbNull(update.fingerprintHash),
+          assets: update.assets,
+        })),
+      })
+      .pipe(Effect.result);
+    if (insertResult._tag === "Failure") {
+      return conflict<RepublishedUpdatesEffectResult>(insertResult.failure.message);
+    }
+    const updates = insertResult.success;
 
-    yield* channelRepo.bumpCacheVersionByBranch({ branchId: params.branchId });
     // Last activity is the republish moment (server clock), not a row created_at
     // — those now carry served commitTimes that may be back/forward-dated.
     if (updates.length > 0) {

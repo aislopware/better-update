@@ -1,4 +1,7 @@
 import { Context, Effect, Layer } from "effect";
+import { sumBy } from "es-toolkit";
+
+import type { NotNull } from "kysely";
 
 import { kyselyDb } from "../cloudflare/db";
 import { OTA_PLATFORMS } from "../models";
@@ -29,57 +32,11 @@ export class RuntimeRepo extends Context.Service<RuntimeRepo, RuntimeRepository>
 
 // -- D1 Adapter ------------------------------------------------------------
 
-interface RuntimeBucket {
-  readonly platforms: readonly Platform[];
-  readonly buildsCount: number;
-  readonly updatesCount: number;
-  readonly latestActivity: string;
-}
-
-const EMPTY_BUCKET: RuntimeBucket = {
-  platforms: [],
-  buildsCount: 0,
-  updatesCount: 0,
-  latestActivity: "",
-};
-
 // Fixed order so a row reads the same way every time, whichever platform the
 // project happened to publish first.
 const PLATFORM_ORDER: readonly Platform[] = ["ios", "android"];
 
 const newerOf = (left: string, right: string): string => (left >= right ? left : right);
-
-interface RuntimeGroupRow {
-  readonly version: string;
-  readonly platform: Platform;
-  readonly count: number;
-  readonly latest: string;
-}
-
-/**
- * Fold one `(runtime version, platform)` group into the per-version bucket.
- * Builds and updates are counted separately but share the platform set and the
- * latest-activity high-water mark.
- */
-const mergeGroup = (
-  buckets: ReadonlyMap<string, RuntimeBucket>,
-  row: RuntimeGroupRow,
-  counts: "builds" | "updates",
-): ReadonlyMap<string, RuntimeBucket> => {
-  const existing = buckets.get(row.version) ?? EMPTY_BUCKET;
-  return new Map(buckets).set(row.version, {
-    platforms: existing.platforms.includes(row.platform)
-      ? existing.platforms
-      : PLATFORM_ORDER.filter(
-          (platform) => platform === row.platform || existing.platforms.includes(platform),
-        ),
-    buildsCount: existing.buildsCount + (counts === "builds" ? row.count : 0),
-    updatesCount: existing.updatesCount + (counts === "updates" ? row.count : 0),
-    latestActivity: existing.latestActivity
-      ? newerOf(existing.latestActivity, row.latest)
-      : row.latest,
-  });
-};
 
 export const RuntimeRepoLive = Layer.succeed(RuntimeRepo, {
   // Two GROUP BY queries (builds and updates) merged per version. Runtime-version
@@ -105,7 +62,7 @@ export const RuntimeRepoLive = Layer.succeed(RuntimeRepo, {
             .where("platform", "in", OTA_PLATFORMS)
             .where("runtime_version", "is not", null)
             .groupBy(["runtime_version", "platform"])
-            .$narrowType<{ platform: Platform }>()
+            .$narrowType<{ platform: Platform; runtime_version: NotNull }>()
             .execute(),
           db
             .selectFrom("updates")
@@ -120,43 +77,42 @@ export const RuntimeRepoLive = Layer.succeed(RuntimeRepo, {
               "in",
               db.selectFrom("branches").select("id").where("project_id", "=", params.projectId),
             )
+            // Published updates only, like the list each version links to: an
+            // embedded baseline is a patch-base registration.
+            .where("is_embedded", "=", (eb) => eb.lit(0))
             .groupBy(["runtime_version", "platform"])
             .execute(),
         ]),
       );
 
-      const fromBuilds = buildRows.reduce<ReadonlyMap<string, RuntimeBucket>>(
-        (buckets, row) =>
-          row.runtime_version === null
-            ? buckets
-            : mergeGroup(
-                buckets,
-                {
-                  version: row.runtime_version,
-                  platform: row.platform,
-                  count: row.count,
-                  latest: row.latest,
-                },
-                "builds",
-              ),
-        new Map<string, RuntimeBucket>(),
-      );
-      const buckets = updateRows.reduce<ReadonlyMap<string, RuntimeBucket>>(
-        (merged, row) =>
-          mergeGroup(
-            merged,
-            {
-              version: row.runtime_version,
-              platform: row.platform,
-              count: row.count,
-              latest: row.latest,
-            },
-            "updates",
+      const groups = [
+        ...buildRows.map((row) => ({
+          version: row.runtime_version,
+          platform: row.platform,
+          latest: row.latest,
+          builds: row.count,
+          updates: 0,
+        })),
+        ...updateRows.map((row) => ({
+          version: row.runtime_version,
+          platform: row.platform,
+          latest: row.latest,
+          builds: 0,
+          updates: row.count,
+        })),
+      ];
+      const items = Array.from(
+        Map.groupBy(groups, (row) => row.version),
+        ([version, rows]) => ({
+          version,
+          platforms: PLATFORM_ORDER.filter((platform) =>
+            rows.some((row) => row.platform === platform),
           ),
-        fromBuilds,
-      );
-
-      const items = Array.from(buckets, ([version, bucket]) => ({ version, ...bucket })).toSorted(
+          buildsCount: sumBy(rows, (row) => row.builds),
+          updatesCount: sumBy(rows, (row) => row.updates),
+          latestActivity: rows.reduce((latest, row) => newerOf(latest, row.latest), ""),
+        }),
+      ).toSorted(
         (left, right) =>
           right.latestActivity.localeCompare(left.latestActivity) ||
           right.version.localeCompare(left.version),

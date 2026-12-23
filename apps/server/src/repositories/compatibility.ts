@@ -1,12 +1,14 @@
 import { Context, Effect, Layer } from "effect";
 import { groupBy } from "es-toolkit";
 
+import type { Kysely } from "kysely";
+
 import { kyselyDb } from "../cloudflare/db";
 import { extractReachableBranchIds } from "../domain/branch-mapping";
-import { collectServableUpdates } from "../domain/update-rollout";
 import { toDbNull } from "../lib/nullable";
 import { OTA_PLATFORMS } from "../models";
 
+import type { DB } from "../db/schema";
 import type {
   BuildCompatibilityChannelModel,
   BuildCompatibilityMatrixModel,
@@ -44,7 +46,6 @@ interface UpdateRow {
   runtime_version: string;
   message: string;
   created_at: string;
-  rollout_percentage: number;
 }
 
 const platformRuntimeKey = (platform: Platform, runtimeVersion: string) =>
@@ -85,6 +86,59 @@ const resolveChannelBranchIds = (channel: ChannelRow) => {
     : Effect.succeed([...new Set([channel.branch_id, ...extractReachableBranchIds(mappingJson)])]);
 };
 
+/**
+ * The updates each (branch, platform, runtime version) can serve, newest first:
+ * published ones from the latest down to the first fully rolled-out update,
+ * which shields everything older, without the reverted (0%) ones between. An
+ * embedded baseline is a patch-base registration and no device is ever served
+ * one, so it neither counts nor shields. The walk is `collectServableUpdates`,
+ * cut off in SQL so the shielded history never leaves the database.
+ */
+const selectServableUpdates = (db: Kysely<DB>, projectId: string) =>
+  db
+    .selectFrom((from) =>
+      from
+        .selectFrom("updates")
+        .select((eb) => [
+          "id",
+          "branch_id",
+          "platform",
+          "runtime_version",
+          "message",
+          "created_at",
+          "rollout_percentage",
+          // Fully rolled-out updates of the tuple from the newest to this row.
+          eb.fn
+            .countAll<number>()
+            .filterWhere("rollout_percentage", "=", 100)
+            .over((over) =>
+              over
+                .partitionBy(["branch_id", "platform", "runtime_version"])
+                .orderBy("created_at", "desc")
+                .orderBy("id", "desc"),
+            )
+            .as("full_seen"),
+        ])
+        .where("branch_id", "in", (eb) =>
+          eb.selectFrom("branches").select("id").where("project_id", "=", projectId),
+        )
+        .where("is_embedded", "=", (eb) => eb.lit(0))
+        .as("u"),
+    )
+    .select(["u.id", "u.branch_id", "u.platform", "u.runtime_version", "u.message", "u.created_at"])
+    .where("u.rollout_percentage", ">", 0)
+    .where((eb) =>
+      eb.or([
+        eb("u.full_seen", "=", 0),
+        eb.and([eb("u.full_seen", "=", 1), eb("u.rollout_percentage", "=", 100)]),
+      ]),
+    )
+    .orderBy("u.branch_id", "asc")
+    .orderBy("u.platform", "asc")
+    .orderBy("u.runtime_version", "asc")
+    .orderBy("u.created_at", "desc")
+    .orderBy("u.id", "desc");
+
 export const CompatibilityRepoLive = Layer.succeed(CompatibilityRepo, {
   getBuildMatrix: (params) =>
     Effect.gen(function* () {
@@ -114,28 +168,7 @@ export const CompatibilityRepoLive = Layer.succeed(CompatibilityRepo, {
               .orderBy("name", "asc")
               .execute(),
           ),
-          Effect.promise(async () =>
-            // platform is always "ios"|"android" in the DB
-            db
-              .selectFrom("updates as u")
-              .innerJoin("branches as b", "b.id", "u.branch_id")
-              .select([
-                "u.id",
-                "u.branch_id",
-                "u.platform",
-                "u.runtime_version",
-                "u.message",
-                "u.created_at",
-                "u.rollout_percentage",
-              ])
-              .where("b.project_id", "=", params.projectId)
-              .orderBy("u.branch_id", "asc")
-              .orderBy("u.platform", "asc")
-              .orderBy("u.runtime_version", "asc")
-              .orderBy("u.created_at", "desc")
-              .orderBy("u.id", "desc")
-              .execute(),
-          ),
+          Effect.promise(async () => selectServableUpdates(db, params.projectId).execute()),
         ],
         { concurrency: "unbounded" },
       );
@@ -155,34 +188,24 @@ export const CompatibilityRepoLive = Layer.succeed(CompatibilityRepo, {
 
       const branchSummariesByBranchId = Object.values(updatesByBranchRuntime).reduce(
         (branches, updates) => {
-          const [latestCandidate] = updates;
-          if (!latestCandidate) {
+          // Newest first, so the head is what the branch serves right now.
+          const [latestUpdate] = updates;
+          if (!latestUpdate) {
             return branches;
           }
 
-          const servableUpdates = collectServableUpdates(updates);
-          const latestUpdate = servableUpdates.reduce<UpdateRow | null>(
-            (current, candidate) =>
-              current === null || isNewerUpdate(candidate, current) ? candidate : current,
-            null,
-          );
-
-          if (latestUpdate === null) {
-            return branches;
-          }
-
-          const existing = branches.get(latestCandidate.branch_id);
+          const existing = branches.get(latestUpdate.branch_id);
           const summary: BranchRuntimeSummary = {
-            platform: latestCandidate.platform,
-            runtimeVersion: latestCandidate.runtime_version,
-            updateCount: servableUpdates.length,
+            platform: latestUpdate.platform,
+            runtimeVersion: latestUpdate.runtime_version,
+            updateCount: updates.length,
             latestUpdate,
           };
 
           if (existing) {
             existing.push(summary);
           } else {
-            branches.set(latestCandidate.branch_id, [summary]);
+            branches.set(latestUpdate.branch_id, [summary]);
           }
 
           return branches;

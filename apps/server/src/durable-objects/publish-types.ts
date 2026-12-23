@@ -72,10 +72,9 @@ export interface CreateUpdateRequest extends PublishInputBase {
   readonly rolloutPercentage: number;
   readonly isRollback: boolean;
   /**
-   * Client-chosen update id for signed renders. When present the server
-   * persists THIS id (instead of generating one) so the signed
-   * `manifestBody.id` + bundle-route URL bind to the served row. Defaults to a
-   * server-generated UUID when absent (unsigned path).
+   * The row id to persist: a signed manifest's own `id` (its bundle-route URL
+   * and the ids devices report bind to it), or the pinned id of an embedded
+   * baseline. Defaults to a server-generated UUID when absent (unsigned path).
    */
   readonly id?: string;
   /**
@@ -87,6 +86,8 @@ export interface CreateUpdateRequest extends PublishInputBase {
 }
 
 export interface RepublishSourceUpdate {
+  /** The replacement manifest's own `id`; absent on an unsigned copy. */
+  readonly id?: string;
   readonly runtimeVersion: string;
   readonly platform: "ios" | "android";
   readonly message: string;
@@ -103,5 +104,6 @@ export interface RepublishSourceUpdate {
 export interface RepublishUpdateRequest {
   readonly branchId: string;
   readonly message: string | null;
+  readonly rolloutPercentage: number;
   readonly updates: readonly RepublishSourceUpdate[];
 }

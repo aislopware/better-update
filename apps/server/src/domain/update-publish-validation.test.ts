@@ -1,6 +1,11 @@
 import { Effect } from "effect";
 
-import { runtimeVersionError, validateUpdatePublishInput } from "./update-publish-validation";
+import {
+  launchUrlError,
+  publishedUpdateId,
+  runtimeVersionError,
+  validateUpdatePublishInput,
+} from "./update-publish-validation";
 
 const regularAssets = [
   { hash: "launch-hash", key: "bundles/app.js", isLaunch: true },
@@ -35,10 +40,17 @@ const matchingManifest = {
 };
 const matchingManifestBody = JSON.stringify(matchingManifest);
 
-const expectBadRequest = async (effect: Effect.Effect<void, unknown>, message: string) => {
+const expectBadRequest = async (effect: Effect.Effect<unknown, unknown>, message: string) => {
   const error = await Effect.runPromise(Effect.flip(effect));
   expect(error).toMatchObject({ _tag: "BadRequest", message });
 };
+
+/** `{"nested":{"nested":…}}` around an empty object. */
+const nested = (levels: number): Record<string, unknown> =>
+  Array.from({ length: levels }).reduce<Record<string, unknown>>(
+    (inner) => ({ nested: inner }),
+    {},
+  );
 
 describe(validateUpdatePublishInput, () => {
   it("accepts an unsigned regular update with one launch asset", async () => {
@@ -87,6 +99,20 @@ describe(validateUpdatePublishInput, () => {
     );
   });
 
+  it("rejects a manifest body whose extra is nested too deeply to compare", async () => {
+    const withExtra = (levels: number) =>
+      validateUpdatePublishInput({
+        runtimeVersion: "1.0.0",
+        assets: regularAssets,
+        extra: nested(levels),
+        isRollback: false,
+        manifestBody: JSON.stringify({ ...matchingManifest, extra: nested(levels) }),
+        directiveBody: null,
+      });
+    await expect(Effect.runPromise(withExtra(30))).resolves.toBe(matchingManifest.id);
+    await expectBadRequest(withExtra(65), "manifestBody.extra is nested too deeply");
+  });
+
   it("accepts a signed manifest body that matches assets and extra", async () => {
     await expect(
       Effect.runPromise(
@@ -102,7 +128,7 @@ describe(validateUpdatePublishInput, () => {
           directiveBody: null,
         }),
       ),
-    ).resolves.toBeUndefined();
+    ).resolves.toBe(matchingManifest.id);
   });
 
   it("rejects a signed manifest body with mismatched runtimeVersion", async () => {
@@ -188,6 +214,39 @@ describe("refusing manifests and runtime versions a device cannot load", () => {
     );
   });
 
+  it("rejects an upper-case manifest id, which no device request could match", async () => {
+    await expectBadRequest(
+      validateUpdatePublishInput(
+        signedInput({ ...matchingManifest, id: matchingManifest.id.toUpperCase() }),
+      ),
+      "manifestBody.id must be a lower-case UUID: it becomes the update's id. Render and sign the manifest again.",
+    );
+  });
+
+  it.each(["2026-04-13T10:00:00Z", "2026-04-13T17:00:00.000+07:00", "May 10 2026"])(
+    "rejects the timestamp %s, which sorts wrongly and which devices cannot parse",
+    async (timestamp) => {
+      await expectBadRequest(
+        validateUpdatePublishInput(signedInput({ ...matchingManifest, createdAt: timestamp })),
+        "manifestBody is not a valid Expo manifest: manifest.createdAt must be a UTC timestamp with milliseconds, such as 2026-01-01T00:00:00.000Z",
+      );
+      await expectBadRequest(
+        validateUpdatePublishInput({
+          runtimeVersion: "1.0.0",
+          assets: [],
+          extra: undefined,
+          isRollback: true,
+          manifestBody: null,
+          directiveBody: JSON.stringify({
+            type: "rollBackToEmbedded",
+            parameters: { commitTime: timestamp },
+          }),
+        }),
+        "directiveBody.parameters.commitTime must be a UTC timestamp with milliseconds, such as 2026-01-01T00:00:00.000Z. The expo-updates client cannot parse other forms.",
+      );
+    },
+  );
+
   it("rejects a signed manifest body whose asset lacks a fileExtension", async () => {
     const [asset] = matchingManifest.assets;
     await expectBadRequest(
@@ -221,5 +280,65 @@ describe(runtimeVersionError, () => {
     ["1.0\u00000", "runtimeVersion must not contain control characters"],
   ])("rejects %j", (runtimeVersion, message) => {
     expect(runtimeVersionError(runtimeVersion)).toBe(message);
+  });
+});
+
+describe(publishedUpdateId, () => {
+  const resolve = async (params: Parameters<typeof publishedUpdateId>[0]) =>
+    Effect.runPromise(publishedUpdateId(params));
+
+  it("takes the id of a manifest body, with or without a request id", async () => {
+    const manifestId = matchingManifest.id;
+    await expect(resolve({ requestId: undefined, manifestId, isEmbedded: false })).resolves.toBe(
+      manifestId,
+    );
+    await expect(resolve({ requestId: manifestId, manifestId, isEmbedded: false })).resolves.toBe(
+      manifestId,
+    );
+  });
+
+  it("refuses a request id that differs from the manifest's", async () => {
+    await expectBadRequest(
+      publishedUpdateId({
+        requestId: "other-id",
+        manifestId: matchingManifest.id,
+        isEmbedded: false,
+      }),
+      `The request id (other-id) must equal manifestBody.id (${matchingManifest.id}), or be omitted`,
+    );
+  });
+
+  it("keeps the request id of unsigned updates and embedded baselines", async () => {
+    await expect(
+      resolve({ requestId: undefined, manifestId: undefined, isEmbedded: false }),
+    ).resolves.toBeUndefined();
+    await expect(
+      resolve({ requestId: "pinned", manifestId: matchingManifest.id, isEmbedded: true }),
+    ).resolves.toBe("pinned");
+  });
+});
+
+describe(launchUrlError, () => {
+  const updateId = matchingManifest.id;
+  const check = (url: unknown) =>
+    launchUrlError({
+      manifestBody: JSON.stringify({ launchAsset: { url } }),
+      projectId: "project-1",
+      updateId,
+    });
+
+  it("accepts the bundle route of the project and the manifest id, on any origin", () => {
+    expect(
+      check(`https://updates.example.com/manifest/project-1/bundle/${updateId}/hash`),
+    ).toBeUndefined();
+  });
+
+  it.each([
+    ["a CDN asset URL", "https://assets.example.com/assets/hash"],
+    ["another project", `https://updates.example.com/manifest/project-2/bundle/${updateId}/hash`],
+    ["another update id", "https://updates.example.com/manifest/project-1/bundle/other/hash"],
+    ["a value that is no string", 1],
+  ])("rejects %s", (_label, url) => {
+    expect(check(url)).toContain(`/manifest/project-1/bundle/${updateId}/`);
   });
 });

@@ -2,6 +2,8 @@ import { Effect } from "effect";
 
 import type { Kysely, SelectQueryBuilder } from "kysely";
 
+import { d1Batch } from "../cloudflare/db";
+
 import type { DB } from "../db/schema";
 import type { Platform } from "../models";
 
@@ -29,7 +31,8 @@ export const toPatchBaseRow = (row: PatchBaseQueryRow): PatchBaseRow => ({
   launchAssetHash: row.asset_hash,
   runtimeVersion: row.runtime_version,
   platform: row.platform,
-  isEmbedded: row.is_embedded === 1,
+  // The baseline of an older binary too: its devices still run that bundle.
+  isEmbedded: row.is_embedded !== 0,
   createdAt: row.created_at,
 });
 
@@ -52,8 +55,9 @@ const selectPatchBaseRow = <Output>(
 
 /**
  * Recent published (non-rollback) updates for a (project, branch, rv, platform)
- * joined to their launch-asset hash, merged with the embedded baseline (which is
- * always a valid first-launch patch base, even when outside the recent window).
+ * joined to their launch-asset hash, merged with the current embedded baseline
+ * (always a valid first-launch patch base, even when outside the recent window).
+ * The baselines of older binaries are only in it while they are recent.
  * Deduped by updateId. This is a repository-layer I/O helper colocated with the
  * patch-base SQL it owns.
  */
@@ -70,7 +74,7 @@ export const queryPatchBases = (
   params: PatchBaseQueryParams,
 ): Effect.Effect<readonly PatchBaseRow[]> =>
   Effect.gen(function* () {
-    const recent = yield* Effect.promise(async () =>
+    const [recent, embedded] = yield* d1Batch([
       selectPatchBaseRow(
         db
           .selectFrom("updates")
@@ -92,11 +96,7 @@ export const queryPatchBases = (
       )
         .orderBy("updates.created_at", "desc")
         .orderBy("updates.id", "desc")
-        .limit(params.limit)
-        .execute(),
-    );
-
-    const embedded = yield* Effect.promise(async () =>
+        .limit(params.limit),
       selectPatchBaseRow(
         db
           .selectFrom("updates")
@@ -109,12 +109,9 @@ export const queryPatchBases = (
           .where("updates.runtime_version", "=", params.runtimeVersion)
           .where("updates.platform", "=", params.platform)
           .where("updates.is_embedded", "=", 1),
-      )
-        .limit(1)
-        .executeTakeFirst(),
-    );
+      ).limit(1),
+    ]);
 
-    const allRows = embedded === undefined ? recent : [...recent, embedded];
-    const merged = new Map(allRows.map((row) => [row.id, toPatchBaseRow(row)]));
+    const merged = new Map([...recent, ...embedded].map((row) => [row.id, toPatchBaseRow(row)]));
     return [...merged.values()];
   });

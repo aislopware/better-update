@@ -2,7 +2,11 @@ import { it } from "@effect/vitest";
 import { Effect } from "effect";
 
 import { CryptoServiceLive } from "../cloudflare/crypto-service";
-import { collectServableUpdates, resolveUpdateRollout } from "./update-rollout";
+import {
+  collectServableUpdates,
+  isSameForEveryDevice,
+  resolveUpdateRollout,
+} from "./update-rollout";
 
 // Pre-computed hash fractions (SHA-256, deterministic):
 //   HashToFraction("update-1", "client-c")  ≈ 0.2048  → below 0.50 (in 50% rollout)
@@ -37,6 +41,27 @@ describe(collectServableUpdates, () => {
 
   it("returns an empty array when no candidate is servable", () => {
     expect(collectServableUpdates([candidate("latest-reverted", 0)])).toStrictEqual([]);
+  });
+});
+
+describe(isSameForEveryDevice, () => {
+  const latestAndPrevious = (...rollouts: readonly number[]) =>
+    rollouts.map((rollout, index) => candidate(`update-${index}`, rollout));
+
+  it.each([
+    { rollouts: [100], expected: true },
+    { rollouts: [100, 100], expected: true },
+    // Never reached: the first one is served to every device.
+    { rollouts: [100, 50], expected: true },
+    { rollouts: [100, 0], expected: true },
+    { rollouts: [0, 100], expected: true },
+    { rollouts: [50, 100], expected: false },
+    { rollouts: [0, 50], expected: false },
+    // Falls through to an older update that is not among the candidates.
+    { rollouts: [0, 0], expected: false },
+    { rollouts: [], expected: false },
+  ])("$rollouts -> $expected", ({ rollouts, expected }) => {
+    expect(isSameForEveryDevice(latestAndPrevious(...rollouts))).toBe(expected);
   });
 });
 

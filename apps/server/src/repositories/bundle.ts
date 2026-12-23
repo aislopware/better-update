@@ -2,7 +2,7 @@ import { Context, Effect, Layer } from "effect";
 
 import { cloudflareEnv } from "../cloudflare/context";
 import { r2Checksums, r2ListCursor } from "../cloudflare/r2-accessors";
-import { r2FallibleRead, r2Operation } from "../cloudflare/r2-live";
+import { r2DeleteKeys, r2FallibleRead, r2Operation } from "../cloudflare/r2-live";
 import { toDbNull } from "../lib/nullable";
 import { toChecksumSha256Base64 } from "../lib/r2-helpers";
 
@@ -18,8 +18,8 @@ export type { StoredBlob } from "../cloudflare/asset-storage";
 // Bundle-serving R2 reads for the Expo OTA bundle route (A-IM negotiation).
 //
 // Keeps bundle/patch serving concerns isolated from the asset-management port
-// (AssetStorage handles upload-url/head/put/delete; this repo is read-only).
-// Both reads hit env.ASSETS_BUCKET:
+// (AssetStorage handles upload-url/head/delete). Both reads hit
+// env.ASSETS_BUCKET:
 //   - getPatch: precomputed bsdiff patch at a deterministic key built by
 //     protocol/patchR2Key (patches/{project}/{rv}/{platform}/{from}__{to}.bsdiff).
 //   - getFullBundle: the full launch-bundle object at the existing assets/{hash}
@@ -126,10 +126,7 @@ export const BundleRepoLive = Layer.succeed(BundleRepo, {
 
   deleteObjects: (params) =>
     Effect.gen(function* () {
-      if (params.keys.length === 0) {
-        return;
-      }
       const env = yield* cloudflareEnv;
-      yield* r2Operation(async () => env.ASSETS_BUCKET.delete([...params.keys]));
+      yield* r2DeleteKeys(env.ASSETS_BUCKET, params.keys);
     }),
 });

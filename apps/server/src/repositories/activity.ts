@@ -164,6 +164,7 @@ const asProjectBuilds = (rows: readonly ProjectCountRow[]): readonly ProjectActi
 export const ActivityRepoLive = Layer.succeed(ActivityRepo, {
   // Two GROUP BY queries per id batch, summed by day. Updates hang off branches
   // rather than projects, so they reach the project set one join further out.
+  // Embedded baselines are patch-base registrations, not published updates.
   getDailyCounts: (scope) =>
     Effect.gen(function* () {
       if (scope.visibleProjectIds?.length === 0) {
@@ -182,6 +183,7 @@ export const ActivityRepoLive = Layer.succeed(ActivityRepo, {
                 "in",
                 db.selectFrom("branches").select("id").where("project_id", "in", projectIds),
               )
+              .where("is_embedded", "=", (eb) => eb.lit(0))
               .groupBy("day")
               .execute(),
             dayColumn(db.selectFrom("builds"))
@@ -225,6 +227,7 @@ export const ActivityRepoLive = Layer.succeed(ActivityRepo, {
               ])
               .where("updates.created_at", ">=", scope.since)
               .where("branches.project_id", "in", projectIds)
+              .where("updates.is_embedded", "=", (eb) => eb.lit(0))
               .groupBy(["branches.project_id", "day"])
               .execute(),
             db

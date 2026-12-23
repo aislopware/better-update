@@ -20,7 +20,7 @@ import { BuildRepo } from "../repositories/builds";
 import { ChannelRepo } from "../repositories/channels";
 import { ProjectRepo } from "../repositories/projects";
 
-import type { Action } from "../models";
+import type { Action, ChannelModel } from "../models";
 import type { ChannelSortKey, ChannelSortOrder } from "../repositories/channels";
 
 const parseChannelSort = (
@@ -49,8 +49,10 @@ const listCompatibleBuildsForChannel = (
   Effect.gen(function* () {
     const repo = yield* ChannelRepo;
     const channel = yield* repo.findById({ id });
-    // Read gate, same as get: project ownership admits the caller.
-    yield* assertProjectOwnership(channel.projectId);
+    yield* assertProjectOwnership(channel.projectId, "Channel");
+    // The answer holds builds, so it needs read access to both resources.
+    yield* assertAccess("channel", "read", { kind: "project", projectId: channel.projectId });
+    yield* assertAccess("build", "read", { kind: "project", projectId: channel.projectId });
 
     const { page, limit, offset } = parsePagination(urlParams);
     // During a rollout both mapped branches serve updates, so builds matching
@@ -79,7 +81,7 @@ const gateChannelWrite = (id: string, resource: "channel" | "rollout", action: A
   Effect.gen(function* () {
     const repo = yield* ChannelRepo;
     const channel = yield* repo.findById({ id });
-    yield* assertProjectOwnership(channel.projectId);
+    yield* assertProjectOwnership(channel.projectId, "Channel");
     yield* assertAccess(resource, action, {
       kind: resource,
       projectId: channel.projectId,
@@ -87,6 +89,38 @@ const gateChannelWrite = (id: string, resource: "channel" | "rollout", action: A
       channelId: id,
     });
     return channel;
+  });
+
+const gateActiveRollout = (id: string) =>
+  Effect.gen(function* () {
+    const { branchMappingJson, ...channel } = yield* gateChannelWrite(id, "rollout", "update");
+    if (branchMappingJson === null) {
+      return yield* new NotFound({ message: "No active rollout" });
+    }
+    return { ...channel, branchMappingJson };
+  });
+
+// Record a change to what a channel serves, after it was written.
+const auditChannel = (
+  channel: Pick<ChannelModel, "id" | "name" | "projectId">,
+  action: string,
+  metadata?: Record<string, unknown>,
+) =>
+  logAudit({
+    action,
+    resourceType: "channel",
+    resourceId: channel.id,
+    projectId: channel.projectId,
+    metadata: { name: channel.name, ...metadata },
+  });
+
+const setChannelPaused = (id: string, isPaused: boolean) =>
+  Effect.gen(function* () {
+    const repo = yield* ChannelRepo;
+    const channel = yield* gateChannelWrite(id, "channel", "update");
+    yield* repo.setPaused({ id, isPaused });
+    yield* auditChannel(channel, isPaused ? "channel.pause" : "channel.resume");
+    return toApiChannel({ ...channel, isPaused });
   });
 
 export const ChannelsGroupLive = HttpApiBuilder.group(ManagementApi, "channels", (handlers) =>
@@ -124,13 +158,7 @@ export const ChannelsGroupLive = HttpApiBuilder.group(ManagementApi, "channels",
             at: new Date().toISOString(),
           });
 
-          yield* logAudit({
-            action: "channel.create",
-            resourceType: "channel",
-            resourceId: channel.id,
-            projectId: payload.projectId,
-            metadata: { name: payload.name, projectId: payload.projectId },
-          });
+          yield* auditChannel(channel, "channel.create", { projectId: payload.projectId });
 
           return toApiChannel(channel);
         }),
@@ -140,6 +168,7 @@ export const ChannelsGroupLive = HttpApiBuilder.group(ManagementApi, "channels",
       toApiCrudEffect(
         Effect.gen(function* () {
           yield* assertProjectOwnership(query.projectId);
+          yield* assertAccess("channel", "read", { kind: "project", projectId: query.projectId });
           const repo = yield* ChannelRepo;
           const { page, limit, offset } = parsePagination(query);
           const { sort, order } = parseChannelSort(query.sort);
@@ -154,17 +183,7 @@ export const ChannelsGroupLive = HttpApiBuilder.group(ManagementApi, "channels",
             offset,
           });
 
-          // Roles are project-wide (GITLAB-RBAC-SPEC §1): the channel:read gate
-          // above already admitted the caller to the whole project, so every
-          // channel is visible — no per-environment filtering.
-          const visible = items;
-
-          return {
-            items: visible.map(toApiChannel),
-            total,
-            page,
-            limit,
-          };
+          return { items: items.map(toApiChannel), total, page, limit };
         }),
       ),
     )
@@ -173,9 +192,8 @@ export const ChannelsGroupLive = HttpApiBuilder.group(ManagementApi, "channels",
         Effect.gen(function* () {
           const repo = yield* ChannelRepo;
           const channel = yield* repo.findById({ id: params.id });
-          // Same gate as list: project ownership admits the caller to every
-          // channel in the project (roles are project-wide).
-          yield* assertProjectOwnership(channel.projectId);
+          yield* assertProjectOwnership(channel.projectId, "Channel");
+          yield* assertAccess("channel", "read", { kind: "project", projectId: channel.projectId });
           return toApiChannel(channel);
         }),
       ),
@@ -199,40 +217,21 @@ export const ChannelsGroupLive = HttpApiBuilder.group(ManagementApi, "channels",
             return yield* new NotFound({ message: "Branch not found" });
           }
 
-          yield* repo.updateBranchId({ id: params.id, branchId: payload.branchId });
-
-          yield* logAudit({
-            action: "channel.update",
-            resourceType: "channel",
-            resourceId: params.id,
-            projectId: channel.projectId,
-            metadata: { branchId: payload.branchId },
+          yield* repo.setRouting({
+            current: channel,
+            branchId: branch.id,
+            branchMappingJson: null,
+            newBranchId: branch.id,
           });
+
+          yield* auditChannel(channel, "channel.update", { branchId: payload.branchId });
 
           return toApiChannel({ ...channel, branchId: payload.branchId, branchName: branch.name });
         }),
       ),
     )
-    .handle("pause", ({ params }) =>
-      toApiCrudEffect(
-        Effect.gen(function* () {
-          const repo = yield* ChannelRepo;
-          const channel = yield* gateChannelWrite(params.id, "channel", "update");
-          yield* repo.setPaused({ id: params.id, isPaused: true });
-          return toApiChannel({ ...channel, isPaused: true });
-        }),
-      ),
-    )
-    .handle("resume", ({ params }) =>
-      toApiCrudEffect(
-        Effect.gen(function* () {
-          const repo = yield* ChannelRepo;
-          const channel = yield* gateChannelWrite(params.id, "channel", "update");
-          yield* repo.setPaused({ id: params.id, isPaused: false });
-          return toApiChannel({ ...channel, isPaused: false });
-        }),
-      ),
-    )
+    .handle("pause", ({ params }) => toApiCrudEffect(setChannelPaused(params.id, true)))
+    .handle("resume", ({ params }) => toApiCrudEffect(setChannelPaused(params.id, false)))
     .handle("createBranchRollout", ({ params, payload }) =>
       toApiCrudEffect(
         Effect.gen(function* () {
@@ -259,7 +258,20 @@ export const ChannelsGroupLive = HttpApiBuilder.group(ManagementApi, "channels",
             salt: crypto.randomUUID(),
             runtimeVersion: payload.runtimeVersion,
           });
-          yield* repo.setBranchMapping({ id: params.id, branchMappingJson });
+          yield* repo.setRouting({
+            current: channel,
+            branchId: channel.branchId,
+            branchMappingJson,
+            newBranchId: branch.id,
+          });
+          yield* auditChannel(channel, "channel.rollout_create", {
+            branchId: channel.branchId,
+            newBranchId: branch.id,
+            percentage: payload.percentage,
+            ...(payload.runtimeVersion === undefined
+              ? {}
+              : { runtimeVersion: payload.runtimeVersion }),
+          });
           return toApiChannel({
             ...channel,
             branchMappingJson,
@@ -272,17 +284,21 @@ export const ChannelsGroupLive = HttpApiBuilder.group(ManagementApi, "channels",
       toApiCrudEffect(
         Effect.gen(function* () {
           const repo = yield* ChannelRepo;
-          const channel = yield* gateChannelWrite(params.id, "rollout", "update");
-
-          if (channel.branchMappingJson === null) {
-            return yield* new NotFound({ message: "No active rollout" });
-          }
-
+          const channel = yield* gateActiveRollout(params.id);
           const branchMappingJson = updateBranchMappingPercentage(
             channel.branchMappingJson,
             payload.percentage,
           );
-          yield* repo.setBranchMapping({ id: params.id, branchMappingJson });
+          yield* repo.setRouting({
+            current: channel,
+            branchId: channel.branchId,
+            branchMappingJson,
+          });
+          yield* auditChannel(channel, "channel.rollout_update", {
+            branchId: channel.branchId,
+            newBranchId: extractNewBranchId(channel.branchMappingJson),
+            percentage: payload.percentage,
+          });
           return toApiChannel({ ...channel, branchMappingJson });
         }),
       ),
@@ -291,17 +307,21 @@ export const ChannelsGroupLive = HttpApiBuilder.group(ManagementApi, "channels",
       toApiCrudEffect(
         Effect.gen(function* () {
           const repo = yield* ChannelRepo;
-          const channel = yield* gateChannelWrite(params.id, "rollout", "update");
-
-          if (channel.branchMappingJson === null) {
-            return yield* new NotFound({ message: "No active rollout" });
-          }
-
+          const channel = yield* gateActiveRollout(params.id);
           const newBranchId = extractNewBranchId(channel.branchMappingJson);
           if (newBranchId === null) {
             return yield* new NotFound({ message: "Branch mapping is empty" });
           }
-          yield* repo.completeBranchRollout({ id: params.id, branchId: newBranchId });
+          yield* repo.setRouting({
+            current: channel,
+            branchId: newBranchId,
+            branchMappingJson: null,
+            newBranchId,
+          });
+          yield* auditChannel(channel, "channel.rollout_complete", {
+            branchId: channel.branchId,
+            newBranchId,
+          });
           // The rollout target becomes the linked branch, so its name moves too.
           return toApiChannel({
             ...channel,
@@ -317,13 +337,16 @@ export const ChannelsGroupLive = HttpApiBuilder.group(ManagementApi, "channels",
       toApiCrudEffect(
         Effect.gen(function* () {
           const repo = yield* ChannelRepo;
-          const channel = yield* gateChannelWrite(params.id, "rollout", "update");
-
-          if (channel.branchMappingJson === null) {
-            return yield* new NotFound({ message: "No active rollout" });
-          }
-
-          yield* repo.revertBranchRollout({ id: params.id });
+          const channel = yield* gateActiveRollout(params.id);
+          yield* repo.setRouting({
+            current: channel,
+            branchId: channel.branchId,
+            branchMappingJson: null,
+          });
+          yield* auditChannel(channel, "channel.rollout_revert", {
+            branchId: channel.branchId,
+            newBranchId: extractNewBranchId(channel.branchMappingJson),
+          });
           return toApiChannel({
             ...channel,
             branchMappingJson: null,
@@ -344,12 +367,7 @@ export const ChannelsGroupLive = HttpApiBuilder.group(ManagementApi, "channels",
           }
           yield* channelRepo.delete({ id: params.id });
 
-          yield* logAudit({
-            action: "channel.delete",
-            resourceType: "channel",
-            resourceId: params.id,
-            projectId: channel.projectId,
-          });
+          yield* auditChannel(channel, "channel.delete");
 
           return { deleted: 1 };
         }),

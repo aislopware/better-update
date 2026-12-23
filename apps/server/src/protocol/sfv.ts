@@ -1,6 +1,6 @@
 import { safeJsonParse } from "@better-update/safe-json";
 import { isRecord } from "@better-update/type-guards";
-import { parseDictionary, parseList, serializeDictionary } from "structured-headers";
+import { isAscii, isValidKeyStr, parseList, serializeDictionary } from "structured-headers";
 
 import type { DictionaryObject, InnerList, Item, Parameters } from "structured-headers";
 
@@ -27,7 +27,7 @@ const RECENT_FAILED_IDS_LIMIT = 5;
 // an InnerList (a `[Item[], Parameters]` 2-tuple whose first element is an
 // array of Items). A bare string Item has a `string` BareItem at index 0.
 const isStringItem = (member: Item | InnerList): member is [string, Parameters] =>
-  !Array.isArray(member[0]) && typeof member[0] === "string";
+  typeof member[0] === "string";
 
 /**
  * Parse `Expo-Recent-Failed-Update-IDs` — an Expo SFV-0 OUTER LIST of string
@@ -75,22 +75,6 @@ const parseListSafe = (raw: string): ReturnType<typeof parseList> | undefined =>
 // "42"/"true" on both the metadata and the filter side (matching real EAS).
 const isFilterStringValue = (value: unknown): value is string => typeof value === "string";
 
-// SFV-0 dictionary KEY grammar (RFC 8941 §3.2 key) as enforced by
-// structured-headers' serializeKey: lowercase letter or `*` start, then
-// `[*\-_.a-z0-9]`. A non-conformant key (uppercase, leading digit, space, etc.)
-// makes serializeDictionary THROW, so keys that cannot round-trip are dropped at
-// ingest — keeping the stored data, the emitted header, and the server-side
-// matchesFilters narrowing mutually consistent. Requiring lowercase keys here is
-// also the canonical filter-key contract: matchesFilters compares the filter key
-// VERBATIM (no lowercasing) against lowercased metadata keys, exactly like the
-// device's SelectionPolicies — see domain/manifest-filters.ts.
-const sfvKeyRe = /^[a-z*][*\-_.a-z0-9]*$/u;
-
-// SFV-0 STRING values must be printable ASCII (RFC 8941 §3.3.3 / serializeString
-// rejects anything outside 0x20–0x7E). A non-ASCII string (e.g. "café", emoji)
-// makes serializeString THROW.
-const sfvAsciiRe = /^[\u0020-\u007E]*$/u;
-
 /**
  * Parse the stored `project_protocol_metadata.manifest_filters_json` value into a
  * STRING scalar map suitable for SFV dictionary serialization.
@@ -116,10 +100,18 @@ export const parseManifestFiltersJson = (
   if (!isRecord(parsed)) {
     return undefined;
   }
+  // serializeDictionary THROWS on a key outside the SFV-0 grammar (RFC 8941 §3.2:
+  // uppercase, leading digit, space, etc.) and on a non-ASCII string value (§3.3.3,
+  // e.g. "café", emoji), so its own validators drop them at ingest — keeping the
+  // stored data, the emitted header, and the server-side matchesFilters narrowing
+  // mutually consistent. Requiring lowercase keys is also the canonical filter-key
+  // contract: matchesFilters compares the filter key VERBATIM (no lowercasing)
+  // against lowercased metadata keys, exactly like the device's SelectionPolicies —
+  // see domain/manifest-filters.ts.
   const usable = Object.fromEntries(
     Object.entries(parsed).filter((entry): entry is [string, string] => {
       const [key, value] = entry;
-      return sfvKeyRe.test(key) && isFilterStringValue(value) && sfvAsciiRe.test(value);
+      return isValidKeyStr(key) && isFilterStringValue(value) && isAscii(value);
     }),
   );
   return Object.keys(usable).length === 0 ? undefined : usable;
@@ -153,38 +145,4 @@ export const serializeManifestFilters = (filters: Record<string, string>): strin
     return "";
   }
   return serializeDictionarySafe(filters);
-};
-
-const parseDictionarySafe = (raw: string): ReturnType<typeof parseDictionary> | undefined => {
-  // eslint-disable-next-line functional/no-try-statements -- structured-headers parseDictionary throws ParseError on malformed input; convert to undefined so a bad expo-extra-params header degrades to {} rather than breaking branch routing
-  try {
-    return parseDictionary(raw);
-  } catch {
-    return undefined;
-  }
-};
-
-/**
- * Parse the `expo-extra-params` SFV-0 DICTIONARY into a plain string map, e.g.
- * `cohort="beta", count=42` -> `{ cohort: "beta" }`.
- *
- * Keeps ONLY string-valued dictionary items — EAS extra-param branch routing
- * compares with string equality / in-list / regex, so integer / decimal /
- * boolean / inner-list values are dropped. TOTAL: undefined or malformed input
- * yields `{}` (never throws). This keeps the domain evaluator pure: it receives a
- * plain map and never touches structured-headers or the raw header.
- */
-export const parseExtraParamsMap = (raw: string | undefined): Record<string, string> => {
-  if (!raw) {
-    return {};
-  }
-  const dict = parseDictionarySafe(raw);
-  if (dict === undefined) {
-    return {};
-  }
-  const entries = [...dict.entries()].flatMap(([key, member]): [string, string][] => {
-    const [value] = member;
-    return typeof value === "string" ? [[key, value]] : [];
-  });
-  return Object.fromEntries(entries);
 };

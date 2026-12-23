@@ -90,7 +90,9 @@ export interface ManifestRepository {
     readonly updateId: string;
   }) => Effect.Effect<readonly AssetRow[]>;
 
+  /** Null also when the update belongs to another project than the bundle URL names. */
   readonly findLaunchAssetForUpdate: (params: {
+    readonly projectId: string;
     readonly updateId: string;
   }) => Effect.Effect<LaunchAssetRow | null>;
 }
@@ -248,8 +250,10 @@ export const ManifestRepoLive = Layer.succeed(ManifestRepo, {
           .selectFrom("update_assets as ua")
           .innerJoin("assets as a", "a.hash", "ua.asset_hash")
           .innerJoin("updates as u", "u.id", "ua.update_id")
+          .innerJoin("branches as b", "b.id", "u.branch_id")
           .select(["a.hash", "a.r2_key", "a.content_type", "u.runtime_version"])
           .where("ua.update_id", "=", params.updateId)
+          .where("b.project_id", "=", params.projectId)
           .where("ua.is_launch", "=", 1)
           .limit(1)
           .executeTakeFirst(),

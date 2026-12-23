@@ -1,4 +1,4 @@
-import { isPatchReapEligible } from "./ota-reaper";
+import { isPatchReapEligible, selectReapableGroups } from "./ota-reaper";
 
 import type { ParsedPatchKey } from "../lib/patch-key";
 
@@ -84,5 +84,28 @@ describe(isPatchReapEligible, () => {
 
   it("treats uploadedAt exactly at the cutoff as within TTL (kept)", () => {
     expect(isPatchReapEligible({ ...base, uploadedAt: CUTOFF, toSurvives: false })).toBe(false);
+  });
+});
+
+describe(selectReapableGroups, () => {
+  const ios = { id: "ios", groupId: "pair", groupSize: 2 };
+  const android = { id: "android", groupId: "pair", groupSize: 2 };
+  const single = { id: "single", groupId: "single", groupSize: 1 };
+
+  it("takes a group whose members are all candidates", () => {
+    expect(selectReapableGroups([ios, single, android], new Set())).toStrictEqual([
+      ["ios", "android"],
+      ["single"],
+    ]);
+  });
+
+  it("leaves a group with a member that is not a candidate", () => {
+    expect(selectReapableGroups([ios, single], new Set())).toStrictEqual([["single"]]);
+  });
+
+  it("leaves a group with a kept member", () => {
+    expect(selectReapableGroups([ios, single, android], new Set(["android"]))).toStrictEqual([
+      ["single"],
+    ]);
   });
 });

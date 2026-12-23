@@ -6,6 +6,7 @@ import {
   republishUpdate,
 } from "../application/publish-coordination";
 import { provideCloudflareEnv } from "../cloudflare/context";
+import { PUBLISH_DURING_ROLLOUT_MESSAGE } from "../domain/rollout-refusal";
 import { ServerInfrastructureLayer } from "../infrastructure-layer";
 import { SerializedCoordinator } from "./serialized-coordinator";
 
@@ -17,9 +18,6 @@ import type {
   RepublishUpdateRequest,
   SerializedUpdate,
 } from "./publish-types";
-
-const CREATE_ROLLOUT_CONFLICT_MESSAGE =
-  "Cannot publish while a per-update rollout is active. Complete or revert the rollout first.";
 
 const REPUBLISH_ROLLOUT_CONFLICT_MESSAGE =
   "Cannot republish while a per-update rollout is active on the target branch. Complete or revert the rollout first.";
@@ -53,7 +51,7 @@ export class PublishCoordinator extends SerializedCoordinator {
       const result = await runCoordinatorEffect(
         publishUpdate({
           ...params,
-          conflictMessage: CREATE_ROLLOUT_CONFLICT_MESSAGE,
+          conflictMessage: PUBLISH_DURING_ROLLOUT_MESSAGE,
         }),
         this.env,
       );

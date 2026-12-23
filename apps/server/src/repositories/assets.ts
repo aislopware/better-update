@@ -29,6 +29,26 @@ export interface AssetRepository {
     readonly hash: string;
     readonly byteSize: number;
   }) => Effect.Effect<void>;
+
+  /**
+   * Overwrite a row that does not match its hash with verified values and mark
+   * it not uploaded. Applies only while the row still holds the `replaced`
+   * values, so a second publisher that read the same bad row cannot undo an
+   * upload that has finished since.
+   */
+  readonly replaceMismatched: (params: {
+    readonly hash: string;
+    readonly contentType: string;
+    readonly fileExt: string;
+    readonly contentChecksum: string;
+    readonly replaced: { readonly contentType: string; readonly contentChecksum: string };
+  }) => Effect.Effect<void>;
+
+  /** Ids of the updates that use an asset, newest first, at most `limit`. */
+  readonly findUpdateIdsByHash: (params: {
+    readonly hash: string;
+    readonly limit: number;
+  }) => Effect.Effect<readonly string[]>;
 }
 
 export class AssetRepo extends Context.Service<AssetRepo, AssetRepository>()("api/AssetRepo") {}
@@ -128,5 +148,41 @@ export const AssetRepoLive = Layer.succeed(AssetRepo, {
           .where("hash", "=", params.hash)
           .execute(),
       );
+    }),
+
+  replaceMismatched: (params) =>
+    Effect.gen(function* () {
+      const db = yield* kyselyDb;
+      yield* Effect.promise(async () =>
+        db
+          .updateTable("assets")
+          .set({
+            content_type: params.contentType,
+            file_ext: params.fileExt,
+            content_checksum: params.contentChecksum,
+            byte_size: 0,
+          })
+          .where("hash", "=", params.hash)
+          .where("content_type", "=", params.replaced.contentType)
+          .where("content_checksum", "=", params.replaced.contentChecksum)
+          .execute(),
+      );
+    }),
+
+  findUpdateIdsByHash: (params) =>
+    Effect.gen(function* () {
+      const db = yield* kyselyDb;
+      const rows = yield* Effect.promise(async () =>
+        db
+          .selectFrom("update_assets as ua")
+          .innerJoin("updates as u", "u.id", "ua.update_id")
+          .select("u.id")
+          .distinct()
+          .where("ua.asset_hash", "=", params.hash)
+          .orderBy("u.created_at", "desc")
+          .limit(params.limit)
+          .execute(),
+      );
+      return rows.map((row) => row.id);
     }),
 });

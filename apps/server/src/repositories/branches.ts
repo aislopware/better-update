@@ -1,11 +1,12 @@
 import { Context, Effect, Layer } from "effect";
 import { sql } from "kysely";
 
-import type { Kysely, RawBuilder } from "kysely";
+import type { ExpressionBuilder, Kysely } from "kysely";
 
 import { d1Batch, kyselyDb } from "../cloudflare/db";
 import { Conflict, NotFound } from "../errors";
-import { d1RunWithUniqueCheck } from "./d1-helpers";
+import { channelReferencesBranch } from "./channels-sql";
+import { containsText, d1RunWithUniqueCheck, onMissingParent } from "./d1-helpers";
 
 import type { DB } from "../db/schema";
 import type { BranchModel } from "../models";
@@ -16,6 +17,9 @@ export type BranchSortKey = "name" | "createdAt" | "updateCount";
 
 export type BranchSortOrder = "asc" | "desc";
 
+/** A branch as stored, without the counts that a read of the branch reports. */
+export type BranchRecord = Omit<BranchModel, "updateCount" | "channelNames" | "latestUpdateAt">;
+
 export interface BranchRepository {
   readonly insert: (params: {
     readonly id: string;
@@ -23,7 +27,7 @@ export interface BranchRepository {
     readonly name: string;
     readonly isBuiltin: boolean;
     readonly createdAt: string;
-  }) => Effect.Effect<void, Conflict>;
+  }) => Effect.Effect<void, Conflict | NotFound>;
 
   readonly findByProject: (params: {
     readonly projectId: string;
@@ -34,35 +38,35 @@ export interface BranchRepository {
     readonly offset: number;
   }) => Effect.Effect<{ readonly items: readonly BranchModel[]; readonly total: number }>;
 
-  readonly findById: (params: { readonly id: string }) => Effect.Effect<BranchModel, NotFound>;
+  readonly findById: (params: { readonly id: string }) => Effect.Effect<BranchRecord, NotFound>;
+
+  /** With the counts, whose cost grows with every published update. */
+  readonly findByIdWithStats: (params: {
+    readonly id: string;
+  }) => Effect.Effect<BranchModel, NotFound>;
 
   readonly findByProjectAndName: (params: {
     readonly projectId: string;
     readonly name: string;
-  }) => Effect.Effect<BranchModel, NotFound>;
+  }) => Effect.Effect<BranchRecord, NotFound>;
 
   readonly updateName: (params: {
     readonly id: string;
     readonly name: string;
   }) => Effect.Effect<void, Conflict>;
 
-  readonly delete: (params: { readonly id: string }) => Effect.Effect<void, NotFound | Conflict>;
+  /**
+   * Delete a branch with its updates. The rows that name the updates' sourcemap
+   * objects go with them, so their R2 keys are returned for the caller to delete.
+   */
+  readonly delete: (params: {
+    readonly id: string;
+  }) => Effect.Effect<{ readonly sourcemapR2Keys: readonly string[] }, NotFound | Conflict>;
 }
 
 export class BranchRepo extends Context.Service<BranchRepo, BranchRepository>()("api/BranchRepo") {}
 
 // -- D1 Adapter ------------------------------------------------------------
-
-/**
- * A channel references a branch either as its current `branch_id` or as a
- * rollout target inside `branch_mapping_json`. The json_each/json_extract half
- * has no query-builder form, so the predicate lives here once and both the
- * delete guard and the channel-name projection take it, parameterised on the
- * channel table's alias and on how the branch id is supplied (a bound value
- * when deleting one branch, a column reference when correlating per row).
- */
-const channelReferencesBranch = (channel: string, branchId: RawBuilder<string>) =>
-  sql<boolean>`${sql.ref(`${channel}.branch_id`)} = ${branchId} OR (${sql.ref(`${channel}.branch_mapping_json`)} IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(${sql.ref(`${channel}.branch_mapping_json`)}, '$.data') AS "branch_mapping_entry" WHERE json_extract("branch_mapping_entry"."value", '$.branchId') = ${branchId}))`;
 
 // group_concat has no portable ORDER BY, so the names come back in whatever
 // order the scan produced and `toBranch` sorts them. They are joined on the
@@ -70,34 +74,35 @@ const channelReferencesBranch = (channel: string, branchId: RawBuilder<string>) 
 // a channel is named.
 const CHANNEL_NAME_SEPARATOR = "\u001F";
 
+const BRANCH_COLUMNS = ["b.id", "b.project_id", "b.name", "b.is_builtin", "b.created_at"] as const;
+
 /**
  * Base branch projection: the stored columns plus correlated subqueries for the
- * facts a branch is read for — how many updates it holds, when the last one
- * landed, and which channels serve it. Shared by every read so the `toBranch`
- * mapper always sees an identical row shape.
+ * facts a branch is read for — how many published updates it holds, when the
+ * last one landed, and which channels serve it. Embedded baselines are patch-base
+ * registrations, not published updates, so neither fact sees them. Shared by
+ * every read so the `toBranch` mapper always sees an identical row shape.
  */
 const selectBranches = (db: Kysely<DB>) =>
   db.selectFrom("branches as b").select((eb) => [
-    "b.id",
-    "b.project_id",
-    "b.name",
-    "b.is_builtin",
-    "b.created_at",
+    ...BRANCH_COLUMNS,
     eb
       .selectFrom("updates")
       .whereRef("updates.branch_id", "=", "b.id")
+      .where("updates.is_embedded", "=", eb.lit(0))
       .select((count) => count.fn.countAll<number>().as("count"))
       .$asScalar()
       .as("update_count"),
     eb
       .selectFrom("updates")
       .whereRef("updates.branch_id", "=", "b.id")
+      .where("updates.is_embedded", "=", eb.lit(0))
       .select((max) => max.fn.max("updates.created_at").as("last"))
       .$asScalar()
       .as("latest_update_at"),
     eb
       .selectFrom("channels as c")
-      .where(channelReferencesBranch("c", sql.ref("b.id")))
+      .where(channelReferencesBranch("c", sql.ref("b.id"), sql.ref("b.project_id")))
       .select(sql<string | null>`group_concat("c"."name", ${CHANNEL_NAME_SEPARATOR})`.as("names"))
       .$asScalar()
       .as("channel_names"),
@@ -107,13 +112,20 @@ type BranchListQuery = ReturnType<typeof selectBranches>;
 
 type BranchRow = Awaited<ReturnType<BranchListQuery["execute"]>>[number];
 
-const toBranch = (row: BranchRow) =>
+const toBranchRecord = (
+  row: Pick<BranchRow, "id" | "project_id" | "name" | "is_builtin" | "created_at">,
+) =>
   ({
     id: row.id,
     projectId: row.project_id,
     name: row.name,
     isBuiltin: row.is_builtin === 1,
     createdAt: row.created_at,
+  }) satisfies BranchRecord;
+
+const toBranch = (row: BranchRow) =>
+  ({
+    ...toBranchRecord(row),
     updateCount: row.update_count,
     channelNames: row.channel_names
       ? row.channel_names
@@ -133,7 +145,10 @@ const orderByPrimary = (
   order: BranchSortOrder,
 ): BranchListQuery => {
   if (sort === "name") {
-    return query.orderBy(sql`"b"."name" COLLATE NOCASE`, order);
+    return query.orderBy("b.name", (ob) => {
+      const item = ob.collate("nocase");
+      return order === "asc" ? item.asc() : item.desc();
+    });
   }
   if (sort === "updateCount") {
     return query.orderBy("update_count", order);
@@ -159,46 +174,55 @@ export const BranchRepoLive = Layer.succeed(BranchRepo, {
             })
             .execute(),
         `A branch named "${params.name}" already exists in this project`,
-      );
+      ).pipe(onMissingParent(new NotFound({ message: "Project not found" })));
     }),
 
   findByProject: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
-      // Optional case-insensitive LIKE substring match on the branch name
-      // (branches have no FTS table — LIKE is the only search path). Applied to
-      // BOTH the count and page queries so `total` respects the search.
-      const pattern = params.query ? `%${params.query.toLowerCase()}%` : undefined;
+      const { projectId, query } = params;
+      const countQuery = db.selectFrom("branches as b").where("b.project_id", "=", projectId);
+      const pageQuery = selectBranches(db).where("b.project_id", "=", projectId);
 
-      const countQuery = db.selectFrom("branches").where("project_id", "=", params.projectId);
-      const totalRow = yield* Effect.promise(async () =>
-        (pattern === undefined
-          ? countQuery
-          : countQuery.where((eb) => eb(eb.fn<string>("lower", ["name"]), "like", pattern))
-        )
-          .select((eb) => eb.fn.countAll<number>().as("count"))
-          .executeTakeFirstOrThrow(),
-      );
-
-      const pageQuery = selectBranches(db).where("b.project_id", "=", params.projectId);
-      const rows = yield* Effect.promise(async () =>
+      // The optional name search is on BOTH queries so `total` respects it.
+      const [[countRow], rows] = yield* d1Batch([
+        (query
+          ? countQuery.where((eb) => containsText(eb.ref("b.name"), query))
+          : countQuery
+        ).select((eb) => eb.fn.countAll<number>().as("count")),
         orderByPrimary(
-          pattern === undefined
-            ? pageQuery
-            : pageQuery.where((eb) => eb(eb.fn<string>("lower", ["b.name"]), "like", pattern)),
+          query ? pageQuery.where((eb) => containsText(eb.ref("b.name"), query)) : pageQuery,
           params.sort,
           params.order,
         )
           .orderBy("b.id", params.order)
           .limit(params.limit)
-          .offset(params.offset)
-          .execute(),
-      );
+          .offset(params.offset),
+      ]);
 
-      return { items: rows.map(toBranch), total: totalRow.count };
+      return { items: rows.map(toBranch), total: countRow?.count ?? 0 };
     }),
 
   findById: (params) =>
+    Effect.gen(function* () {
+      const db = yield* kyselyDb;
+
+      const row = yield* Effect.promise(async () =>
+        db
+          .selectFrom("branches as b")
+          .select(BRANCH_COLUMNS)
+          .where("b.id", "=", params.id)
+          .executeTakeFirst(),
+      );
+
+      if (!row) {
+        return yield* new NotFound({ message: "Branch not found" });
+      }
+
+      return toBranchRecord(row);
+    }),
+
+  findByIdWithStats: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
 
@@ -218,7 +242,9 @@ export const BranchRepoLive = Layer.succeed(BranchRepo, {
       const db = yield* kyselyDb;
 
       const row = yield* Effect.promise(async () =>
-        selectBranches(db)
+        db
+          .selectFrom("branches as b")
+          .select(BRANCH_COLUMNS)
           .where("b.project_id", "=", params.projectId)
           .where("b.name", "=", params.name)
           .executeTakeFirst(),
@@ -228,7 +254,7 @@ export const BranchRepoLive = Layer.succeed(BranchRepo, {
         return yield* new NotFound({ message: "Branch not found" });
       }
 
-      return toBranch(row);
+      return toBranchRecord(row);
     }),
 
   updateName: (params) =>
@@ -250,35 +276,49 @@ export const BranchRepoLive = Layer.succeed(BranchRepo, {
     Effect.gen(function* () {
       const db = yield* kyselyDb;
 
-      // Conflict guard: cannot delete a branch while channels reference it,
-      // either as the current branch_id OR as a rollout target inside
-      // branch_mapping_json — the same reference the list projection counts on.
-      const channelCount = yield* Effect.promise(async () =>
-        db
-          .selectFrom("channels")
-          .where(channelReferencesBranch("channels", sql.val(params.id)))
-          .select((eb) => eb.fn.countAll<number>().as("count"))
-          .executeTakeFirstOrThrow(),
-      );
-
-      if (channelCount.count > 0) {
-        return yield* new Conflict({
-          message: "Cannot delete branch while channels are linked to it",
-        });
-      }
+      // A channel may not lose its branch, be it the current one or a rollout
+      // target. Every statement checks that itself: a rollout target has no
+      // foreign key, so a rollout started after a separate check would be left
+      // pointing at a deleted branch.
+      const unreferenced = (eb: ExpressionBuilder<DB, never>) =>
+        eb.not(
+          eb.exists(
+            eb
+              .selectFrom("channels")
+              .select("channels.id")
+              .where(channelReferencesBranch("channels", sql.val(params.id))),
+          ),
+        );
 
       // Cascade delete in FK dependency order, atomically (D1 has no
       // interactive transactions — a batch is the only multi-statement atom).
-      yield* d1Batch([
+      const [sourcemaps, _assets, _updates, deleted, remaining] = yield* d1Batch([
+        db
+          .selectFrom("update_sourcemaps")
+          .innerJoin("updates", "updates.id", "update_sourcemaps.update_id")
+          .select("update_sourcemaps.r2_key")
+          .where("updates.branch_id", "=", params.id),
         db
           .deleteFrom("update_assets")
           .where(
             "update_id",
             "in",
             db.selectFrom("updates").select("updates.id").where("branch_id", "=", params.id),
-          ),
-        db.deleteFrom("updates").where("branch_id", "=", params.id),
-        db.deleteFrom("branches").where("id", "=", params.id),
+          )
+          .where(unreferenced),
+        db.deleteFrom("updates").where("branch_id", "=", params.id).where(unreferenced),
+        db.deleteFrom("branches").where("id", "=", params.id).where(unreferenced).returning("id"),
+        db.selectFrom("branches").select("id").where("id", "=", params.id),
       ]);
+
+      if (remaining.length > 0) {
+        return yield* new Conflict({
+          message: "Cannot delete branch while channels are linked to it",
+        });
+      }
+      if (deleted.length === 0) {
+        return yield* new NotFound({ message: "Branch not found" });
+      }
+      return { sourcemapR2Keys: sourcemaps.map((row) => row.r2_key) };
     }),
 });

@@ -1,18 +1,18 @@
 import { safeJsonParse } from "@better-update/safe-json";
 import { isRecord } from "@better-update/type-guards";
 import { Effect } from "effect";
-import { countBy, uniq } from "es-toolkit";
+import { countBy, uniqBy } from "es-toolkit";
 
 import type { RepublishBody } from "@better-update/api";
 
+import { assertBranchWriteAccess } from "../auth/branch-access";
 import { assertProjectOwnership } from "../auth/ownership";
-import { assertAccess } from "../auth/policy";
 import { verifySignedUpdate } from "../domain/signed-update-verification";
-import { validateUpdatePublishInput } from "../domain/update-publish-validation";
+import { launchUrlError, validateUpdatePublishInput } from "../domain/update-publish-validation";
 import { BadRequest, NotFound } from "../errors";
-import { toDbNull } from "../lib/nullable";
 import { requireValue } from "../lib/require-value";
 import { BranchRepo, ChannelRepo, UpdateRepo } from "../repositories";
+import { assertUpdatesAccess, findUpdateGroup } from "./update-group-access";
 
 type RepublishPayload = typeof RepublishBody.Type;
 
@@ -96,6 +96,7 @@ const resolveSignedRepublishOverrides = (payload: RepublishPayload) =>
 
 export const prepareRepublishUpdates = (params: {
   readonly payload: RepublishPayload;
+  readonly projectId: string;
   readonly sourceUpdates: readonly RepublishSourceUpdateWithAssets[];
 }) =>
   Effect.gen(function* () {
@@ -119,13 +120,13 @@ export const prepareRepublishUpdates = (params: {
       );
     }
 
-    return yield* Effect.forEach(
+    const prepared = yield* Effect.forEach(
       params.sourceUpdates,
       ({ update, assets }) =>
         Effect.gen(function* () {
           const override = overridesBySourceId.get(update.id);
           if (override !== undefined) {
-            yield* validateUpdatePublishInput({
+            const id = yield* validateUpdatePublishInput({
               runtimeVersion: update.runtimeVersion,
               assets,
               extra: parseExtraJson(update.extraJson),
@@ -133,6 +134,17 @@ export const prepareRepublishUpdates = (params: {
               manifestBody: override.manifestBody,
               directiveBody: null,
             });
+
+            // The manifest's own id becomes the row id, as on create.
+            const manifestId = yield* requireValue(id, "manifestBody.id");
+            const urlError = launchUrlError({
+              manifestBody: override.manifestBody,
+              projectId: params.projectId,
+              updateId: manifestId,
+            });
+            if (urlError !== undefined) {
+              return yield* fail(urlError);
+            }
 
             // SECURITY GATE: validateUpdatePublishInput only checks SHAPE (JSON +
             // asset/runtime/extra match), NOT the signature. Verify the override's
@@ -148,6 +160,7 @@ export const prepareRepublishUpdates = (params: {
             });
 
             return {
+              id: manifestId,
               runtimeVersion: update.runtimeVersion,
               platform: update.platform,
               message: update.message,
@@ -178,6 +191,21 @@ export const prepareRepublishUpdates = (params: {
         }),
       { concurrency: 1 },
     );
+
+    const reusedIds = Object.entries(
+      countBy(
+        prepared.flatMap((update) => ("id" in update ? [update.id] : [])),
+        (id) => id,
+      ),
+    )
+      .filter(([, count]) => count > 1)
+      .map(([id]) => id);
+    if (reusedIds.length > 0) {
+      return yield* fail(
+        `Each signed manifest needs its own id. Used more than once: ${reusedIds.join(", ")}`,
+      );
+    }
+    return prepared;
   });
 
 export const resolveRepublishSource = ({ payload }: { readonly payload: RepublishPayload }) =>
@@ -187,62 +215,47 @@ export const resolveRepublishSource = ({ payload }: { readonly payload: Republis
       message: "Provide exactly one of sourceUpdateId or sourceGroupId",
     });
 
-    const updateRepo = yield* UpdateRepo;
-    const branchRepo = yield* BranchRepo;
-    const sourceUpdates = payload.sourceUpdateId
-      ? [yield* updateRepo.findById({ id: payload.sourceUpdateId })]
-      : yield* Effect.gen(function* () {
-          const groupId = yield* requireValue(payload.sourceGroupId, "sourceGroupId");
-          const updates = yield* updateRepo.findByGroupId({ groupId });
-          if (updates.length === 0) {
-            return yield* new NotFound({ message: "Update group not found" });
-          }
-          return updates;
-        });
-
-    const sourceBranches = yield* Effect.forEach(
-      sourceUpdates,
-      (update) => branchRepo.findById({ id: update.branchId }),
-      { concurrency: "unbounded" },
-    );
-    const projectIds = uniq(sourceBranches.map((branch) => branch.projectId));
-    if (projectIds.length !== 1) {
-      return yield* fail("All source updates must belong to the same project");
-    }
-    const sourceProjectId = yield* requireValue(projectIds[0], "projectId");
-
-    yield* assertProjectOwnership(sourceProjectId);
+    const { sourceUpdateId } = payload;
+    const sourceUpdates = sourceUpdateId
+      ? [yield* UpdateRepo.use((repo) => repo.findById({ id: sourceUpdateId }))]
+      : yield* findUpdateGroup(yield* requireValue(payload.sourceGroupId, "sourceGroupId"));
 
     // Per-source READ gate: republish copies the source's manifest, signature,
     // cert chain and assets into the destination, so the caller must be allowed
-    // to READ each source at its own environment/channel scope — not merely hold
-    // `update:create` on the destination. Without this, an actor scoped to one
-    // environment could exfiltrate a protected environment's update into a
-    // channel they control. Mirrors the destination gate's channel/branch shape.
-    const channelRepo = yield* ChannelRepo;
-    yield* Effect.forEach(
-      sourceBranches,
-      (branch) =>
-        Effect.gen(function* () {
-          const owningChannel = yield* channelRepo.findByBranchId({ branchId: branch.id });
-          yield* owningChannel
-            ? assertAccess("update", "read", {
-                kind: "update",
-                projectId: sourceProjectId,
-                environment: owningChannel.name,
-                channelId: owningChannel.id,
-              })
-            : assertAccess("update", "read", {
-                kind: "environment",
-                projectId: sourceProjectId,
-                environment: branch.name,
-              });
-        }),
-      { concurrency: "unbounded" },
+    // to READ each source — not merely hold `update:create` on the destination.
+    const sourceBranches = yield* assertUpdatesAccess(
+      sourceUpdates,
+      "read",
+      sourceUpdateId ? "Update" : "Update group",
     );
+
+    // What was reviewed on one branch is what gets promoted: a row that reached
+    // the group from elsewhere, or a second one for the same devices, would be
+    // copied last and win. Publishing refuses such rows; stored ones remain.
+    if (sourceBranches.length > 1) {
+      return yield* fail(
+        "This update group spans several branches, so it cannot be republished as a whole. Republish its updates one at a time.",
+      );
+    }
+    if (
+      uniqBy(sourceUpdates, (update) => `${update.platform} ${update.runtimeVersion}`).length !==
+      sourceUpdates.length
+    ) {
+      return yield* fail(
+        "This update group has several updates for one platform and runtime version, so it cannot be republished as a whole. Republish its updates one at a time.",
+      );
+    }
+    const { projectId: sourceProjectId } = yield* requireValue(sourceBranches[0], "projectId");
 
     if (sourceUpdates.some((update) => update.isRollback)) {
       return yield* fail("Cannot republish a rollback directive");
+    }
+    // A baseline lists only its launch bundle, so a copy would reach devices
+    // without the images and fonts that bundle needs.
+    if (sourceUpdates.some((update) => update.isEmbedded)) {
+      return yield* fail(
+        "Cannot republish an embedded baseline. To return devices to the update inside the app, publish a rollback instead.",
+      );
     }
 
     const sourceUpdatesWithAssets = yield* Effect.forEach(
@@ -255,6 +268,17 @@ export const resolveRepublishSource = ({ payload }: { readonly payload: Republis
       { concurrency: "unbounded" },
     );
 
+    // Deleting an update takes its assets in the same batch. One deleted since it
+    // was read would be promoted without a bundle, and devices would get nothing.
+    const deleted = sourceUpdatesWithAssets.find(
+      ({ assets }) => !assets.some((asset) => asset.isLaunch),
+    );
+    if (deleted !== undefined) {
+      return yield* new NotFound({
+        message: `Source update ${deleted.update.id} was deleted while it was being republished. Nothing was published.`,
+      });
+    }
+
     return {
       projectId: sourceProjectId,
       sourceUpdates: sourceUpdatesWithAssets.toSorted((left, right) =>
@@ -263,6 +287,9 @@ export const resolveRepublishSource = ({ payload }: { readonly payload: Republis
     };
   });
 
+const findBranch = (id: string) => BranchRepo.use((repo) => repo.findById({ id }));
+
+/** The branch a republish writes to, after its publish gate. */
 export const resolveRepublishDestination = (params: {
   readonly payload: RepublishPayload;
   readonly projectId: string;
@@ -273,45 +300,26 @@ export const resolveRepublishDestination = (params: {
       message: "Provide exactly one of destinationBranchId or destinationChannel",
     });
 
-    const branchRepo = yield* BranchRepo;
-    const channelRepo = yield* ChannelRepo;
-
     if (params.payload.destinationBranchId) {
-      const destinationBranch = yield* branchRepo.findById({
-        id: params.payload.destinationBranchId,
-      });
-      if (destinationBranch.projectId !== params.projectId) {
+      const branch = yield* findBranch(params.payload.destinationBranchId);
+      if (branch.projectId !== params.projectId) {
+        yield* assertProjectOwnership(branch.projectId, "Branch");
         return yield* fail("Source and destination must belong to the same project");
       }
+      yield* assertBranchWriteAccess("update", "create", branch);
 
-      // The owning channel for the destination branch (oldest first). Scoped
-      // republish gates on this channel; `null` when the branch has no channel
-      // (a branch-only destination), in which case the org-wide baseline applies.
-      const owningChannel = yield* channelRepo.findByBranchId({ branchId: destinationBranch.id });
-
-      return {
-        branchId: destinationBranch.id,
-        channelId: toDbNull(owningChannel?.id),
-        // Environment segment for the publish gate: the owning channel's name,
-        // or the branch name for a branch-only destination.
-        environmentName: owningChannel?.name ?? destinationBranch.name,
-        auditMetadata: { destinationBranchId: destinationBranch.id },
-      };
+      return { branchId: branch.id, auditMetadata: { destinationBranchId: branch.id } };
     }
 
     const name = yield* requireValue(params.payload.destinationChannel, "destinationChannel");
-    const destinationChannel = yield* channelRepo.findByProjectAndName({
-      projectId: params.projectId,
-      name,
-    });
+    const channel = yield* ChannelRepo.use((repo) =>
+      repo.findByProjectAndName({ projectId: params.projectId, name }),
+    );
+    // Every channel on the branch receives the copy, not only the named one.
+    yield* assertBranchWriteAccess("update", "create", yield* findBranch(channel.branchId));
 
     return {
-      branchId: destinationChannel.branchId,
-      channelId: destinationChannel.id,
-      environmentName: destinationChannel.name,
-      auditMetadata: {
-        destinationBranchId: destinationChannel.branchId,
-        destinationChannel: destinationChannel.name,
-      },
+      branchId: channel.branchId,
+      auditMetadata: { destinationBranchId: channel.branchId, destinationChannel: channel.name },
     };
   });

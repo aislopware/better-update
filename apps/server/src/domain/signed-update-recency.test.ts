@@ -1,6 +1,7 @@
 import {
   directiveCommitTime,
   manifestCreatedAt,
+  nextServedMs,
   publishCreatedAt,
   servedCommitTime,
   servedCreatedAt,
@@ -145,5 +146,39 @@ describe(servedCreatedAt, () => {
         createdAt: "2026-05-09T00:00:00.000Z",
       }),
     ).toBe("2026-05-09T00:00:00.000Z");
+  });
+});
+
+describe(nextServedMs, () => {
+  const nowMs = Date.parse("2026-05-01T00:00:00.000Z");
+  const row = (createdAt: string, manifestBody: string | null = null) => ({
+    manifestBody,
+    directiveBody: null,
+    createdAt,
+  });
+
+  it("is the server clock without a live row, or with an older one", () => {
+    expect(nextServedMs({ nowMs, latest: null })).toBe(nowMs);
+    expect(nextServedMs({ nowMs, latest: row("2026-04-30T23:59:59.999Z") })).toBe(nowMs);
+  });
+
+  it("is just after a live row at or ahead of the server clock", () => {
+    expect(nextServedMs({ nowMs, latest: row("2026-05-01T00:00:00.000Z") })).toBe(nowMs + 1);
+    expect(nextServedMs({ nowMs, latest: row("2026-05-01T01:00:00.000Z") })).toBe(
+      nowMs + 3_600_001,
+    );
+  });
+
+  it("passes both the column and the served value when an old row has them differ", () => {
+    const body = JSON.stringify({ createdAt: "2026-05-01T02:00:00.000Z" });
+    expect(nextServedMs({ nowMs, latest: row("2026-05-01T01:00:00.000Z", body) })).toBe(
+      nowMs + 7_200_001,
+    );
+    expect(
+      nextServedMs({
+        nowMs,
+        latest: row("2026-05-01T01:00:00.000Z", JSON.stringify({ createdAt: "no date" })),
+      }),
+    ).toBe(nowMs + 3_600_001);
   });
 });

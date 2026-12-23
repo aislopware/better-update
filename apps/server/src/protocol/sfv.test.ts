@@ -1,7 +1,6 @@
 import { parseDictionary } from "structured-headers";
 
 import {
-  parseExtraParamsMap,
   parseManifestFiltersJson,
   parseRecentFailedUpdateIds,
   serializeManifestFilters,
@@ -81,33 +80,6 @@ describe(parseRecentFailedUpdateIds, () => {
 
   it("drops inner-list members", () => {
     expect(parseRecentFailedUpdateIds('"a", ("x" "y"), "b"')).toStrictEqual(["a", "b"]);
-  });
-});
-
-describe(parseExtraParamsMap, () => {
-  it("parses a string dictionary into a {key:value} map", () => {
-    expect(parseExtraParamsMap('cohort="beta", channel="prod"')).toStrictEqual({
-      cohort: "beta",
-      channel: "prod",
-    });
-  });
-
-  it("drops non-string item values (integer / decimal / boolean / inner-list)", () => {
-    expect(
-      parseExtraParamsMap('cohort="beta", count=42, ratio=1.5, flag, list=("x" "y")'),
-    ).toStrictEqual({ cohort: "beta" });
-  });
-
-  it("undefined input returns {} (total)", () => {
-    expect(parseExtraParamsMap(undefined)).toStrictEqual({});
-  });
-
-  it("empty string returns {} (total)", () => {
-    expect(parseExtraParamsMap("")).toStrictEqual({});
-  });
-
-  it("malformed SFV (unterminated string) returns {} without throwing", () => {
-    expect(parseExtraParamsMap('cohort="unterminated')).toStrictEqual({});
   });
 });
 

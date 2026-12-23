@@ -116,7 +116,7 @@ const resolvePatch = (params: {
 /**
  * Resolve what to serve for a bundle request: a bsdiff patch when the client
  * supports it and a matching precomputed patch can be read, otherwise the full
- * launch bundle. Returns not-found when the update id is unknown or the
+ * launch bundle. Returns not-found when the update id is unknown in that project or the
  * request's runtime version does not match the update's runtime version.
  */
 export const resolveBundle = (params: {
@@ -129,6 +129,7 @@ export const resolveBundle = (params: {
     const bundleRepo = yield* BundleRepo;
 
     const launchAsset = yield* manifestRepo.findLaunchAssetForUpdate({
+      projectId: params.projectId,
       updateId: params.updateId,
     });
     if (launchAsset === null) {

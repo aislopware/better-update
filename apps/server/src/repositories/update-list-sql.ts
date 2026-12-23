@@ -2,6 +2,8 @@ import { Effect } from "effect";
 
 import type { Expression, Kysely, SqlBool } from "kysely";
 
+import { d1Batch } from "../cloudflare/db";
+import { containsText, isOneOf } from "./d1-helpers";
 import { selectUpdateRow, toUpdate, updateSortColumns } from "./update-row-mapping";
 
 import type { DB } from "../db/schema";
@@ -13,6 +15,7 @@ export interface UpdateListParams {
   readonly branchId?: readonly string[];
   readonly platform?: Platform;
   readonly runtimeVersion?: string;
+  readonly fingerprintHash?: string;
   readonly query?: string;
   // Embedded-baseline rows (is_embedded = 1) are registration records for
   // bsdiff patch bases, not published updates: they are EXCLUDED unless the
@@ -46,7 +49,7 @@ export const queryUpdatesByProject = (db: Kysely<DB>, params: UpdateListParams) 
           eb("updates.is_embedded", "=", params.isEmbedded === true ? 1 : 0),
         ];
         if (params.branchId !== undefined && params.branchId.length > 0) {
-          conditions.push(eb("updates.branch_id", "in", [...params.branchId]));
+          conditions.push(isOneOf(eb.ref("updates.branch_id"), params.branchId));
         }
         if (params.platform !== undefined) {
           conditions.push(eb("updates.platform", "=", params.platform));
@@ -54,15 +57,15 @@ export const queryUpdatesByProject = (db: Kysely<DB>, params: UpdateListParams) 
         if (params.runtimeVersion !== undefined) {
           conditions.push(eb("updates.runtime_version", "=", params.runtimeVersion));
         }
-        // Case-insensitive LIKE substring match on message or git commit
-        // (updates have no FTS table — LIKE is the only search path). Lives in
-        // the shared `filtered` query so count and page always agree.
-        if (params.query !== undefined) {
-          const pattern = `%${params.query.toLowerCase()}%`;
+        if (params.fingerprintHash !== undefined) {
+          conditions.push(eb("updates.fingerprint_hash", "=", params.fingerprintHash));
+        }
+        // Lives in the shared `filtered` query so count and page always agree.
+        if (params.query) {
           conditions.push(
             eb.or([
-              eb(eb.fn<string>("lower", ["updates.message"]), "like", pattern),
-              eb(eb.fn<string>("lower", ["updates.git_commit"]), "like", pattern),
+              containsText(eb.ref("updates.message"), params.query),
+              containsText(eb.ref("updates.git_commit"), params.query),
             ]),
           );
         }
@@ -71,18 +74,21 @@ export const queryUpdatesByProject = (db: Kysely<DB>, params: UpdateListParams) 
 
     const direction = params.order === "asc" ? "asc" : "desc";
 
-    const countRow = yield* Effect.promise(async () =>
-      filtered.select((eb) => eb.fn.countAll<number>().as("count")).executeTakeFirstOrThrow(),
-    );
+    // The page is chosen before its columns are computed: the asset size reads
+    // every asset of an update, and SQLite would add it up for each skipped row.
+    const page = filtered
+      .select("updates.id")
+      .orderBy(updateSortColumns[params.sort], direction)
+      .orderBy("updates.id", direction)
+      .limit(params.limit)
+      .offset(params.offset);
 
-    const rows = yield* Effect.promise(async () =>
-      selectUpdateRow(filtered)
+    const [[countRow], rows] = yield* d1Batch([
+      filtered.select((eb) => eb.fn.countAll<number>().as("count")),
+      selectUpdateRow(db.selectFrom("updates").where("updates.id", "in", page))
         .orderBy(updateSortColumns[params.sort], direction)
-        .orderBy("updates.id", direction)
-        .limit(params.limit)
-        .offset(params.offset)
-        .execute(),
-    );
+        .orderBy("updates.id", direction),
+    ]);
 
-    return { items: rows.map(toUpdate), total: countRow.count };
+    return { items: rows.map(toUpdate), total: countRow?.count ?? 0 };
   });

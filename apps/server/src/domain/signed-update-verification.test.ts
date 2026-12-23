@@ -159,6 +159,32 @@ describe(verifySignedUpdate, () => {
     }),
   );
 
+  it.effect.each([
+    { form: "without its padding", sig: "c2lnbg" },
+    { form: "with a space inside", sig: "c2ln bg==" },
+    { form: "with a space at the end", sig: "c2lnbg== " },
+    { form: "in the URL alphabet", sig: "-_8=" },
+    { form: "cut short", sig: "c2lnb" },
+  ])("rejects a signature whose base64 is $form", ({ sig }) =>
+    Effect.gen(function* () {
+      const error = yield* Effect.flip(
+        verifySignedUpdate({
+          signature: buildExpoSignatureHeader({ sig, keyid: "main" }),
+          certificateChain: CERT_CHAIN,
+          manifestBody: MANIFEST_BODY,
+          directiveBody: null,
+        }).pipe(
+          Effect.provideService(
+            CryptoService,
+            makeCrypto({ rsaPkcs1Sha256Verify: () => Effect.succeed(true) }),
+          ),
+        ),
+      );
+      expect(error._tag).toBe("BadRequest");
+      expect(error.message).toContain("padding");
+    }),
+  );
+
   it.effect("is a no-op when no signature is present (unsigned update)", () =>
     verifySignedUpdate({
       signature: null,

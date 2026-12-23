@@ -2,6 +2,8 @@ import { toOptional } from "@better-update/type-guards";
 
 import type { Kysely, SelectQueryBuilder } from "kysely";
 
+import { PUBLISH_DURING_ROLLOUT_MESSAGE } from "../domain/rollout-refusal";
+
 import type { DB } from "../db/schema";
 import type { Platform, UpdateAssetRefModel, UpdateModel } from "../models";
 
@@ -10,7 +12,7 @@ import type { Platform, UpdateAssetRefModel, UpdateModel } from "../models";
  * for the same (branch, runtime version, platform). Servable queries read
  * `is_embedded = 0` and the one-baseline-per-tuple index covers `= 1`, so a
  * retired baseline is never served as an update and does not block the new
- * one; the reaper may remove it once a newer row shields it.
+ * one; the reaper may remove it once it leaves the patch-base window.
  */
 export const EMBEDDED_RETIRED = 2;
 
@@ -178,6 +180,44 @@ export const buildUpdateInsertStatements = (
 ];
 
 /**
+ * What makes room for a new embedded baseline, to run in the batch that inserts
+ * it. The baseline is the patch base of first launches, so the old one may only
+ * go when the new one is really stored. An earlier registration of the same
+ * `id` is deleted; an OTA update with that id is left alone, and then collides
+ * on the primary key.
+ */
+export const buildBaselineReplaceStatements = (
+  db: Kysely<DB>,
+  params: {
+    readonly id: string;
+    readonly branchId: string;
+    readonly platform: Platform;
+    readonly runtimeVersion: string;
+  },
+) => {
+  const sameBaseline = db
+    .selectFrom("updates")
+    .select("id")
+    .where("id", "=", params.id)
+    .where("branch_id", "=", params.branchId)
+    .where("platform", "=", params.platform)
+    .where("runtime_version", "=", params.runtimeVersion)
+    .where("is_embedded", "<>", 0);
+  return [
+    db.deleteFrom("update_assets").where("update_id", "in", sameBaseline),
+    db.deleteFrom("updates").where("id", "in", sameBaseline),
+    db
+      .updateTable("updates")
+      // Not 0: that would make the old binary's bundle a servable update.
+      .set({ is_embedded: EMBEDDED_RETIRED })
+      .where("branch_id", "=", params.branchId)
+      .where("platform", "=", params.platform)
+      .where("runtime_version", "=", params.runtimeVersion)
+      .where("is_embedded", "=", 1),
+  ];
+};
+
+/**
  * Collapse asset refs to one row per `key`. `update_assets` is keyed by
  * `(update_id, asset_key)`, and Expo names exported assets by content hash, so a
  * metadata entry repeated across the export yields the same basename `key` twice.
@@ -194,15 +234,23 @@ export const dedupeAssetRefsByKey = (
 ];
 
 /**
- * Translate a D1 "UNIQUE constraint failed" defect into a 409 message keyed on
- * the constraint that actually fired. The previous blanket mapping reported
+ * Translate a D1 constraint defect of an update insert into a 409 message keyed
+ * on the constraint that actually fired. The previous blanket mapping reported
  * every uniqueness rejection as "update id already exists", which masked an
  * `update_assets` duplicate-key collision as a (false) id collision and sent a
  * real publish-failure investigation chasing fingerprint/orphan-row theories.
- * Returns `undefined` when the cause is not a uniqueness rejection (the caller
- * re-dies, since that is a genuine defect).
+ * Returns `undefined` when the cause is neither one of those, a foreign key
+ * rejection nor the rollout guard (the caller re-dies: a genuine defect).
  */
-export const describeUniqueConstraintConflict = (cause: string, id: string): string | undefined => {
+export const describeInsertConflict = (cause: string, id: string): string | undefined => {
+  if (cause.includes("NOT NULL constraint failed: updates.rollout_percentage")) {
+    return PUBLISH_DURING_ROLLOUT_MESSAGE;
+  }
+  // The handlers check both references first, but a cleanup or a branch delete
+  // can win the race; D1 does not say which of the two is gone.
+  if (cause.includes("FOREIGN KEY constraint failed")) {
+    return "An asset or the branch of this update was deleted while it was being published. Publish again.";
+  }
   const marker = "UNIQUE constraint failed:";
   if (!cause.includes(marker)) {
     return undefined;

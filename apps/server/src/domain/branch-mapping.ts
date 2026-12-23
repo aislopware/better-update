@@ -3,21 +3,16 @@ import { isRecord } from "@better-update/type-guards";
 import { Effect } from "effect";
 
 import {
-  evaluateNode,
-  isRolloutHashLeaf,
-  isStatementNode,
+  conditionHolds,
+  isRolloutTokenCondition,
   NEVER_MATCH,
-  normalizeLogic,
-  referencesRolloutToken,
-  statementChildren,
+  parseConditions,
 } from "./branch-mapping-node";
 import { CryptoService } from "./crypto-service";
 
 import type {
+  BranchMappingCondition,
   BranchMappingLogic,
-  BranchMappingNode,
-  BranchMappingObject,
-  BranchMappingStatement,
   EvaluationContext,
 } from "./branch-mapping-node";
 import type { CryptoError } from "./crypto-service";
@@ -26,9 +21,8 @@ import type { CryptoError } from "./crypto-service";
 
 interface BranchMappingEntry {
   branchId: string;
-  // Widened from `string` to also accept structured nodes so EAS-shaped JSON
-  // parses; legacy string forms still round-trip via normalizeLogic.
-  branchMappingLogic: BranchMappingLogic;
+  // Read through parseConditions: stored JSON may hold anything.
+  branchMappingLogic: unknown;
 }
 
 interface BranchMapping {
@@ -51,7 +45,7 @@ const parseBranchMapping = (json: string): BranchMapping => {
 // -- Builder functions (management API) ------------------------------------
 
 // 2-decimal operand to match the legacy hash_lt(mappingId, 0.NN) precision.
-const rolloutHashLtNode = (percentage: number): BranchMappingObject => ({
+const rolloutHashLtNode = (percentage: number): BranchMappingCondition => ({
   clientKey: "rolloutToken",
   branchMappingOperator: "hash_lt",
   operand: Number((percentage / 100).toFixed(2)),
@@ -65,7 +59,7 @@ export const buildBranchMapping = (params: {
   runtimeVersion?: string | undefined;
 }): string => {
   const hashNode = rolloutHashLtNode(params.percentage);
-  const firstLogic: BranchMappingNode =
+  const firstLogic: BranchMappingLogic =
     params.runtimeVersion === undefined
       ? hashNode
       : [
@@ -87,42 +81,19 @@ export const buildBranchMapping = (params: {
   return JSON.stringify(mapping);
 };
 
-// Rewrite ONLY the rolloutToken hash node's operand inside a first-entry logic —
-// bare leaf or nested under an `and` (preserving a runtimeVersion constraint).
-// Returns undefined when no rolloutToken hash node is present.
-const withUpdatedHashOperand = (
-  logic: BranchMappingLogic,
-  percentage: number,
-): BranchMappingNode | undefined => {
-  const normalized = normalizeLogic(logic);
-  if (normalized === NEVER_MATCH) {
-    return undefined;
+// Rewrite ONLY the operand of the rolloutToken condition inside a first-entry
+// logic, preserving a runtimeVersion constraint. Logic without that condition
+// becomes a fresh canonical hash_lt leaf.
+const withUpdatedHashOperand = (logic: unknown, percentage: number): BranchMappingLogic => {
+  const conditions = parseConditions(logic);
+  if (conditions === NEVER_MATCH || !conditions.some(isRolloutTokenCondition)) {
+    return rolloutHashLtNode(percentage);
   }
-  const operand = Number((percentage / 100).toFixed(2));
-
-  const updateNode = (node: BranchMappingNode): BranchMappingNode | undefined => {
-    if (node === "true") {
-      return undefined;
-    }
-    if (isStatementNode(node)) {
-      const [head] = node;
-      if (head === "not") {
-        return undefined;
-      }
-      const rewrites = statementChildren(node).map((child) => ({
-        child,
-        updated: updateNode(child),
-      }));
-      if (!rewrites.some((entry) => entry.updated !== undefined)) {
-        return undefined;
-      }
-      const children = rewrites.map((entry) => entry.updated ?? entry.child);
-      return [head, ...children] satisfies BranchMappingStatement;
-    }
-    return isRolloutHashLeaf(node) ? { ...node, operand } : undefined;
-  };
-
-  return updateNode(normalized);
+  const updated = conditions.map((condition) =>
+    isRolloutTokenCondition(condition) ? rolloutHashLtNode(percentage) : condition,
+  );
+  const [only, ...others] = updated;
+  return only !== undefined && others.length === 0 ? only : ["and", ...updated];
 };
 
 export const updateBranchMappingPercentage = (existing: string, percentage: number): string => {
@@ -131,10 +102,7 @@ export const updateBranchMappingPercentage = (existing: string, percentage: numb
   if (!first) {
     return JSON.stringify(mapping);
   }
-  const updatedLogic = withUpdatedHashOperand(first.branchMappingLogic, percentage);
-  // No rolloutToken hash node found (e.g. a bare RTV `==` mapping) — fall back to
-  // a fresh canonical hash_lt leaf to preserve the prior overwrite behavior.
-  const nextLogic: BranchMappingNode = updatedLogic ?? rolloutHashLtNode(percentage);
+  const nextLogic = withUpdatedHashOperand(first.branchMappingLogic, percentage);
   const updated: BranchMapping = {
     ...mapping,
     data: [{ ...first, branchMappingLogic: nextLogic }, ...rest],
@@ -150,22 +118,18 @@ export const extractNewBranchId = (branchMappingJson: string): string | null => 
 
 // -- Reachable branch ids (cache invalidation + reaper liveness) ------------
 
-// SUPERSET tree-walk: an entry's branchId is reachable iff its logic normalizes
-// to a valid node (NOT the never-match sentinel). Every node form ("true", any
-// leaf — INCLUDING hash_lt 0.00, and/or/not statements) counts as reachable;
-// over-counting is safe (under-counting would let the reaper delete a still-
-// routable branch's updates). Un-normalizable logic (unsupported legacy string
-// / invalid node) is excluded — EXCEPT the last entry, which the evaluator
-// always routes to as the unconditional anti-brick fallback (see
-// evaluateBranchMapping below), so it is ALWAYS reachable regardless of whether
-// its logic normalizes. This keeps the two functions in lock-step: every branch
-// the evaluator can return is in this set.
+// SUPERSET of what evaluateBranchMapping can return. Every entry whose logic is
+// understood counts, INCLUDING hash_lt 0.00: over-counting is safe, while
+// under-counting would let the reaper delete a still-routable branch's updates.
+// An entry whose logic is not understood never matches, so it is left out —
+// EXCEPT the last one, which the evaluator routes to unconditionally as the
+// anti-brick fallback.
 export const extractReachableBranchIds = (branchMappingJson: string): readonly string[] => {
   const mapping = parseBranchMapping(branchMappingJson);
   const fallbackBranchId = mapping.data.at(-1)?.branchId;
   const normalizedReachable = mapping.data.reduce<readonly string[]>((branchIds, entry) => {
-    const node = normalizeLogic(entry.branchMappingLogic);
-    return node !== NEVER_MATCH && !branchIds.includes(entry.branchId)
+    const conditions = parseConditions(entry.branchMappingLogic);
+    return conditions !== NEVER_MATCH && !branchIds.includes(entry.branchId)
       ? [...branchIds, entry.branchId]
       : branchIds;
   }, []);
@@ -181,7 +145,6 @@ export const evaluateBranchMapping = (
   ctx: {
     easClientId?: string | undefined;
     runtimeVersion?: string | undefined;
-    extraParams?: Record<string, string> | undefined;
   },
 ): Effect.Effect<string | null, CryptoError, CryptoService> =>
   Effect.gen(function* () {
@@ -192,36 +155,34 @@ export const evaluateBranchMapping = (
     // branchId as an anti-brick fallback (matches the legacy implementation;
     // every first-party builder writes a 'true' last entry, so it is benign in
     // practice). This fallback is UNCONDITIONAL — it applies even if the last
-    // entry's logic is un-normalizable (NEVER_MATCH) — so extractReachableBranchIds
+    // entry's logic is not understood (NEVER_MATCH) — so extractReachableBranchIds
     // ALWAYS includes the last branchId to stay a strict superset of routes.
     const last = mapping.data.at(-1)?.branchId;
     const fallback = last === undefined ? null : last;
 
-    // Normalize once, dropping never-match entries so the rest are typed nodes.
     const entries = mapping.data.flatMap((entry) => {
-      const node = normalizeLogic(entry.branchMappingLogic);
-      return node === NEVER_MATCH ? [] : [{ branchId: entry.branchId, node }];
+      const conditions = parseConditions(entry.branchMappingLogic);
+      return conditions === NEVER_MATCH ? [] : [{ branchId: entry.branchId, conditions }];
     });
 
     // Compute the rolloutToken fraction ONCE — only with an easClientId AND at
-    // least one node referencing rolloutToken.
+    // least one rolloutToken condition.
     const { easClientId } = ctx;
-    const needsRolloutToken =
-      easClientId !== undefined && entries.some((entry) => referencesRolloutToken(entry.node));
-
-    const rolloutToken =
-      easClientId !== undefined && needsRolloutToken
-        ? yield* (yield* CryptoService).sha256Fraction(mapping.salt, easClientId)
-        : undefined;
-
+    const needsRolloutToken = entries.some((entry) =>
+      entry.conditions.some(isRolloutTokenCondition),
+    );
     const evalCtx: EvaluationContext = {
-      rolloutToken,
+      rolloutToken:
+        easClientId !== undefined && needsRolloutToken
+          ? yield* (yield* CryptoService).sha256Fraction(mapping.salt, easClientId)
+          : undefined,
       runtimeVersion: ctx.runtimeVersion,
-      extraParams: ctx.extraParams ?? {},
     };
 
-    // First entry (top-to-bottom) whose node evaluates true.
-    const matched = entries.find((entry) => evaluateNode(entry.node, evalCtx));
+    // First entry (top-to-bottom) whose conditions all hold.
+    const matched = entries.find((entry) =>
+      entry.conditions.every((condition) => conditionHolds(condition, evalCtx)),
+    );
 
     return matched?.branchId ?? fallback;
   });

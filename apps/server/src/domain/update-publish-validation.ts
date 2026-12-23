@@ -1,6 +1,12 @@
-import { manifestShapeError } from "@better-update/expo-protocol";
+import { JsonRecord } from "@better-update/api";
+import {
+  isCanonicalTimestamp,
+  launchBundleUrl,
+  manifestShapeError,
+} from "@better-update/expo-protocol";
+import { safeJsonParse } from "@better-update/safe-json";
 import { isRecord } from "@better-update/type-guards";
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 
 import { BadRequest } from "../errors";
 
@@ -121,6 +127,8 @@ const assertMatchingAssetRefs = (params: {
   return matches ? Effect.void : Effect.fail(fail(`${params.path} must match the request assets`));
 };
 
+const isJsonRecord = Schema.is(JsonRecord);
+
 const assertManifestExtraMatchesRequest = (params: {
   readonly manifest: Record<string, unknown>;
   readonly extra: Record<string, unknown>;
@@ -130,6 +138,10 @@ const assertManifestExtraMatchesRequest = (params: {
       params.manifest["extra"],
       "manifestBody.extra must be an object when request extra is provided",
     );
+    // The request's own `extra` passed the same check in its schema.
+    if (!isJsonRecord(manifestExtra)) {
+      return yield* fail("manifestBody.extra is nested too deeply");
+    }
     const mismatch = Object.entries(params.extra).find(
       ([key, value]) => !valuesEqual(manifestExtra[key], value),
     );
@@ -166,10 +178,14 @@ const assertLaunchAssetSemantics = (
     }
   });
 
+// Devices send ids in lower case and patch keys are lower-cased, while the row id
+// is compared exactly: an upper-case id could never match its own update.
+const LOWERCASE_UUID = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/u;
+
 const assertManifestBodyMatchesRequest = (
   manifestBody: string,
   input: UpdatePublishValidationInput,
-): Effect.Effect<void, BadRequest> =>
+): Effect.Effect<string, BadRequest> =>
   Effect.gen(function* () {
     const manifest = yield* parseJsonBody(manifestBody, "manifestBody").pipe(
       Effect.flatMap((value) => expectRecord(value, "manifestBody must decode to a JSON object")),
@@ -180,7 +196,12 @@ const assertManifestBodyMatchesRequest = (
     if (shapeError !== undefined) {
       return yield* fail(`manifestBody is not a valid Expo manifest: ${shapeError}`);
     }
-    const { runtimeVersion } = manifest;
+    const { id, runtimeVersion } = manifest;
+    if (typeof id !== "string" || !LOWERCASE_UUID.test(id)) {
+      return yield* fail(
+        "manifestBody.id must be a lower-case UUID: it becomes the update's id. Render and sign the manifest again.",
+      );
+    }
     if (runtimeVersion !== input.runtimeVersion) {
       return yield* fail("manifestBody.runtimeVersion must match the request runtimeVersion");
     }
@@ -216,6 +237,7 @@ const assertManifestBodyMatchesRequest = (
     if (input.extra !== undefined) {
       yield* assertManifestExtraMatchesRequest({ manifest, extra: input.extra });
     }
+    return id;
   });
 
 const assertDirectiveBodyMatchesRequest = (
@@ -235,8 +257,10 @@ const assertDirectiveBodyMatchesRequest = (
       "directiveBody.parameters must be an object",
     );
     const { commitTime } = parameters;
-    if (typeof commitTime !== "string" || Number.isNaN(Date.parse(commitTime))) {
-      return yield* fail("directiveBody.parameters.commitTime must be a valid ISO 8601 timestamp");
+    if (!isCanonicalTimestamp(commitTime)) {
+      return yield* fail(
+        "directiveBody.parameters.commitTime must be a UTC timestamp with milliseconds, such as 2026-01-01T00:00:00.000Z. The expo-updates client cannot parse other forms.",
+      );
     }
   });
 
@@ -262,9 +286,14 @@ export const runtimeVersionError = (runtimeVersion: string): string | undefined 
     : undefined;
 };
 
+/**
+ * Check a publish against what devices can load. Succeeds with the id inside the
+ * manifest body, which must become the row id (see `publishedUpdateId`), or
+ * `undefined` when there is no manifest body.
+ */
 export const validateUpdatePublishInput = (
   input: UpdatePublishValidationInput,
-): Effect.Effect<void, BadRequest> =>
+): Effect.Effect<string | undefined, BadRequest> =>
   Effect.gen(function* () {
     const runtimeError = runtimeVersionError(input.runtimeVersion);
     if (runtimeError !== undefined) {
@@ -272,9 +301,10 @@ export const validateUpdatePublishInput = (
     }
     yield* assertLaunchAssetSemantics(input);
 
-    if (input.manifestBody !== null) {
-      yield* assertManifestBodyMatchesRequest(input.manifestBody, input);
-    }
+    const manifestId =
+      input.manifestBody === null
+        ? undefined
+        : yield* assertManifestBodyMatchesRequest(input.manifestBody, input);
 
     if (input.directiveBody !== null) {
       if (!input.isRollback) {
@@ -283,4 +313,56 @@ export const validateUpdatePublishInput = (
 
       yield* assertDirectiveBodyMatchesRequest(input.directiveBody);
     }
+    return manifestId;
   });
+
+/**
+ * The id a create stores its row under, or `undefined` to generate one.
+ *
+ * A manifest body is served byte for byte, so its own id is the one devices
+ * report as running or failed and the one in its bundle URL: any other row id
+ * makes the update undownloadable. A request without an id is normal (older CLIs
+ * omit it for pre-signed files). An embedded baseline is never served and keeps
+ * its pinned id.
+ */
+export const publishedUpdateId = (params: {
+  readonly requestId: string | undefined;
+  readonly manifestId: string | undefined;
+  readonly isEmbedded: boolean;
+}): Effect.Effect<string | undefined, BadRequest> => {
+  const { requestId, manifestId } = params;
+  if (params.isEmbedded || manifestId === undefined) {
+    return Effect.succeed(requestId);
+  }
+  return requestId === undefined || requestId === manifestId
+    ? Effect.succeed(manifestId)
+    : Effect.fail(
+        fail(
+          `The request id (${requestId}) must equal manifestBody.id (${manifestId}), or be omitted`,
+        ),
+      );
+};
+
+/**
+ * Why a signed manifest's launch URL cannot serve this update, or `undefined`.
+ * Only the path is checked: the origin is the server's own public URL, which a
+ * proxy or custom domain may change.
+ */
+export const launchUrlError = (params: {
+  readonly manifestBody: string;
+  readonly projectId: string;
+  readonly updateId: string;
+}): string | undefined => {
+  const manifest = safeJsonParse(params.manifestBody);
+  const launchAsset = isRecord(manifest) ? manifest["launchAsset"] : undefined;
+  const url = isRecord(launchAsset) ? launchAsset["url"] : undefined;
+  const path = launchBundleUrl({
+    serverBaseUrl: "",
+    projectId: params.projectId,
+    updateId: params.updateId,
+    hash: "",
+  });
+  return typeof url === "string" && url.includes(path)
+    ? undefined
+    : `manifestBody.launchAsset.url must point at this project and at the manifest's own id (…${path}<hash>)`;
+};

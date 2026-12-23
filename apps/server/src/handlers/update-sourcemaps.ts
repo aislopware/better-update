@@ -3,6 +3,7 @@ import { Effect, Schema } from "effect";
 import type { CompleteSourcemapBody, ReserveSourcemapBody } from "@better-update/api";
 
 import { logAudit } from "../audit/logger";
+import { assertBranchWriteAccess } from "../auth/branch-access";
 import { CurrentActor } from "../auth/current-actor";
 import { assertProjectOwnership } from "../auth/ownership";
 import { assertAccess } from "../auth/policy";
@@ -12,6 +13,7 @@ import { BadRequest, NotFound } from "../errors";
 import { toApiBadRequestReadEffect } from "../http/to-api-effect";
 import { BranchRepo, DebugArtifactRepo, UpdateRepo } from "../repositories";
 import {
+  completedUpload,
   completionMatchesReservation,
   DOWNLOAD_EXPIRY_SECONDS,
   downloadExpiresAtIso,
@@ -53,8 +55,8 @@ const toApiSourcemap = (model: UpdateSourcemapModel) => ({
 });
 
 /**
- * Resolve update → branch → project and gate the caller. `create` gates at
- * the branch environment (same scope as publishing the update itself);
+ * Resolve update → branch → project and gate the caller. `create` takes what
+ * publishing to the branch takes, the protected channels it serves included;
  * `read` mirrors the other update read endpoints.
  */
 const assertUpdateAccess = (updateId: string, action: "create" | "read") =>
@@ -63,12 +65,14 @@ const assertUpdateAccess = (updateId: string, action: "create" | "read") =>
     const update = yield* updateRepo.findById({ id: updateId });
     const branchRepo = yield* BranchRepo;
     const branch = yield* branchRepo.findById({ id: update.branchId });
-    yield* assertProjectOwnership(branch.projectId);
-    yield* assertAccess("update", action, {
-      kind: "environment",
-      projectId: branch.projectId,
-      environment: branch.name,
-    });
+    yield* assertProjectOwnership(branch.projectId, "Update");
+    yield* action === "create"
+      ? assertBranchWriteAccess("update", action, branch)
+      : assertAccess("update", action, {
+          kind: "environment",
+          projectId: branch.projectId,
+          environment: branch.name,
+        });
     return { update, projectId: branch.projectId };
   });
 
@@ -134,7 +138,10 @@ export const handleCompleteSourcemap = ({
       const reservationId = sourcemapReservationId(params.id);
       const reservationJson = yield* runtime.getReservation({ id: reservationId });
       if (!reservationJson) {
-        return yield* new NotFound({ message: "Sourcemap reservation not found or expired" });
+        const stored = yield* DebugArtifactRepo.use((repo) =>
+          repo.findSourcemapByUpdateId({ updateId: params.id }),
+        );
+        return toApiSourcemap(yield* completedUpload(payload, stored, "Sourcemap reservation"));
       }
       const reservation = yield* parseReservation(
         reservationJson,
@@ -156,14 +163,15 @@ export const handleCompleteSourcemap = ({
         sha256: reservation.sha256,
       });
 
-      yield* runtime.deleteReservation({ id: reservationId });
-
       yield* logAudit({
         action: "update.sourcemap.upload",
         resourceType: "update",
         resourceId: params.id,
         projectId,
       });
+
+      // Last: without the reservation a repeated completion skips the steps above.
+      yield* runtime.deleteReservation({ id: reservationId });
 
       return toApiSourcemap(sourcemap);
     }),

@@ -188,28 +188,16 @@ describe(extractReachableBranchIds, () => {
     ]);
   });
 
-  it("includes branchIds whose logic is a nested and/or/not statement", () => {
+  it("includes a branchId whose logic is an RTV-constrained 'and'", () => {
     const mapping = mappingJson([
       node("branch-and", [
         "and",
         { clientKey: "runtimeVersion", branchMappingOperator: "==", operand: "1.0.0" },
         { clientKey: "rolloutToken", branchMappingOperator: "hash_lt", operand: 0.5 },
       ]),
-      node("branch-or", [
-        "or",
-        { clientKey: "cohort", branchMappingOperator: "==", operand: "beta" },
-        { clientKey: "cohort", branchMappingOperator: "==", operand: "alpha" },
-      ]),
-      node("branch-not", [
-        "not",
-        { clientKey: "runtimeVersion", branchMappingOperator: "==", operand: "9.9.9" },
-      ]),
+      node("branch-last", "true"),
     ]);
-    expect(extractReachableBranchIds(mapping)).toStrictEqual([
-      "branch-and",
-      "branch-or",
-      "branch-not",
-    ]);
+    expect(extractReachableBranchIds(mapping)).toStrictEqual(["branch-and", "branch-last"]);
   });
 
   it("excludes a structurally invalid NON-last node entry", () => {
@@ -351,45 +339,27 @@ describe(evaluateBranchMapping, () => {
 
   // -- rolloutToken hash leaf truth table -----------------------------------
 
-  it.effect("rolloutToken hash_lt / hash_lte / hash_gt / hash_gte vs known fraction", () =>
+  it.effect("rolloutToken hash_lt vs known fraction", () =>
     Effect.gen(function* () {
       const testSalt = "known-salt";
       const clientId = "known-client";
       const fraction = yield* sha256Fraction(testSalt, clientId);
-      const above = Math.min(fraction + 0.01, 1);
-      const below = Math.max(fraction - 0.01, 0);
 
-      const leaf = (operator: string, operand: number) =>
+      const leaf = (operand: number) =>
         mappingJson(
           [
-            node("hit", { clientKey: "rolloutToken", branchMappingOperator: operator, operand }),
+            node("hit", { clientKey: "rolloutToken", branchMappingOperator: "hash_lt", operand }),
             node("miss", "true"),
           ],
           testSalt,
         );
 
-      // hash_lt: fraction < operand
-      expect(yield* evaluateBranchMapping(leaf("hash_lt", above), { easClientId: clientId })).toBe(
-        "hit",
-      );
-      expect(yield* evaluateBranchMapping(leaf("hash_lt", below), { easClientId: clientId })).toBe(
-        "miss",
-      );
-      // hash_lte at exactly fraction
-      expect(
-        yield* evaluateBranchMapping(leaf("hash_lte", fraction), { easClientId: clientId }),
-      ).toBe("hit");
-      // hash_gt: fraction > operand
-      expect(yield* evaluateBranchMapping(leaf("hash_gt", below), { easClientId: clientId })).toBe(
-        "hit",
-      );
-      expect(yield* evaluateBranchMapping(leaf("hash_gt", above), { easClientId: clientId })).toBe(
-        "miss",
-      );
-      // hash_gte at exactly fraction
-      expect(
-        yield* evaluateBranchMapping(leaf("hash_gte", fraction), { easClientId: clientId }),
-      ).toBe("hit");
+      const above = leaf(Math.min(fraction + 0.01, 1));
+      expect(yield* evaluateBranchMapping(above, { easClientId: clientId })).toBe("hit");
+      // Strictly below: a bucket equal to the operand is out.
+      expect(yield* evaluateBranchMapping(leaf(fraction), { easClientId: clientId })).toBe("miss");
+      const below = leaf(Math.max(fraction - 0.01, 0));
+      expect(yield* evaluateBranchMapping(below, { easClientId: clientId })).toBe("miss");
     }).pipe(withCrypto),
   );
 
@@ -409,7 +379,7 @@ describe(evaluateBranchMapping, () => {
 
   // -- runtimeVersion leaf --------------------------------------------------
 
-  it.effect("runtimeVersion == / != / in", () =>
+  it.effect("runtimeVersion ==", () =>
     Effect.gen(function* () {
       const eq = mappingJson([
         node("hit", { clientKey: "runtimeVersion", branchMappingOperator: "==", operand: "1.0.0" }),
@@ -417,72 +387,11 @@ describe(evaluateBranchMapping, () => {
       ]);
       expect(yield* evaluateBranchMapping(eq, { runtimeVersion: "1.0.0" })).toBe("hit");
       expect(yield* evaluateBranchMapping(eq, { runtimeVersion: "2.0.0" })).toBe("miss");
-
-      const ne = mappingJson([
-        node("hit", { clientKey: "runtimeVersion", branchMappingOperator: "!=", operand: "1.0.0" }),
-        node("miss", "true"),
-      ]);
-      expect(yield* evaluateBranchMapping(ne, { runtimeVersion: "2.0.0" })).toBe("hit");
-      expect(yield* evaluateBranchMapping(ne, { runtimeVersion: "1.0.0" })).toBe("miss");
-
-      const inList = mappingJson([
-        node("hit", {
-          clientKey: "runtimeVersion",
-          branchMappingOperator: "in",
-          operand: ["1.0.0", "1.1.0"],
-        }),
-        node("miss", "true"),
-      ]);
-      expect(yield* evaluateBranchMapping(inList, { runtimeVersion: "1.1.0" })).toBe("hit");
-      expect(yield* evaluateBranchMapping(inList, { runtimeVersion: "3.0.0" })).toBe("miss");
+      expect(yield* evaluateBranchMapping(eq, {})).toBe("miss");
     }).pipe(withCrypto),
   );
 
-  // -- extra-param leaf -----------------------------------------------------
-
-  it.effect("extra-param == / != / in / regex", () =>
-    Effect.gen(function* () {
-      const eq = mappingJson([
-        node("hit", { clientKey: "cohort", branchMappingOperator: "==", operand: "beta" }),
-        node("miss", "true"),
-      ]);
-      expect(yield* evaluateBranchMapping(eq, { extraParams: { cohort: "beta" } })).toBe("hit");
-      expect(yield* evaluateBranchMapping(eq, { extraParams: { cohort: "ga" } })).toBe("miss");
-      // missing key -> == against undefined never matches
-      expect(yield* evaluateBranchMapping(eq, { extraParams: {} })).toBe("miss");
-
-      const ne = mappingJson([
-        node("hit", { clientKey: "cohort", branchMappingOperator: "!=", operand: "beta" }),
-        node("miss", "true"),
-      ]);
-      // missing key -> != true
-      expect(yield* evaluateBranchMapping(ne, { extraParams: {} })).toBe("hit");
-
-      const inList = mappingJson([
-        node("hit", {
-          clientKey: "cohort",
-          branchMappingOperator: "in",
-          operand: ["beta", "alpha"],
-        }),
-        node("miss", "true"),
-      ]);
-      expect(yield* evaluateBranchMapping(inList, { extraParams: { cohort: "alpha" } })).toBe(
-        "hit",
-      );
-      expect(yield* evaluateBranchMapping(inList, { extraParams: {} })).toBe("miss");
-
-      const re = mappingJson([
-        node("hit", { clientKey: "cohort", branchMappingOperator: "regex", operand: "^be.a$" }),
-        node("miss", "true"),
-      ]);
-      expect(yield* evaluateBranchMapping(re, { extraParams: { cohort: "beta" } })).toBe("hit");
-      expect(yield* evaluateBranchMapping(re, { extraParams: { cohort: "gamma" } })).toBe("miss");
-      // regex against a missing key -> false
-      expect(yield* evaluateBranchMapping(re, { extraParams: {} })).toBe("miss");
-    }).pipe(withCrypto),
-  );
-
-  // -- boolean composition --------------------------------------------------
+  // -- composition ----------------------------------------------------------
 
   it.effect("['and', rtv==X, hash_lt 1] — 4-cell rtv x in-bucket truth table", () =>
     Effect.gen(function* () {
@@ -510,76 +419,44 @@ describe(evaluateBranchMapping, () => {
     }).pipe(withCrypto),
   );
 
-  it.effect("['or', a, b] matches when either child is true", () =>
+  it.effect("'and' does not depend on the order of its conditions", () =>
     Effect.gen(function* () {
-      const mapping = mappingJson([
-        node("hit", [
-          "or",
-          { clientKey: "cohort", branchMappingOperator: "==", operand: "beta" },
-          { clientKey: "runtimeVersion", branchMappingOperator: "==", operand: "1.0.0" },
-        ]),
-        node("miss", "true"),
-      ]);
-      expect(
-        yield* evaluateBranchMapping(mapping, { runtimeVersion: "1.0.0", extraParams: {} }),
-      ).toBe("hit");
-      expect(yield* evaluateBranchMapping(mapping, { extraParams: { cohort: "beta" } })).toBe(
-        "hit",
+      const mapping = mappingJson(
+        [
+          node("hit", [
+            "and",
+            { clientKey: "rolloutToken", branchMappingOperator: "hash_lt", operand: 1 },
+            { clientKey: "runtimeVersion", branchMappingOperator: "==", operand: "1.0.0" },
+          ]),
+          node("miss", "true"),
+        ],
+        salt,
       );
       expect(
-        yield* evaluateBranchMapping(mapping, { runtimeVersion: "9.9.9", extraParams: {} }),
-      ).toBe("miss");
-    }).pipe(withCrypto),
-  );
-
-  it.effect("['not', n] negation", () =>
-    Effect.gen(function* () {
-      const mapping = mappingJson([
-        node("hit", [
-          "not",
-          { clientKey: "runtimeVersion", branchMappingOperator: "==", operand: "1.0.0" },
-        ]),
-        node("miss", "true"),
-      ]);
-      expect(yield* evaluateBranchMapping(mapping, { runtimeVersion: "2.0.0" })).toBe("hit");
-      expect(yield* evaluateBranchMapping(mapping, { runtimeVersion: "1.0.0" })).toBe("miss");
-    }).pipe(withCrypto),
-  );
-
-  it.effect("nested ['and', ['or',...], ['not',...]] sanity", () =>
-    Effect.gen(function* () {
-      const mapping = mappingJson([
-        node("hit", [
-          "and",
-          [
-            "or",
-            { clientKey: "cohort", branchMappingOperator: "==", operand: "beta" },
-            { clientKey: "cohort", branchMappingOperator: "==", operand: "alpha" },
-          ],
-          ["not", { clientKey: "runtimeVersion", branchMappingOperator: "==", operand: "9.9.9" }],
-        ]),
-        node("miss", "true"),
-      ]);
-      expect(
-        yield* evaluateBranchMapping(mapping, {
-          runtimeVersion: "1.0.0",
-          extraParams: { cohort: "alpha" },
-        }),
+        yield* evaluateBranchMapping(mapping, { easClientId: "c", runtimeVersion: "1.0.0" }),
       ).toBe("hit");
-      // fails the 'or' -> miss
       expect(
-        yield* evaluateBranchMapping(mapping, {
-          runtimeVersion: "1.0.0",
-          extraParams: { cohort: "ga" },
-        }),
+        yield* evaluateBranchMapping(mapping, { easClientId: "c", runtimeVersion: "2.0.0" }),
       ).toBe("miss");
-      // fails the 'not' -> miss
-      expect(
-        yield* evaluateBranchMapping(mapping, {
-          runtimeVersion: "9.9.9",
-          extraParams: { cohort: "alpha" },
-        }),
-      ).toBe("miss");
+    }).pipe(withCrypto),
+  );
+
+  // Nothing writes these. They must neither match nor count as reachable, and
+  // an `and` with no conditions must not turn into a match for every device.
+  it.effect.each([
+    ["regex", { clientKey: "cohort", branchMappingOperator: "regex", operand: "(a|aa){24}c" }],
+    ["!=", { clientKey: "runtimeVersion", branchMappingOperator: "!=", operand: "9.9.9" }],
+    ["hash_gte", { clientKey: "rolloutToken", branchMappingOperator: "hash_gte", operand: 0 }],
+    ["or", ["or", { clientKey: "runtimeVersion", branchMappingOperator: "==", operand: "1.0.0" }]],
+    ["not", ["not", { clientKey: "runtimeVersion", branchMappingOperator: "==", operand: "9" }]],
+    ["empty and", ["and"]],
+    ["nested and", ["and", ["and"]]],
+  ])("an entry with unsupported logic (%s) never matches", ([, logic]) =>
+    Effect.gen(function* () {
+      const mapping = mappingJson([node("unsupported", logic), node("fallback", "true")], salt);
+      const ctx = { easClientId: "any-client", runtimeVersion: "1.0.0" };
+      expect(yield* evaluateBranchMapping(mapping, ctx)).toBe("fallback");
+      expect(extractReachableBranchIds(mapping)).toStrictEqual(["fallback"]);
     }).pipe(withCrypto),
   );
 
@@ -604,87 +481,6 @@ describe(evaluateBranchMapping, () => {
         expect(yield* evaluateBranchMapping(mapping, ctxA)).toBe(newBranchId);
         expect(yield* evaluateBranchMapping(mapping, ctxB)).toBe(oldBranchId);
       }).pipe(withCrypto),
-  );
-
-  // -- ReDoS operand rejection ----------------------------------------------
-
-  it.effect("over-length regex operand -> leaf evaluates false", () =>
-    Effect.gen(function* () {
-      const longPattern = "a".repeat(300);
-      const mapping = mappingJson([
-        node("hit", { clientKey: "cohort", branchMappingOperator: "regex", operand: longPattern }),
-        node("miss", "true"),
-      ]);
-      const result = yield* evaluateBranchMapping(mapping, {
-        extraParams: { cohort: "a".repeat(300) },
-      });
-      expect(result).toBe("miss");
-    }).pipe(withCrypto),
-  );
-
-  it.effect("catastrophic-backtracking pattern is bounded (returns, never hangs)", () =>
-    Effect.gen(function* () {
-      const mapping = mappingJson([
-        node("hit", { clientKey: "cohort", branchMappingOperator: "regex", operand: "(a+)+$" }),
-        node("miss", "true"),
-      ]);
-      // A non-matching adversarial input would backtrack catastrophically on an
-      // unbounded engine; here the input is length-bounded so it returns promptly.
-      const result = yield* evaluateBranchMapping(mapping, {
-        extraParams: { cohort: `${"a".repeat(40)}!` },
-      });
-      // It still produces a deterministic boolean result (a definite no-match here).
-      expect(result).toBe("miss");
-    }).pipe(withCrypto),
-  );
-
-  // Alternation-overlap backtracking is just as catastrophic as the nested
-  // quantifier shape and a far more common form: `(a|a|a)*c` against ~22 'a'
-  // chars pins a JS isolate for ~112s. The static-shape heuristic must reject
-  // these promptly (degrade to no-match == "miss"), not let them run.
-  it.effect(
-    "alternation-under-quantifier ReDoS patterns are rejected (route to miss promptly)",
-    () =>
-      Effect.gen(function* () {
-        const adversarial = ["(a|a)*", "(a|ab)*", "(a|a|a)*c", "(.|.)*x", "((a+))+"];
-        const results = yield* Effect.all(
-          adversarial.map((operand) =>
-            evaluateBranchMapping(
-              mappingJson([
-                node("hit", { clientKey: "cohort", branchMappingOperator: "regex", operand }),
-                node("miss", "true"),
-              ]),
-              // An input that would trigger catastrophic backtracking on an
-              // unbounded engine — must return promptly because the pattern is
-              // rejected before RegExp.test ever runs.
-              { extraParams: { cohort: "a".repeat(30) } },
-            ),
-          ),
-        );
-        results.forEach((result) => expect(result).toBe("miss"));
-      }).pipe(withCrypto),
-  );
-
-  it.effect("invalid regex string -> false (no throw)", () =>
-    Effect.gen(function* () {
-      const mapping = mappingJson([
-        node("hit", { clientKey: "cohort", branchMappingOperator: "regex", operand: "(" }),
-        node("miss", "true"),
-      ]);
-      const result = yield* evaluateBranchMapping(mapping, { extraParams: { cohort: "x" } });
-      expect(result).toBe("miss");
-    }).pipe(withCrypto),
-  );
-
-  it.effect("benign regex still matches / non-matches correctly", () =>
-    Effect.gen(function* () {
-      const mapping = mappingJson([
-        node("hit", { clientKey: "cohort", branchMappingOperator: "regex", operand: "^v[0-9]+$" }),
-        node("miss", "true"),
-      ]);
-      expect(yield* evaluateBranchMapping(mapping, { extraParams: { cohort: "v42" } })).toBe("hit");
-      expect(yield* evaluateBranchMapping(mapping, { extraParams: { cohort: "x" } })).toBe("miss");
-    }).pipe(withCrypto),
   );
 
   // -- mixed legacy-string + object-node table routes correctly -------------

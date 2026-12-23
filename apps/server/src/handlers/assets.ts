@@ -8,15 +8,21 @@ import { assertProjectOwnership } from "../auth/ownership";
 import { assertAccess, assertAccessAny } from "../auth/policy";
 import { AssetStorage } from "../cloudflare/asset-storage";
 import { createDirectUploadHeaders } from "../cloudflare/signed-url";
+import { matchesAssetHash } from "../domain/asset-hash";
 import { BadRequest, NotFound } from "../errors";
 import { toApiBadRequestReadEffect } from "../http/to-api-effect";
 import { toApiPatchUploadResult } from "../http/to-api-patch";
 import { isValidPatchKey, patchR2Key } from "../protocol/patch-negotiation";
 import { AssetRepo } from "../repositories/assets";
 
+import type { AssetModel } from "../models";
+
 const UPLOAD_EXPIRY_SECONDS = 7200;
 
 const ASSET_CACHE_CONTROL = "public, max-age=31536000, immutable";
+
+/** How many affected updates a repair names: enough to act on, within one log line. */
+const REPAIR_LOGGED_UPDATES = 100;
 
 const PATCH_CONTENT_TYPE = "application/octet-stream";
 
@@ -24,77 +30,90 @@ const fail = (message: string) => new BadRequest({ message });
 
 const assetR2Key = (params: { readonly hash: string }) => `assets/${params.hash}`;
 
-const sha256Base64UrlToBase64 = (hash: string) =>
-  Effect.try({
-    try: () => toBase64(fromBase64Url(hash)),
-    catch: () => fail("Invalid base64url SHA-256 checksum"),
-  });
-
 const sha256Base64ToBase64Url = (hash: string) =>
   Effect.try({
     try: () => toBase64Url(fromBase64(hash)),
     catch: () => fail("Invalid base64 SHA-256 checksum"),
   });
 
-const assertConsistentRequestedAssets = (params: {
-  readonly assets: readonly {
-    readonly hash: string;
-    readonly contentType: string;
-    readonly fileExt: string;
-    readonly contentChecksum?: string | undefined;
-  }[];
-}) => {
-  const seen = new Map<string, { contentType: string; fileExt: string }>();
-  const conflictingHash = params.assets.reduce<string | null>((current, asset) => {
-    if (current !== null) {
-      return current;
-    }
+interface RequestedAsset {
+  readonly hash: string;
+  readonly contentType: string;
+  readonly fileExt: string;
+  readonly contentChecksum?: string | undefined;
+}
 
-    const existing = seen.get(asset.hash);
-    if (existing === undefined) {
-      seen.set(asset.hash, { contentType: asset.contentType, fileExt: asset.fileExt });
-      return null;
-    }
+/**
+ * Refuse a request unless every hash is derived from the content it declares.
+ * The hash covers the content type, so this also refuses one hash sent with two
+ * content types. It does not cover `fileExt`: two publishers may use different
+ * extensions for the same bytes, and the first one registered is kept.
+ */
+const verifyRequestedAssets = (assets: readonly RequestedAsset[]) =>
+  Effect.forEach(
+    assets,
+    (asset) =>
+      Effect.gen(function* () {
+        const { contentChecksum } = asset;
+        if (contentChecksum === undefined) {
+          return yield* fail("contentChecksum is required. Upgrade the CLI.");
+        }
+        const verified = { ...asset, contentChecksum };
+        if (!(yield* matchesAssetHash(verified).pipe(Effect.orDie))) {
+          return yield* fail(
+            `Asset ${asset.hash} does not match its contentType and contentChecksum`,
+          );
+        }
+        return verified;
+      }),
+    { concurrency: "unbounded" },
+  );
 
-    return existing.contentType !== asset.contentType || existing.fileExt !== asset.fileExt
-      ? asset.hash
-      : null;
-  }, null);
-
-  return conflictingHash === null
-    ? Effect.void
-    : Effect.fail(
-        fail(`Asset ${conflictingHash} was provided multiple times with conflicting metadata`),
-      );
-};
-
-const assertStoredMetadataMatches = (params: {
-  readonly requestedAssets: readonly {
-    readonly hash: string;
-    readonly contentType: string;
-    readonly fileExt: string;
-    readonly contentChecksum?: string | undefined;
-  }[];
-  readonly existingAssets: readonly {
-    readonly hash: string;
-    readonly contentType: string;
-    readonly fileExt: string;
-  }[];
+/**
+ * Overwrite the stored rows whose hash does not match their own content, and
+ * return their hashes. The request passed `verifyRequestedAssets`, which proves
+ * that such a row is the wrong one. Refusing instead would lock the honest
+ * publisher out for good.
+ */
+const repairMismatchedRows = (params: {
+  readonly requested: readonly (RequestedAsset & { readonly contentChecksum: string })[];
+  readonly stored: readonly AssetModel[];
 }) =>
   Effect.gen(function* () {
-    const existingByHash = new Map(params.existingAssets.map((asset) => [asset.hash, asset]));
-
-    const mismatch = params.requestedAssets.find((asset) => {
-      const existing = existingByHash.get(asset.hash);
-      return (
-        existing !== undefined &&
-        (existing.contentType !== asset.contentType || existing.fileExt !== asset.fileExt)
-      );
-    });
-
-    if (mismatch) {
-      return yield* fail(`Asset ${mismatch.hash} is already registered with different metadata`);
-    }
+    const repo = yield* AssetRepo;
+    const requestedByHash = new Map(params.requested.map((asset) => [asset.hash, asset]));
+    const repaired = yield* Effect.forEach(
+      params.stored,
+      (row) =>
+        Effect.gen(function* () {
+          const asset = requestedByHash.get(row.hash);
+          if (asset === undefined || (yield* matchesAssetHash(row).pipe(Effect.orDie))) {
+            return [];
+          }
+          const updateIds = yield* repo.findUpdateIdsByHash({
+            hash: row.hash,
+            limit: REPAIR_LOGGED_UPDATES,
+          });
+          yield* Effect.logError("Stored asset did not match its hash; replaced it", {
+            hash: row.hash,
+            storedChecksum: row.contentChecksum,
+            storedContentType: row.contentType,
+            storedByteSize: row.byteSize,
+            verifiedChecksum: asset.contentChecksum,
+            updateIds,
+          });
+          yield* repo.replaceMismatched({
+            hash: row.hash,
+            contentType: asset.contentType,
+            fileExt: asset.fileExt,
+            contentChecksum: asset.contentChecksum,
+            replaced: { contentType: row.contentType, contentChecksum: row.contentChecksum },
+          });
+          return [row.hash];
+        }),
+      { concurrency: 1 },
+    );
+    return new Set(repaired.flat());
   });
 
 const toApiAsset = (asset: {
@@ -118,39 +137,34 @@ const handleUpload = ({
 }: {
   readonly payload: {
     readonly projectId: string;
-    readonly assets: readonly {
-      readonly hash: string;
-      readonly contentType: string;
-      readonly fileExt: string;
-      readonly contentChecksum?: string | undefined;
-    }[];
+    readonly assets: readonly RequestedAsset[];
   };
 }) =>
   toApiBadRequestReadEffect(
     Effect.gen(function* () {
       yield* assertProjectOwnership(payload.projectId);
       yield* assertAccess("update", "create", { kind: "project", projectId: payload.projectId });
-      yield* assertConsistentRequestedAssets({ assets: payload.assets });
+      const requestedAssets = yield* verifyRequestedAssets(payload.assets);
 
       const repo = yield* AssetRepo;
       const storage = yield* AssetStorage;
 
-      const hashes = payload.assets.map((asset) => asset.hash);
+      const hashes = requestedAssets.map((asset) => asset.hash);
       const existingAssets = yield* repo.findByHashes({ hashes });
       const existingByHash = new Map(existingAssets.map((asset) => [asset.hash, asset]));
-      yield* assertStoredMetadataMatches({
-        requestedAssets: payload.assets,
-        existingAssets,
+      const repairedHashes = yield* repairMismatchedRows({
+        requested: requestedAssets,
+        stored: existingAssets,
       });
 
-      const uploadableAssets = payload.assets.filter((asset) => {
+      const uploadableAssets = requestedAssets.filter((asset) => {
         const existing = existingByHash.get(asset.hash);
-        return existing === undefined || existing.byteSize === 0;
+        return existing === undefined || existing.byteSize === 0 || repairedHashes.has(asset.hash);
       });
       const newAssets = uploadableAssets.filter((asset) => !existingByHash.has(asset.hash));
       const uploadableHashes = new Set(uploadableAssets.map((asset) => asset.hash));
       const deduplicatedRequestedHashes = uniq(
-        payload.assets
+        requestedAssets
           .filter((asset) => !uploadableHashes.has(asset.hash))
           .map((asset) => asset.hash),
       );
@@ -163,7 +177,7 @@ const handleUpload = ({
             fileExt: asset.fileExt,
             byteSize: 0,
             r2Key: assetR2Key(asset),
-            contentChecksum: asset.contentChecksum ?? asset.hash,
+            contentChecksum: asset.contentChecksum,
           })),
         });
       }
@@ -172,10 +186,9 @@ const handleUpload = ({
         uploadableAssets,
         (asset) =>
           Effect.gen(function* () {
-            // Use contentChecksum (raw file hash) for R2 verification.
-            // Fall back to hash for backward compat with old CLIs (where hash IS the content hash).
-            const rawChecksum = asset.contentChecksum ?? asset.hash;
-            const checksumSha256Base64 = yield* sha256Base64UrlToBase64(rawChecksum);
+            // R2 checks the uploaded bytes against the file's own checksum, not
+            // the derived hash.
+            const checksumSha256Base64 = toBase64(fromBase64Url(asset.contentChecksum));
             const uploadUrl = yield* storage.createUploadUrl({
               key: assetR2Key(asset),
               contentType: asset.contentType,
@@ -282,6 +295,12 @@ const handleFinalize = ({ params }: { readonly params: { readonly hash: string }
         return toApiAsset(asset);
       }
 
+      // A row registered before uploads were verified may promise content that is
+      // not what its hash names. Registering it again repairs the row.
+      if (!(yield* matchesAssetHash(asset).pipe(Effect.orDie))) {
+        return yield* fail("Register this asset again with a current CLI.");
+      }
+
       const stored = yield* storage.headObject({ key: asset.r2Key });
       if (!stored) {
         return yield* new NotFound({ message: "Asset not uploaded to R2" });
@@ -293,11 +312,8 @@ const handleFinalize = ({ params }: { readonly params: { readonly hash: string }
         });
       }
 
-      // Compare R2's stored checksum against contentChecksum (raw file hash).
-      // For old assets (pre-namespaced), contentChecksum equals hash — still correct.
-      const expectedChecksum = asset.contentChecksum || asset.hash;
       const storedChecksum = yield* sha256Base64ToBase64Url(stored.checksumSha256Base64);
-      if (storedChecksum !== expectedChecksum) {
+      if (storedChecksum !== asset.contentChecksum) {
         return yield* new BadRequest({
           message: `Asset ${asset.hash} checksum does not match uploaded bytes`,
         });

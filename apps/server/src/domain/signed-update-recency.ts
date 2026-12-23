@@ -21,10 +21,12 @@ import { isRecord } from "@better-update/type-guards";
 // their `createdAt` FROM the DB value, so they agree by construction. With the
 // invariant, the server's `ORDER BY created_at DESC` resolution picks exactly the
 // row the device considers newest — server-newest == device-newest for ALL rows,
-// regardless of which clock stamped them. `clockSkewConflict` then only has to
-// reject a precomputed publish whose commitTime is not strictly newer than the
-// row the server currently serves — a clear publish-time error instead of a
-// silently never-served update.
+// regardless of which clock stamped them.
+//
+// A new row must then be strictly newer than the row the server currently serves,
+// or no device ever gets it. The server chooses the stamp of an unsigned row, so
+// `nextServedMs` puts it after the live row. It cannot re-stamp signed bytes, so a
+// precomputed publish that is not newer is refused (application/clock-skew-guard).
 //
 // `domain/` stays pure: total, sync, no I/O.
 
@@ -84,3 +86,28 @@ export const servedCreatedAt = (row: {
   readonly directiveBody: string | null;
   readonly createdAt: string;
 }): string => servedCommitTime(row) ?? row.createdAt;
+
+/**
+ * The earliest time, in ms, at which a new unsigned row becomes the one devices
+ * receive: the server clock, or just after the live row when that row is stamped
+ * ahead of it (a rollback or signed update from a machine with a fast clock).
+ */
+export const nextServedMs = (params: {
+  readonly nowMs: number;
+  readonly latest: {
+    readonly manifestBody: string | null;
+    readonly directiveBody: string | null;
+    readonly createdAt: string;
+  } | null;
+}): number => {
+  if (params.latest === null) {
+    return params.nowMs;
+  }
+  // Rows older than the invariant can differ between the two: D1 orders by the
+  // column, the device by the served value. A column that is not a canonical date
+  // does not sort by time at all: application/clock-skew-guard refuses those.
+  const live = [params.latest.createdAt, servedCreatedAt(params.latest)]
+    .map((value) => Date.parse(value) + 1)
+    .filter((ms) => !Number.isNaN(ms));
+  return Math.max(params.nowMs, ...live);
+};

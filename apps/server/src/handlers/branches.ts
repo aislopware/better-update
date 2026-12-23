@@ -2,7 +2,9 @@ import { Effect } from "effect";
 import { HttpApiBuilder } from "effect/http-api";
 
 import { ManagementApi } from "../api";
+import { deleteSourcemapObjects } from "../application/update-storage";
 import { logAudit } from "../audit/logger";
+import { assertBranchWriteAccess } from "../auth/branch-access";
 import { assertProjectOwnership } from "../auth/ownership";
 import { assertAccess } from "../auth/policy";
 import { PURGE_REPEAT_AFTER_MS, WorkersCache } from "../cloudflare/workers-cache";
@@ -39,9 +41,9 @@ export const BranchesGroupLive = HttpApiBuilder.group(ManagementApi, "branches",
       toApiCrudEffect(
         Effect.gen(function* () {
           yield* assertProjectOwnership(payload.projectId);
-          yield* assertAccess("branch", "create", {
-            kind: "project",
+          yield* assertBranchWriteAccess("branch", "create", {
             projectId: payload.projectId,
+            name: payload.name,
           });
           const repo = yield* BranchRepo;
           const projectRepo = yield* ProjectRepo;
@@ -80,6 +82,7 @@ export const BranchesGroupLive = HttpApiBuilder.group(ManagementApi, "branches",
       toApiCrudEffect(
         Effect.gen(function* () {
           yield* assertProjectOwnership(query.projectId);
+          yield* assertAccess("branch", "read", { kind: "project", projectId: query.projectId });
           const repo = yield* BranchRepo;
           const { page, limit, offset } = parsePagination(query);
           const { sort, order } = parseBranchSort(query.sort);
@@ -93,17 +96,7 @@ export const BranchesGroupLive = HttpApiBuilder.group(ManagementApi, "branches",
             offset,
           });
 
-          // Roles are project-wide (GITLAB-RBAC-SPEC §1): the branch:read gate
-          // above already admitted the caller to the whole project, so every
-          // branch is visible — no per-environment filtering.
-          const visible = items;
-
-          return {
-            items: visible.map(toApiBranch),
-            total,
-            page,
-            limit,
-          };
+          return { items: items.map(toApiBranch), total, page, limit };
         }),
       ),
     )
@@ -111,8 +104,8 @@ export const BranchesGroupLive = HttpApiBuilder.group(ManagementApi, "branches",
       toApiCrudEffect(
         Effect.gen(function* () {
           const repo = yield* BranchRepo;
-          const branch = yield* repo.findById({ id: params.id });
-          yield* assertProjectOwnership(branch.projectId);
+          const branch = yield* repo.findByIdWithStats({ id: params.id });
+          yield* assertProjectOwnership(branch.projectId, "Branch");
           yield* assertAccess("branch", "read", {
             kind: "environment",
             projectId: branch.projectId,
@@ -126,12 +119,15 @@ export const BranchesGroupLive = HttpApiBuilder.group(ManagementApi, "branches",
       toApiCrudEffect(
         Effect.gen(function* () {
           const repo = yield* BranchRepo;
-          const branch = yield* repo.findById({ id: params.id });
-          yield* assertProjectOwnership(branch.projectId);
+          const branch = yield* repo.findByIdWithStats({ id: params.id });
+          yield* assertProjectOwnership(branch.projectId, "Branch");
+          // Later publishes find the branch by name, so a rename decides where
+          // they go: the old name, the channels it serves and the new name count.
+          yield* assertBranchWriteAccess("branch", "update", branch);
           yield* assertAccess("branch", "update", {
             kind: "environment",
             projectId: branch.projectId,
-            environment: branch.name,
+            environment: payload.name,
           });
           if (branch.isBuiltin) {
             return yield* new Conflict({
@@ -157,7 +153,7 @@ export const BranchesGroupLive = HttpApiBuilder.group(ManagementApi, "branches",
         Effect.gen(function* () {
           const branchRepo = yield* BranchRepo;
           const branch = yield* branchRepo.findById({ id: params.id });
-          yield* assertProjectOwnership(branch.projectId);
+          yield* assertProjectOwnership(branch.projectId, "Branch");
           yield* assertAccess("branch", "delete", {
             kind: "environment",
             projectId: branch.projectId,
@@ -168,7 +164,7 @@ export const BranchesGroupLive = HttpApiBuilder.group(ManagementApi, "branches",
               message: `Built-in branch "${branch.name}" cannot be deleted`,
             });
           }
-          yield* branchRepo.delete({ id: params.id });
+          const { sourcemapR2Keys } = yield* branchRepo.delete({ id: params.id });
 
           // The repo delete cascades the branch's update rows away, so their
           // per-update cache tags can no longer be enumerated (and a large
@@ -186,6 +182,11 @@ export const BranchesGroupLive = HttpApiBuilder.group(ManagementApi, "branches",
             resourceId: params.id,
             projectId: branch.projectId,
           });
+
+          // Nothing else can find the sourcemaps once their rows are gone. The
+          // branch's assets and patches are left to the daily OTA GC, which works
+          // them out from the rows that remain.
+          yield* deleteSourcemapObjects(sourcemapR2Keys).pipe(Effect.ignoreCause);
 
           return { deleted: 1 };
         }),

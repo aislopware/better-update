@@ -8,6 +8,11 @@ import { toApiBuild, toApiUpdate } from "../http/to-api";
 import { toApiBadRequestReadEffect } from "../http/to-api-effect";
 import { BuildRepo, UpdateRepo } from "../repositories";
 
+// The endpoint has no pages: a fingerprint stays the same across OTA releases,
+// so its updates grow with every publish and each row carries a whole manifest.
+// Callers that need more list builds or updates with a `fingerprintHash` filter.
+const NEWEST_PER_KIND = 100;
+
 export const FingerprintsGroupLive = HttpApiBuilder.group(
   ManagementApi,
   "fingerprints",
@@ -24,10 +29,12 @@ export const FingerprintsGroupLive = HttpApiBuilder.group(
               buildRepo.listByProjectAndFingerprint({
                 projectId: params.projectId,
                 fingerprintHash: params.hash,
+                limit: NEWEST_PER_KIND,
               }),
               updateRepo.listByProjectAndFingerprint({
                 projectId: params.projectId,
                 fingerprintHash: params.hash,
+                limit: NEWEST_PER_KIND,
               }),
             ],
             { concurrency: "unbounded" },

@@ -14,12 +14,11 @@ import type {
 
 import { D1_IN_PARAM_CHUNK, d1Batch, kyselyDb } from "../cloudflare/db";
 import { extractNewBranchId, extractReachableBranchIds } from "../domain/branch-mapping";
-import { NotFound } from "../errors";
-import { bumpChannelCacheVersionByBranchReference } from "./channel-cache-version";
-import { d1RunWithUniqueCheck } from "./d1-helpers";
+import { Conflict, NotFound } from "../errors";
+import { channelReferencesBranch } from "./channels-sql";
+import { containsText, d1RunWithUniqueCheck, onMissingParent } from "./d1-helpers";
 
 import type { Channels, DB } from "../db/schema";
-import type { Conflict } from "../errors";
 import type { ChannelModel } from "../models";
 
 // -- Port ------------------------------------------------------------------
@@ -34,7 +33,7 @@ export interface ChannelRepository {
     readonly name: string;
     readonly branchId: string;
     readonly isBuiltin?: boolean;
-  }) => Effect.Effect<ChannelModel, Conflict>;
+  }) => Effect.Effect<ChannelModel, Conflict | NotFound>;
 
   readonly findByProject: (params: {
     readonly projectId: string;
@@ -55,40 +54,34 @@ export interface ChannelRepository {
   }) => Effect.Effect<ChannelModel, NotFound>;
 
   /**
-   * The owning channel for a branch (the channel whose `branch_id` is this
-   * branch), oldest first if several map the same branch. `null` when none.
-   * Consumed by the rollout-percentage gate to resolve the channel scope from an
-   * update's branch.
+   * Names of all channels that reach a branch, as their branch or as a rollout
+   * target, sorted by name.
    */
-  readonly findByBranchId: (params: {
+  readonly listNamesReachingBranch: (params: {
     readonly branchId: string;
-  }) => Effect.Effect<ChannelModel | null>;
+  }) => Effect.Effect<readonly string[]>;
 
-  readonly updateBranchId: (params: {
-    readonly id: string;
+  /**
+   * Point a channel at `branchId` and set (or, with `null`, end) its branch
+   * rollout. Fails with `Conflict` and writes nothing when the channel's branch
+   * or mapping is no longer the one in `current`, which the caller decided on:
+   * a late percentage change would otherwise bring back a rollout that somebody
+   * has just reverted. A mapping has no foreign key, so a branch that becomes
+   * reachable here is named in `newBranchId` and must still exist.
+   */
+  readonly setRouting: (params: {
+    readonly current: Pick<ChannelModel, "id" | "branchId" | "branchMappingJson">;
     readonly branchId: string;
-  }) => Effect.Effect<void>;
+    readonly branchMappingJson: string | null;
+    readonly newBranchId?: string;
+  }) => Effect.Effect<void, Conflict>;
 
   readonly setPaused: (params: {
     readonly id: string;
     readonly isPaused: boolean;
   }) => Effect.Effect<void>;
 
-  readonly setBranchMapping: (params: {
-    readonly id: string;
-    readonly branchMappingJson: string;
-  }) => Effect.Effect<void>;
-
-  readonly completeBranchRollout: (params: {
-    readonly id: string;
-    readonly branchId: string;
-  }) => Effect.Effect<void>;
-
-  readonly revertBranchRollout: (params: { readonly id: string }) => Effect.Effect<void>;
-
-  readonly bumpCacheVersionByBranch: (params: { readonly branchId: string }) => Effect.Effect<void>;
-
-  readonly delete: (params: { readonly id: string }) => Effect.Effect<void, NotFound>;
+  readonly delete: (params: { readonly id: string }) => Effect.Effect<void>;
 
   /**
    * Union of every branch a project's channels can currently serve: each
@@ -120,9 +113,8 @@ const CHANNEL_COLUMNS = [
 ] as const;
 
 // List filter: project scope plus an optional linked-branch match and an
-// optional case-insensitive LIKE substring match on the channel name (channels
-// have no FTS table — LIKE is the only search path). Shared by the count and
-// page queries so `total` respects every filter.
+// optional substring match on the channel name. Shared by the count and page
+// queries so `total` respects every filter.
 const channelFilter =
   (params: {
     readonly projectId: string;
@@ -133,9 +125,7 @@ const channelFilter =
     eb.and([
       eb("project_id", "=", params.projectId),
       ...(params.branchId ? [eb("branch_id", "=", params.branchId)] : []),
-      ...(params.query
-        ? [eb(eb.fn<string>("lower", ["name"]), "like", `%${params.query.toLowerCase()}%`)]
-        : []),
+      ...(params.query ? [containsText(eb.ref("name"), params.query)] : []),
     ]);
 
 // Read rows carry the linked branch's name via a correlated subselect so API
@@ -228,7 +218,7 @@ export const ChannelRepoLive = Layer.succeed(ChannelRepo, {
             })
             .execute(),
         `A channel named "${params.name}" already exists in this project`,
-      );
+      ).pipe(onMissingParent(new NotFound({ message: "Branch not found" })));
 
       return {
         id,
@@ -249,31 +239,26 @@ export const ChannelRepoLive = Layer.succeed(ChannelRepo, {
 
       const where = channelFilter(params);
 
-      const countRow = yield* Effect.promise(async () =>
+      const direction = params.order === "asc" ? "asc" : "desc";
+
+      const [[countRow], rows] = yield* d1Batch([
         db
           .selectFrom("channels")
           .where(where)
-          .select((eb) => eb.fn.countAll<number>().as("count"))
-          .executeTakeFirstOrThrow(),
-      );
-      const total = countRow.count;
-
-      const direction = params.order === "asc" ? "asc" : "desc";
-      const primaryOrder =
-        params.sort === "name" ? sql`"name" collate nocase` : sql.ref("created_at");
-
-      const rows = yield* Effect.promise(async () =>
+          .select((eb) => eb.fn.countAll<number>().as("count")),
         withBranchName(db.selectFrom("channels"))
           .where(where)
-          .orderBy(primaryOrder, direction)
+          .orderBy(params.sort === "name" ? "name" : "created_at", (ob) => {
+            const item = params.sort === "name" ? ob.collate("nocase") : ob;
+            return direction === "asc" ? item.asc() : item.desc();
+          })
           .orderBy("id", direction)
           .limit(params.limit)
-          .offset(params.offset)
-          .execute(),
-      );
+          .offset(params.offset),
+      ]);
 
       const items = yield* withRolloutTargetNames(db, rows.map(toChannel));
-      return { items, total };
+      return { items, total: countRow?.count ?? 0 };
     }),
 
   findById: (params) =>
@@ -310,36 +295,61 @@ export const ChannelRepoLive = Layer.succeed(ChannelRepo, {
       return toChannel(row);
     }),
 
-  findByBranchId: (params) =>
+  listNamesReachingBranch: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
 
-      const row = yield* Effect.promise(async () =>
-        withBranchName(db.selectFrom("channels"))
-          .where("branch_id", "=", params.branchId)
-          .orderBy("created_at", "asc")
-          .orderBy("id", "asc")
-          .limit(1)
-          .executeTakeFirst(),
+      const rows = yield* Effect.promise(async () =>
+        db
+          .selectFrom("channels")
+          .select("name")
+          .where(channelReferencesBranch("channels", sql.val(params.branchId)))
+          .orderBy("name")
+          .execute(),
       );
 
-      return row === undefined ? null : toChannel(row);
+      return rows.map((row) => row.name);
     }),
 
-  updateBranchId: (params) =>
+  setRouting: ({ current, branchId, branchMappingJson, newBranchId }) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
 
-      yield* Effect.promise(async () =>
+      const written = yield* Effect.promise(async () =>
         db
           .updateTable("channels")
           .set((eb) => ({
-            branch_id: params.branchId,
+            branch_id: branchId,
+            branch_mapping_json: branchMappingJson,
             cache_version: eb("cache_version", "+", 1),
           }))
-          .where("id", "=", params.id)
-          .execute(),
+          .where((eb) =>
+            eb.and([
+              eb("id", "=", current.id),
+              eb("branch_id", "=", current.branchId),
+              eb("branch_mapping_json", "is", current.branchMappingJson),
+              ...(newBranchId === undefined
+                ? []
+                : [
+                    eb.exists(
+                      eb
+                        .selectFrom("branches")
+                        .select("branches.id")
+                        .where("branches.id", "=", newBranchId),
+                    ),
+                  ]),
+            ]),
+          )
+          .returning("id")
+          .executeTakeFirst(),
       );
+
+      if (written === undefined) {
+        return yield* new Conflict({
+          message:
+            "The channel or its target branch was changed by someone else in the meantime. Nothing was changed here: check the channel and try again.",
+        });
+      }
     }),
 
   setPaused: (params) =>
@@ -356,61 +366,6 @@ export const ChannelRepoLive = Layer.succeed(ChannelRepo, {
           .where("id", "=", params.id)
           .execute(),
       );
-    }),
-
-  setBranchMapping: (params) =>
-    Effect.gen(function* () {
-      const db = yield* kyselyDb;
-
-      yield* Effect.promise(async () =>
-        db
-          .updateTable("channels")
-          .set((eb) => ({
-            branch_mapping_json: params.branchMappingJson,
-            cache_version: eb("cache_version", "+", 1),
-          }))
-          .where("id", "=", params.id)
-          .execute(),
-      );
-    }),
-
-  completeBranchRollout: (params) =>
-    Effect.gen(function* () {
-      const db = yield* kyselyDb;
-
-      yield* Effect.promise(async () =>
-        db
-          .updateTable("channels")
-          .set((eb) => ({
-            branch_id: params.branchId,
-            branch_mapping_json: null,
-            cache_version: eb("cache_version", "+", 1),
-          }))
-          .where("id", "=", params.id)
-          .execute(),
-      );
-    }),
-
-  revertBranchRollout: (params) =>
-    Effect.gen(function* () {
-      const db = yield* kyselyDb;
-
-      yield* Effect.promise(async () =>
-        db
-          .updateTable("channels")
-          .set((eb) => ({
-            branch_mapping_json: null,
-            cache_version: eb("cache_version", "+", 1),
-          }))
-          .where("id", "=", params.id)
-          .execute(),
-      );
-    }),
-
-  bumpCacheVersionByBranch: (params) =>
-    Effect.gen(function* () {
-      const db = yield* kyselyDb;
-      yield* bumpChannelCacheVersionByBranchReference(db, params.branchId);
     }),
 
   listReachableBranchIdsByProject: (params) =>
@@ -436,12 +391,8 @@ export const ChannelRepoLive = Layer.succeed(ChannelRepo, {
     Effect.gen(function* () {
       const db = yield* kyselyDb;
 
-      yield* d1Batch([
-        db
-          .updateTable("channels")
-          .set((eb) => ({ cache_version: eb("cache_version", "+", 1) }))
-          .where("id", "=", params.id),
-        db.deleteFrom("channels").where("id", "=", params.id),
-      ]);
+      yield* Effect.promise(async () =>
+        db.deleteFrom("channels").where("id", "=", params.id).execute(),
+      );
     }),
 });

@@ -1,34 +1,37 @@
 import { DEFAULT_PATCH_BASE_WINDOW } from "@better-update/expo-protocol";
-import { Effect } from "effect";
-import { chunk, sum } from "es-toolkit";
+import { Effect, Random } from "effect";
+import { chunk, sum, sumBy } from "es-toolkit";
 
 import { GC_BATCH_SIZE } from "../domain/gc-utils";
-import { isPatchReapEligible } from "../domain/ota-reaper";
+import { isPatchReapEligible, selectReapableGroups } from "../domain/ota-reaper";
 import { parsePatchKey } from "../lib/patch-key";
 import {
-  BuildStorageRepo,
   BundleRepo,
   ChannelRepo,
   DebugArtifactRepo,
   ProjectRepo,
   UpdateRepo,
 } from "../repositories";
+import { deleteSourcemapObjects } from "./update-storage";
+
+import type { BundleObjectListing } from "../repositories/bundle";
 
 // OTA retention GC — multi-repo orchestration (Effect.gen, yields repositories/
 // ports only; no cloudflare/ concrete adapters, no env.* direct access). Two
-// composable programs the scheduled handler runs in sequence.
+// programs that reapProjects runs for each project.
 //
-//   reapUpdates  — delete update rows + their orphaned R2 assets + their
-//                  private-bucket sourcemaps beyond the UPDATE_RETENTION
-//                  window, honoring the safety invariant.
-//   reapPatches  — sweep ASSETS_BUCKET `patches/` for orphaned/stale bsdiff
+//   updates      — delete update rows + their private-bucket sourcemaps beyond
+//                  the UPDATE_RETENTION window, honoring the safety invariant.
+//                  Their assets are left to sweepUnlinkedAssets.
+//   patches      — sweep ASSETS_BUCKET `patches/` for orphaned/stale bsdiff
 //                  blobs (no D1 row) beyond the PATCH_RETENTION window.
 //
-// reapUpdates MUST run before reapPatches so the patch sweep's surviving-update
-// set reflects this run's deletions.
+// A project's updates MUST be reaped before its patches, so the patch sweep's
+// surviving-update set (which is per project) reflects this run's deletions.
 
 // Protect at least the publish DEFAULT patch-base window of recent bases per
-// tuple from update reaping (clause 5). Sourced from the shared
+// tuple from update reaping (clause 5), and the update they are bases of: it is
+// the newest row and counts too. Sourced from the shared
 // @better-update/expo-protocol constant the CLI's `--patch-base-window` default
 // also uses, so the two can never drift. NOTE: `--patch-base-window` is a
 // per-publish CLI flag, not persisted server-side, so a project that publishes
@@ -36,25 +39,84 @@ import {
 // PATCH_RETENTION — those patches degrade to a full-bundle fallback and are
 // regenerable, so this is an accepted, conservative bound (see the constant's
 // doc comment).
-const PATCH_BASE_PROTECT_LIMIT = DEFAULT_PATCH_BASE_WINDOW;
+const PATCH_BASE_PROTECT_LIMIT = DEFAULT_PATCH_BASE_WINDOW + 1;
 
-export interface ReapUpdatesResult {
+export interface ReapProjectsResult {
   readonly updatesDeleted: number;
-  readonly assetsDeleted: number;
-  /** How many projects this invocation actually iterated (P4 observability). */
-  readonly projectsProcessed: number;
-}
-
-export interface ReapPatchesResult {
   readonly patchesDeleted: number;
-  /** How many projects this invocation actually iterated (P4 observability). */
+  /** Projects this invocation went through, including the failed ones. */
   readonly projectsProcessed: number;
+  /**
+   * Projects whose reap failed (each is logged); the next cron retries them. Per
+   * reap, because one project can fail in both and a sum would count it twice.
+   */
+  readonly updateProjectsFailed: number;
+  readonly patchProjectsFailed: number;
+  /** The project list itself could not be read, so no project was gone through. */
+  readonly projectListFailed: boolean;
 }
 
-interface ReapUpdatesAccumulator {
-  readonly updatesDeleted: number;
-  readonly assetsDeleted: number;
-}
+/** One reap of one project. A failure is logged, so it cannot end the run for the others. */
+const reapOrLog = <Requirements>(
+  pass: "patches" | "updates",
+  projectId: string,
+  reap: Effect.Effect<number, never, Requirements>,
+) =>
+  reap.pipe(
+    Effect.map((deleted) => ({ deleted, failed: 0 })),
+    Effect.catchCause((cause) =>
+      Effect.logError("OTA GC failed for a project", { pass, projectId }, cause).pipe(
+        Effect.as({ deleted: 0, failed: 1 }),
+      ),
+    ),
+  );
+
+/**
+ * Reap every project, one after the other. A run can be cut short by D1's
+ * per-invocation query limit: the order is random, because with a fixed one the
+ * same projects at the end would never be cleaned, and each project gets both its
+ * reaps in turn, because after a first round over all projects the second would
+ * never find a query left.
+ */
+export const reapProjects = (params: { readonly cutoff: string; readonly patchCutoff: string }) =>
+  Effect.gen(function* () {
+    const projectRepo = yield* ProjectRepo;
+    const listed = yield* projectRepo.listAllIds().pipe(
+      Effect.map((projectIds) => ({ projectIds, projectListFailed: false })),
+      Effect.catchCause((cause) =>
+        Effect.logError("OTA GC could not list the projects", cause).pipe(
+          Effect.as({ projectIds: [], projectListFailed: true }),
+        ),
+      ),
+    );
+
+    const results = yield* Effect.forEach(
+      yield* Random.shuffle(listed.projectIds),
+      (projectId) =>
+        Effect.all({
+          updates: reapOrLog(
+            "updates",
+            projectId,
+            reapProjectUpdates({ projectId, cutoff: params.cutoff }),
+          ),
+          patches: reapOrLog(
+            "patches",
+            projectId,
+            reapProjectPatches({ projectId, patchCutoff: params.patchCutoff }),
+          ),
+        }),
+      { concurrency: 1 },
+    );
+
+    return {
+      updatesDeleted: sumBy(results, ({ updates }) => updates.deleted),
+      patchesDeleted: sumBy(results, ({ patches }) => patches.deleted),
+      projectsProcessed: results.length,
+      updateProjectsFailed: sumBy(results, ({ updates }) => updates.failed),
+      patchProjectsFailed: sumBy(results, ({ patches }) => patches.failed),
+      projectListFailed: listed.projectListFailed,
+    } satisfies ReapProjectsResult;
+  });
 
 /**
  * Compute the keep-id guard for a project: the manifest-servable updates
@@ -81,169 +143,43 @@ const collectProjectKeepIds = (projectId: string) =>
   });
 
 /**
- * (A) Reap updates older than `cutoff`. Per project: compute the keep-id guard,
- * then loop reap-eligible batches — collect group-atomic reapIds (minus the keep
- * guard), record the asset hashes they reference, and delete their update +
- * update_assets rows. AFTER all batches, reconcile orphan assets across the
- * WHOLE run: of every hash referenced by a reaped update, delete the R2 object +
- * assets row for those with no surviving referrer (global, so a shared asset
- * spread across batches is never wrongly kept AND never wrongly deleted).
+ * (A) Reap a project's updates older than `cutoff`. First decide and then delete:
+ * read every candidate, drop the keep guard, keep only whole groups, and delete
+ * those in batches. Deciding once is safe because the newest servable rows
+ * of a tuple are never candidates, so deleting one candidate cannot turn another
+ * into the served one.
  */
-export const reapUpdates = (params: { readonly cutoff: string }) =>
-  Effect.gen(function* () {
-    const projectRepo = yield* ProjectRepo;
-    const projectIds = yield* projectRepo.listAllIds();
-
-    const perProject = yield* Effect.forEach(
-      projectIds,
-      (projectId) =>
-        Effect.gen(function* () {
-          const keepUpdateIds = yield* collectProjectKeepIds(projectId);
-          return yield* reapProjectUpdates({ projectId, cutoff: params.cutoff, keepUpdateIds });
-        }),
-      { concurrency: 1 },
-    );
-
-    const totals = perProject.reduce<ReapUpdatesAccumulator>(
-      (acc, result) => ({
-        updatesDeleted: acc.updatesDeleted + result.updatesDeleted,
-        assetsDeleted: acc.assetsDeleted + result.assetsDeleted,
-      }),
-      { updatesDeleted: 0, assetsDeleted: 0 },
-    );
-
-    return { ...totals, projectsProcessed: projectIds.length } satisfies ReapUpdatesResult;
-  });
-
-interface ReapLoopState {
-  readonly hasMore: boolean;
-  readonly updatesDeleted: number;
-  readonly referencedHashes: ReadonlySet<string>;
-}
-
-/**
- * Drain every reapable batch for one project. v4 dropped `Effect.iterate`; the
- * v4 idiom for a data-driven loop is self-recursion — `Effect.flatMap` is
- * trampolined, so depth is bounded by memory, not the JS stack.
- */
-const reapUntilDrained = (
-  params: {
-    readonly projectId: string;
-    readonly cutoff: string;
-    readonly keepUpdateIds: ReadonlySet<string>;
-  },
-  state: ReapLoopState,
-): Effect.Effect<
-  ReapLoopState,
-  never,
-  BuildStorageRepo | BundleRepo | DebugArtifactRepo | UpdateRepo
-> =>
-  state.hasMore
-    ? Effect.flatMap(reapOneBatch(params, state), (next) => reapUntilDrained(params, next))
-    : Effect.succeed(state);
-
-const reapProjectUpdates = (params: {
-  readonly projectId: string;
-  readonly cutoff: string;
-  readonly keepUpdateIds: ReadonlySet<string>;
-}) =>
-  Effect.gen(function* () {
-    const initial: ReapLoopState = {
-      hasMore: true,
-      updatesDeleted: 0,
-      referencedHashes: new Set<string>(),
-    };
-    const loop = yield* reapUntilDrained(params, initial);
-
-    // GLOBAL orphan reconciliation (P3): all reaped updates' update_assets rows
-    // are now deleted, so of every hash they referenced, the unreferenced subset
-    // is the run's true orphan set — no cross-batch / cross-group shared-asset
-    // leak, and still keep-when-in-doubt (a surviving referrer keeps the asset).
-    const orphanHashes = yield* (yield* UpdateRepo).findUnreferencedAssetHashes({
-      hashes: [...loop.referencedHashes],
-    });
-    const updateRepo = yield* UpdateRepo;
-    const orphanKeys = yield* updateRepo.findAssetR2KeysByHashes({ hashes: orphanHashes });
-
-    const bundleRepo = yield* BundleRepo;
-    yield* bundleRepo.deleteObjects({ keys: orphanKeys });
-    yield* updateRepo.deleteAssetRows({ hashes: orphanHashes });
-
-    return {
-      updatesDeleted: loop.updatesDeleted,
-      assetsDeleted: orphanHashes.length,
-    } satisfies ReapUpdatesAccumulator;
-  });
-
-const reapOneBatch = (
-  params: {
-    readonly projectId: string;
-    readonly cutoff: string;
-    readonly keepUpdateIds: ReadonlySet<string>;
-  },
-  state: ReapLoopState,
-) =>
+const reapProjectUpdates = (params: { readonly projectId: string; readonly cutoff: string }) =>
   Effect.gen(function* () {
     const updateRepo = yield* UpdateRepo;
-    const candidates = yield* updateRepo.findReapableUpdateBatch({
-      projectId: params.projectId,
-      cutoff: params.cutoff,
-      limit: GC_BATCH_SIZE,
+    const candidates = yield* updateRepo.findReapableUpdates(params);
+    // Most projects have nothing to reap on most nights: skip the keep-id reads.
+    if (candidates.length === 0) {
+      return 0;
+    }
+
+    const keepIds = yield* collectProjectKeepIds(params.projectId);
+    // Batches of whole groups, so an interrupted run never splits one.
+    const batches = chunk([...selectReapableGroups(candidates, keepIds)], GC_BATCH_SIZE);
+    const totals = yield* Effect.forEach(batches, (groups) => reapUpdateBatch(groups.flat()), {
+      concurrency: 1,
     });
+    return sum(totals);
+  });
 
-    // KEEP-ID GUARD in JS (NOT bound into SQL): drop any candidate that is a
-    // served / reachable-branch / current-base id. Applied here so the keep set
-    // never hits D1's parameter ceiling.
-    const guarded = candidates.filter((row) => !params.keepUpdateIds.has(row.id));
-
-    if (guarded.length === 0) {
-      // Result no candidates at all, or the whole page was keep-guarded; either
-      // way there is nothing more this loop can make progress on.
-      return { ...state, hasMore: false } satisfies ReapLoopState;
-    }
-
-    // GROUP ATOMICITY: expand candidates to whole groups, then drop any group
-    // where NOT every member is itself a (guarded) reap candidate — never orphan
-    // one platform of a co-published group.
-    const candidateIds = new Set(guarded.map((row) => row.id));
-    const groupIds = [...new Set(guarded.map((row) => row.groupId))];
-
-    const groupMembers = yield* Effect.forEach(
-      groupIds,
-      (groupId) => updateRepo.findByGroupId({ groupId }),
-      { concurrency: 1 },
-    );
-
-    const reapIds = groupMembers
-      .filter((members) => members.every((member) => candidateIds.has(member.id)))
-      .flatMap((members) => members.map((member) => member.id));
-
-    if (reapIds.length === 0) {
-      // Every candidate group had a surviving member; nothing safe to reap.
-      return { ...state, hasMore: false } satisfies ReapLoopState;
-    }
-
-    // Record the asset hashes these updates reference BEFORE deleting their
-    // update_assets rows, so the post-loop orphan reconciliation can test them.
-    const batchHashes = yield* updateRepo.findAssetHashesForUpdates({ updateIds: reapIds });
-    // Sourcemap keys must also be read BEFORE the delete (update_sourcemaps
-    // rows cascade away with the updates). The objects are per-update in the
-    // private builds bucket — never shared — so unlike assets they can be
-    // deleted right after the rows, with no orphan reconciliation.
+const reapUpdateBatch = (updateIds: readonly string[]) =>
+  Effect.gen(function* () {
+    // Read BEFORE the delete: the update_sourcemaps rows cascade away with it.
     const debugRepo = yield* DebugArtifactRepo;
-    const sourcemapKeys = yield* debugRepo.listSourcemapR2KeysByUpdateIds({ updateIds: reapIds });
-    const { updatesDeleted } = yield* updateRepo.deleteUpdateRows({ updateIds: reapIds });
-    const buildStorageRepo = yield* BuildStorageRepo;
-    yield* buildStorageRepo.deleteObjects({ keys: sourcemapKeys });
+    const sourcemapKeys = yield* debugRepo.listSourcemapR2KeysByUpdateIds({ updateIds });
 
-    return {
-      // Keep looping only if this batch fully consumed the candidate page; a
-      // partial drop (group safety or keep guard) means remaining candidates are
-      // stuck behind surviving siblings, so stop to avoid an infinite loop.
-      hasMore: reapIds.length === candidates.length,
-      updatesDeleted: state.updatesDeleted + updatesDeleted,
-      referencedHashes: new Set([...state.referencedHashes, ...batchHashes]),
-    } satisfies ReapLoopState;
+    const updateRepo = yield* UpdateRepo;
+    const { updatesDeleted } = yield* updateRepo.deleteUpdateRows({ updateIds });
+
+    // Sourcemaps are per update in the private builds bucket, never shared, so
+    // they need no orphan check.
+    yield* deleteSourcemapObjects(sourcemapKeys);
+    return updatesDeleted;
   });
 
 /**
@@ -251,56 +187,46 @@ const reapOneBatch = (
  * no D1 row, so enumerate `patches/{projectId}/` and cross-reference each key's
  * parsed (from, to) against the post-reap surviving-update set and the current
  * patch-base set. Conservative: KEEP within TTL; reap only on unambiguous
- * absence. Runs AFTER reapUpdates so survivors reflect this run's deletions.
+ * absence. Runs AFTER reapProjectUpdates so survivors reflect this run's deletions.
  */
-export const reapPatches = (params: { readonly patchCutoff: string }) =>
-  Effect.gen(function* () {
-    const projectRepo = yield* ProjectRepo;
-    const projectIds = yield* projectRepo.listAllIds();
-
-    const perProject = yield* Effect.forEach(
-      projectIds,
-      (projectId) => reapProjectPatches({ projectId, patchCutoff: params.patchCutoff }),
-      { concurrency: 1 },
-    );
-
-    return {
-      patchesDeleted: sum(perProject),
-      projectsProcessed: projectIds.length,
-    } satisfies ReapPatchesResult;
-  });
-
 const reapProjectPatches = (params: { readonly projectId: string; readonly patchCutoff: string }) =>
   Effect.gen(function* () {
-    const updateRepo = yield* UpdateRepo;
+    // Read once, and only when a patch is past the TTL: most projects have none.
+    const references = yield* Effect.cached(loadPatchReferences(params.projectId));
 
-    // Survivors + valid bases at PROJECT scope (the patch key carries no branch
-    // segment, so resolve survivors/bases across the whole project; only reap on
-    // unambiguous absence). Ids are lowercased to match the on-disk key.
-    const survivingIds = yield* updateRepo.findSurvivingUpdateIdsByProject({
-      projectId: params.projectId,
-    });
-    const baseIds = yield* updateRepo.findPatchBaseUpdateIdsByProject({
-      projectId: params.projectId,
-      limit: PATCH_BASE_PROTECT_LIMIT,
-    });
-    const survivingSet = new Set(survivingIds.map((id) => id.toLowerCase()));
-    const baseSet = new Set(baseIds.map((id) => id.toLowerCase()));
-
-    return yield* sweepPatchPrefix({
-      prefix: `patches/${params.projectId}/`,
-      patchCutoff: params.patchCutoff,
-      survivingSet,
-      baseSet,
-    });
+    return yield* sweepPatchPage(
+      {
+        prefix: `patches/${params.projectId}/`,
+        patchCutoff: params.patchCutoff,
+        references,
+      },
+      { cursor: undefined, patchesDeleted: 0 },
+    );
   });
 
-const sweepPatchPrefix = (params: {
-  readonly prefix: string;
-  readonly patchCutoff: string;
+interface PatchReferences {
   readonly survivingSet: ReadonlySet<string>;
   readonly baseSet: ReadonlySet<string>;
-}) => sweepPatchPage(params, { cursor: undefined, patchesDeleted: 0 });
+}
+
+/**
+ * Survivors + valid bases at PROJECT scope (the patch key carries no branch
+ * segment, so resolve survivors/bases across the whole project; only reap on
+ * unambiguous absence). Ids are lowercased to match the on-disk key.
+ */
+const loadPatchReferences = (projectId: string) =>
+  Effect.gen(function* () {
+    const updateRepo = yield* UpdateRepo;
+    const survivingIds = yield* updateRepo.findSurvivingUpdateIdsByProject({ projectId });
+    const baseIds = yield* updateRepo.findPatchBaseUpdateIdsByProject({
+      projectId,
+      limit: PATCH_BASE_PROTECT_LIMIT,
+    });
+    return {
+      survivingSet: new Set(survivingIds.map((id) => id.toLowerCase())),
+      baseSet: new Set(baseIds.map((id) => id.toLowerCase())),
+    } satisfies PatchReferences;
+  });
 
 interface PatchSweepState {
   readonly cursor: string | undefined;
@@ -316,11 +242,10 @@ const sweepPatchPage = (
   params: {
     readonly prefix: string;
     readonly patchCutoff: string;
-    readonly survivingSet: ReadonlySet<string>;
-    readonly baseSet: ReadonlySet<string>;
+    readonly references: Effect.Effect<PatchReferences, never, UpdateRepo>;
   },
   state: PatchSweepState,
-): Effect.Effect<number, never, BundleRepo> =>
+): Effect.Effect<number, never, BundleRepo | UpdateRepo> =>
   Effect.gen(function* () {
     const bundleRepo = yield* BundleRepo;
     const listed = yield* bundleRepo.listObjects(
@@ -329,24 +254,16 @@ const sweepPatchPage = (
         : { prefix: params.prefix, cursor: state.cursor },
     );
 
-    const eligibleKeys = listed.objects
-      .filter((object) => {
-        const parsed = parsePatchKey(object.key);
-        return isPatchReapEligible({
-          uploadedAt: object.uploaded.toISOString(),
-          parsed,
-          // A malformed key (parsed === null) is treated as junk by the
-          // predicate; the cross-ref flags below are only consulted when
-          // parsed is non-null.
-          toSurvives: parsed !== null && params.survivingSet.has(parsed.toUpdateId),
-          fromSurvives: parsed !== null && params.survivingSet.has(parsed.fromUpdateId),
-          fromIsValidBase: parsed !== null && params.baseSet.has(parsed.fromUpdateId),
-          cutoff: params.patchCutoff,
-        });
-      })
-      .map((object) => object.key);
+    const expired = listed.objects.filter(
+      (object) => object.uploaded.toISOString() < params.patchCutoff,
+    );
+    const eligibleKeys =
+      expired.length === 0
+        ? []
+        : findReapablePatchKeys(expired, yield* params.references, params.patchCutoff);
 
-    yield* deleteInChunks(eligibleKeys);
+    // One R2 list page, so within the limit of a single R2 delete.
+    yield* bundleRepo.deleteObjects({ keys: eligibleKeys });
 
     const patchesDeleted = state.patchesDeleted + eligibleKeys.length;
     return listed.truncated
@@ -354,15 +271,23 @@ const sweepPatchPage = (
       : patchesDeleted;
   });
 
-const deleteInChunks = (keys: readonly string[]) =>
-  Effect.gen(function* () {
-    if (keys.length === 0) {
-      return;
-    }
-    const bundleRepo = yield* BundleRepo;
-    yield* Effect.forEach(
-      chunk([...keys], GC_BATCH_SIZE),
-      (batch) => bundleRepo.deleteObjects({ keys: batch }),
-      { concurrency: 1 },
-    );
-  });
+const findReapablePatchKeys = (
+  objects: readonly BundleObjectListing[],
+  references: PatchReferences,
+  cutoff: string,
+): readonly string[] =>
+  objects
+    .filter((object) => {
+      const parsed = parsePatchKey(object.key);
+      return isPatchReapEligible({
+        uploadedAt: object.uploaded.toISOString(),
+        parsed,
+        // A malformed key (parsed === null) is treated as junk by the predicate;
+        // the cross-ref flags below are only consulted when parsed is non-null.
+        toSurvives: parsed !== null && references.survivingSet.has(parsed.toUpdateId),
+        fromSurvives: parsed !== null && references.survivingSet.has(parsed.fromUpdateId),
+        fromIsValidBase: parsed !== null && references.baseSet.has(parsed.fromUpdateId),
+        cutoff,
+      });
+    })
+    .map((object) => object.key);

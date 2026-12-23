@@ -4,22 +4,27 @@ import { HttpApiBuilder } from "effect/http-api";
 import type { CreateUpdateBody } from "@better-update/api";
 
 import { ManagementApi } from "../api";
+import { replacingBaseline } from "../application/embedded-baseline-patches";
 import { logAudit } from "../audit/logger";
+import { assertBranchWriteAccess } from "../auth/branch-access";
 import { CurrentActor } from "../auth/current-actor";
 import { assertProjectOwnership } from "../auth/ownership";
 import { assertAccess } from "../auth/policy";
 import { UpdateCoordinator } from "../cloudflare/update-coordinator";
 import { validateEmbeddedBaselineId } from "../domain/embedded-baseline-validation";
+import { rolloutRefusal } from "../domain/rollout-refusal";
 import { verifySignedUpdate } from "../domain/signed-update-verification";
-import { validateUpdatePublishInput } from "../domain/update-publish-validation";
+import { publishedUpdateId, validateUpdatePublishInput } from "../domain/update-publish-validation";
 import { BadRequest, Conflict, NotFound } from "../errors";
 import { toApiUpdate } from "../http/to-api";
 import { toApiBadRequestReadEffect, toApiWriteEffect } from "../http/to-api-effect";
 import { toApiPatchBaseCandidate } from "../http/to-api-patch";
 import { toDbNull } from "../lib/nullable";
 import { parsePagination } from "../lib/pagination";
-import { BranchRepo, ChannelRepo, ProjectRepo, UpdateRepo } from "../repositories";
+import { BranchRepo, ProjectRepo, UpdateRepo } from "../repositories";
 import { handleDeleteGroup } from "./update-delete";
+import { resolvePublishBranch } from "./update-destination";
+import { assertUpdatesAccess, findUpdateGroup } from "./update-group-access";
 import {
   prepareRepublishUpdates,
   resolveRepublishDestination,
@@ -66,13 +71,11 @@ const resolvePublishTarget = (payload: typeof CreateUpdateBody.Type) =>
 const handleCreateUpdate = ({ payload }: { readonly payload: typeof CreateUpdateBody.Type }) =>
   toApiWriteEffect(
     Effect.gen(function* () {
-      // NOTE: the publish gate is per-channel (assertAccess on a {kind:"update"}
-      // target) and runs AFTER `ensureBranchChannel` resolves the destination
-      // channel scope below — not here. Everything before that gate is read-only
-      // validation plus the channel-ensure itself, so no update write happens
-      // before it. Read/delete of stored updates gate at the update's BRANCH
-      // environment (the branch name), so environment-scoped grants apply; a
-      // project-wide grant still covers them by prefix.
+      // NOTE: the publish gate runs in `resolvePublishBranch` below — not here.
+      // Everything before it is read-only validation. Read/delete of stored
+      // updates gate at the update's BRANCH environment (the branch name), so
+      // environment-scoped grants apply; a project-wide grant still covers them
+      // by prefix.
 
       // Embedded-baseline id gate (trust boundary, id+isEmbedded correlated only
       // here): when isEmbedded:true the id is REQUIRED + lowercase-UUID-validated
@@ -85,13 +88,18 @@ const handleCreateUpdate = ({ payload }: { readonly payload: typeof CreateUpdate
         isEmbedded: payload.isEmbedded ?? false,
       });
 
-      yield* validateUpdatePublishInput({
+      const manifestId = yield* validateUpdatePublishInput({
         runtimeVersion: payload.runtimeVersion,
         assets: payload.assets,
         extra: payload.extra,
         isRollback: payload.isRollback ?? false,
         manifestBody: toDbNull(payload.manifestBody),
         directiveBody: toDbNull(payload.directiveBody),
+      });
+      const updateId = yield* publishedUpdateId({
+        requestId: payload.id,
+        manifestId,
+        isEmbedded: payload.isEmbedded ?? false,
       });
 
       // SECURITY GATE: when a signature is present, verify it against the
@@ -111,55 +119,15 @@ const handleCreateUpdate = ({ payload }: { readonly payload: typeof CreateUpdate
 
       yield* assertAssetsExist(payload.assets);
 
-      // Publish gate BEFORE ensureBranchChannel — otherwise an actor with project
-      // ownership but no `update:create` on this environment would create branch +
-      // channel rows (and bypass the archived guard) before being rejected. The
-      // channel NAME is the environment segment, so gating at the environment
-      // applies per-environment grants + the protected-env guard; the channel is
-      // 1:1 with the branch here, so environment scope is the right granularity.
-      yield* assertAccess("update", "create", {
-        kind: "environment",
-        projectId: project.id,
-        environment: payload.branch,
-      });
+      const branchId = yield* resolvePublishBranch({ projectId: project.id, updateId, payload });
 
       const coordinator = yield* UpdateCoordinator;
-      const branchResult = yield* coordinator.ensureBranchChannel({
-        projectId: project.id,
-        branchName: payload.branch,
-      });
-      if (!branchResult.ok) {
-        return yield* new Conflict({ message: branchResult.message });
-      }
-      const branchValue = branchResult.value;
-
-      if (branchValue.branchCreated) {
-        yield* logAudit({
-          action: "branch.create",
-          resourceType: "branch",
-          resourceId: branchValue.branchId,
-          projectId: project.id,
-          metadata: { name: payload.branch, projectId: project.id, source: "update.create" },
-        });
-      }
-
-      if (branchValue.channelCreated) {
-        yield* logAudit({
-          action: "channel.create",
-          resourceType: "channel",
-          resourceId: branchValue.channelId,
-          projectId: project.id,
-          metadata: { name: payload.branch, projectId: project.id, source: "update.create" },
-        });
-      }
-
-      const publishResult = yield* coordinator.createUpdate({
-        coordinatorName: branchValue.branchId,
+      const publish = coordinator.createUpdate({
+        coordinatorName: branchId,
         payload: {
-          // Honour the client-chosen id (signed renders bind to it); absent on
-          // the unsigned path so the server generates one.
-          ...(payload.id === undefined ? {} : { id: payload.id }),
-          branchId: branchValue.branchId,
+          // Absent on the unsigned path so the server generates one.
+          ...(updateId === undefined ? {} : { id: updateId }),
+          branchId,
           runtimeVersion: payload.runtimeVersion,
           platform: payload.platform,
           message: payload.message,
@@ -182,6 +150,15 @@ const handleCreateUpdate = ({ payload }: { readonly payload: typeof CreateUpdate
           isEmbedded: payload.isEmbedded ?? false,
         },
       });
+      const publishResult = yield* payload.isEmbedded && updateId !== undefined
+        ? replacingBaseline(
+            {
+              baseline: { ...payload, projectId: project.id, id: updateId },
+              launchHash: payload.assets.find((asset) => asset.isLaunch)?.hash,
+            },
+            publish,
+          )
+        : publish;
       if (!publishResult.ok) {
         return yield* new Conflict({ message: publishResult.message });
       }
@@ -206,34 +183,28 @@ const updateRolloutPercentage = (id: string, percentage: number) =>
     const updateRepo = yield* UpdateRepo;
     const update = yield* updateRepo.findById({ id });
 
-    const branchRepo = yield* BranchRepo;
-    const branch = yield* branchRepo.findById({ id: update.branchId });
-    yield* assertProjectOwnership(branch.projectId);
+    const branch = yield* BranchRepo.use((repo) => repo.findById({ id: update.branchId }));
+    yield* assertProjectOwnership(branch.projectId, "Update");
+    yield* assertBranchWriteAccess("rollout", "update", branch);
 
-    // Per-channel rollout gate: gate on the owning channel's scope (oldest first
-    // if several map the branch); a channel-less branch gates on the branch name
-    // as its environment (per-env grants + protected-env guard still apply).
-    const channelRepoForGate = yield* ChannelRepo;
-    const owningChannel = yield* channelRepoForGate.findByBranchId({ branchId: update.branchId });
-    yield* owningChannel
-      ? assertAccess("rollout", "update", {
-          kind: "rollout",
-          projectId: branch.projectId,
-          environment: owningChannel.name,
-          channelId: owningChannel.id,
-        })
-      : assertAccess("rollout", "update", {
-          kind: "environment",
-          projectId: branch.projectId,
-          environment: branch.name,
-        });
+    const { updated, newerLiveId, newerId } = yield* updateRepo.updateRollout({
+      id,
+      branchId: branch.id,
+      percentage,
+    });
+    if (!updated) {
+      return yield* new Conflict({ message: rolloutRefusal({ update, newerLiveId, newerId }) });
+    }
 
-    yield* updateRepo.updateRollout({ id, percentage });
+    yield* logAudit({
+      action: "update.rollout",
+      resourceType: "update",
+      resourceId: id,
+      projectId: branch.projectId,
+      metadata: { from: update.rolloutPercentage, to: percentage },
+    });
 
-    const channelRepo = yield* ChannelRepo;
-    yield* channelRepo.bumpCacheVersionByBranch({ branchId: update.branchId });
-
-    return toApiUpdate(yield* updateRepo.findById({ id }));
+    return toApiUpdate({ ...update, rolloutPercentage: percentage });
   });
 
 export const UpdatesGroupLive = HttpApiBuilder.group(ManagementApi, "updates", (handlers) =>
@@ -243,6 +214,7 @@ export const UpdatesGroupLive = HttpApiBuilder.group(ManagementApi, "updates", (
       toApiBadRequestReadEffect(
         Effect.gen(function* () {
           yield* assertProjectOwnership(query.projectId);
+          yield* assertAccess("update", "read", { kind: "project", projectId: query.projectId });
 
           const repo = yield* UpdateRepo;
           const { page, limit, offset } = parsePagination(query);
@@ -253,6 +225,7 @@ export const UpdatesGroupLive = HttpApiBuilder.group(ManagementApi, "updates", (
             ...(query.branchId?.length ? { branchId: query.branchId } : {}),
             ...(query.platform ? { platform: query.platform } : {}),
             ...(query.runtimeVersion ? { runtimeVersion: query.runtimeVersion } : {}),
+            ...(query.fingerprintHash ? { fingerprintHash: query.fingerprintHash } : {}),
             ...(query.query ? { query: query.query } : {}),
             ...(query.isEmbedded === undefined ? {} : { isEmbedded: query.isEmbedded }),
             sort,
@@ -261,9 +234,6 @@ export const UpdatesGroupLive = HttpApiBuilder.group(ManagementApi, "updates", (
             offset,
           });
 
-          // Roles are project-wide (GITLAB-RBAC-SPEC §1): the update:read gate
-          // above already admitted the caller to the whole project — no
-          // per-branch filtering.
           return { items: items.map(toApiUpdate), total, page, limit };
         }),
       ),
@@ -284,6 +254,9 @@ export const UpdatesGroupLive = HttpApiBuilder.group(ManagementApi, "updates", (
           // covers it by prefix.
           const branchRepo = yield* BranchRepo;
           const branch = yield* branchRepo.findById({ id: branchId });
+          if (branch.projectId !== query.projectId) {
+            return yield* new NotFound({ message: "Branch not found" });
+          }
           yield* assertAccess("update", "read", {
             kind: "environment",
             projectId: query.projectId,
@@ -309,7 +282,7 @@ export const UpdatesGroupLive = HttpApiBuilder.group(ManagementApi, "updates", (
           const update = yield* updateRepo.findById({ id: params.id });
           const branchRepo = yield* BranchRepo;
           const branch = yield* branchRepo.findById({ id: update.branchId });
-          yield* assertProjectOwnership(branch.projectId);
+          yield* assertProjectOwnership(branch.projectId, "Update");
           yield* assertAccess("update", "read", {
             kind: "environment",
             projectId: branch.projectId,
@@ -322,23 +295,8 @@ export const UpdatesGroupLive = HttpApiBuilder.group(ManagementApi, "updates", (
     .handle("getGroup", ({ params }) =>
       toApiBadRequestReadEffect(
         Effect.gen(function* () {
-          const updateRepo = yield* UpdateRepo;
-          const updates = yield* updateRepo.findByGroupId({ groupId: params.groupId });
-          if (updates.length === 0) {
-            return yield* new NotFound({ message: "Update group not found" });
-          }
-          const branchRepo = yield* BranchRepo;
-          const [firstUpdate] = updates;
-          if (!firstUpdate) {
-            return yield* new NotFound({ message: "Update group not found" });
-          }
-          const branch = yield* branchRepo.findById({ id: firstUpdate.branchId });
-          yield* assertProjectOwnership(branch.projectId);
-          yield* assertAccess("update", "read", {
-            kind: "environment",
-            projectId: branch.projectId,
-            environment: branch.name,
-          });
+          const updates = yield* findUpdateGroup(params.groupId);
+          yield* assertUpdatesAccess(updates, "read");
           return { items: updates.map(toApiUpdate) };
         }),
       ),
@@ -350,7 +308,7 @@ export const UpdatesGroupLive = HttpApiBuilder.group(ManagementApi, "updates", (
           const update = yield* updateRepo.findById({ id: params.id });
           const branchRepo = yield* BranchRepo;
           const branch = yield* branchRepo.findById({ id: update.branchId });
-          yield* assertProjectOwnership(branch.projectId);
+          yield* assertProjectOwnership(branch.projectId, "Update");
           yield* assertAccess("update", "read", {
             kind: "environment",
             projectId: branch.projectId,
@@ -376,25 +334,9 @@ export const UpdatesGroupLive = HttpApiBuilder.group(ManagementApi, "updates", (
             projectId: source.projectId,
           });
 
-          // Per-channel publish gate on the destination channel (allow/deny grants
-          // apply); a branch-only destination gates on the branch name as its
-          // environment. Runs before the republish write.
-          const { channelId } = destination;
-          yield* channelId === null
-            ? assertAccess("update", "create", {
-                kind: "environment",
-                projectId: source.projectId,
-                environment: destination.environmentName,
-              })
-            : assertAccess("update", "create", {
-                kind: "update",
-                projectId: source.projectId,
-                environment: destination.environmentName,
-                channelId,
-              });
-
           const republishUpdates = yield* prepareRepublishUpdates({
             payload,
+            projectId: source.projectId,
             sourceUpdates: source.sourceUpdates,
           });
           const coordinator = yield* UpdateCoordinator;
@@ -403,6 +345,7 @@ export const UpdatesGroupLive = HttpApiBuilder.group(ManagementApi, "updates", (
             payload: {
               branchId: destination.branchId,
               message: toDbNull(payload.message),
+              rolloutPercentage: payload.rolloutPercentage ?? 100,
               updates: republishUpdates,
             },
           });
@@ -432,13 +375,13 @@ export const UpdatesGroupLive = HttpApiBuilder.group(ManagementApi, "updates", (
       ),
     )
     .handle("editRollout", ({ params, payload }) =>
-      toApiBadRequestReadEffect(updateRolloutPercentage(params.id, payload.percentage)),
+      toApiWriteEffect(updateRolloutPercentage(params.id, payload.percentage)),
     )
     .handle("completeRollout", ({ params }) =>
-      toApiBadRequestReadEffect(updateRolloutPercentage(params.id, 100)),
+      toApiWriteEffect(updateRolloutPercentage(params.id, 100)),
     )
     .handle("revertRollout", ({ params }) =>
-      toApiBadRequestReadEffect(updateRolloutPercentage(params.id, 0)),
+      toApiWriteEffect(updateRolloutPercentage(params.id, 0)),
     )
     .handle("reserveSourcemap", handleReserveSourcemap)
     .handle("completeSourcemap", handleCompleteSourcemap)

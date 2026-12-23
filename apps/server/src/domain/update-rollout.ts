@@ -27,6 +27,17 @@ export const collectServableUpdates = <T extends RolloutCandidate>(
     : [...current, ...collectServableUpdates(rest)];
 };
 
+/**
+ * Whether every device gets the same update from these candidates, so one
+ * response may be cached for all of them: the first one not reverted to 0% is
+ * at 100%, and whatever comes after it is never reached.
+ *
+ * Pass the candidates that are left after filtering. A fully rolled out update
+ * that was filtered out could otherwise hide a partial one behind it.
+ */
+export const isSameForEveryDevice = (candidates: readonly RolloutCandidate[]): boolean =>
+  collectServableUpdates(candidates)[0]?.rollout_percentage === 100;
+
 const isInRollout = (updateId: string, easClientId: string, rolloutPercentage: number) =>
   Effect.gen(function* () {
     const service = yield* CryptoService;

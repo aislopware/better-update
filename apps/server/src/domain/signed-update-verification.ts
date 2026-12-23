@@ -1,3 +1,4 @@
+import { fromBase64, toBase64 } from "@better-update/encoding";
 import {
   CODE_SIGNING_ALG,
   extractLeafCertificatePem,
@@ -8,6 +9,10 @@ import { Effect } from "effect";
 
 import { BadRequest } from "../errors";
 import { CryptoService } from "./crypto-service";
+
+/** Whether `Data(base64Encoded:)`, which expo-updates on iOS decodes `sig` with, takes it. */
+const isStrictBase64 = (value: string) =>
+  Effect.try(() => toBase64(fromBase64(value)) === value).pipe(Effect.orElseSucceed(() => false));
 
 /**
  * Verify a code-signed update at PUBLISH time so an unverifiable or wrong-alg
@@ -22,11 +27,12 @@ import { CryptoService } from "./crypto-service";
  *  (b) Require `alg === rsa-v1_5-sha256` (the ONLY value SDK56 verifies, default
  *      when absent — mirroring the device's `parseFromString(null) => RSA_SHA256`).
  *      Any other alg (notably ECDSA) is rejected — this gates ECDSA OFF the wire.
- *  (c) Require a certificate chain (a signed update with no chain can never be
+ *  (c) Require padded base64 without whitespace: iOS decodes nothing else.
+ *  (d) Require a certificate chain (a signed update with no chain can never be
  *      device-verified) and extract the leaf cert (first PEM block).
- *  (d) The signed body bytes are `manifestBody ?? directiveBody` — the exact
+ *  (e) The signed body bytes are `manifestBody ?? directiveBody` — the exact
  *      bytes that will be served verbatim on the signed part.
- *  (e) Verify the signature against the leaf cert's public key. A false result OR
+ *  (f) Verify the signature against the leaf cert's public key. A false result OR
  *      a CryptoError (malformed cert/sig) is rejected.
  */
 export const verifySignedUpdate = (params: {
@@ -52,6 +58,13 @@ export const verifySignedUpdate = (params: {
       if (alg !== CODE_SIGNING_ALG) {
         return yield* new BadRequest({
           message: `unsupported code-signing alg: ${alg}; only ${CODE_SIGNING_ALG} is accepted`,
+        });
+      }
+
+      if (!(yield* isStrictBase64(parsed.sig))) {
+        return yield* new BadRequest({
+          message:
+            "the signature's sig value must be base64 with its = padding and without spaces; iOS devices cannot decode other forms",
         });
       }
 

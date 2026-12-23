@@ -22,7 +22,8 @@ export const parseUpdateSort = (
 };
 
 const DEFAULT_PATCH_BASE_LIMIT = 10;
-const MAX_PATCH_BASE_LIMIT = 50;
+// A window of 50 bases and the update being published, which is the newest row.
+const MAX_PATCH_BASE_LIMIT = 51;
 
 export const clampPatchBaseLimit = (limit: number | undefined): number => {
   if (limit === undefined || !Number.isFinite(limit) || limit < 1) {
