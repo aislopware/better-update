@@ -5,6 +5,8 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,6 +15,7 @@ import path from "node:path";
 import { NodeFileSystem } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { Effect, Layer } from "effect";
+import { TestConsole } from "effect/testing";
 
 import { materializeEnvFile, usesReactNativeConfig } from "./env-materialize";
 import { makeOutputModeLayer } from "./output-mode";
@@ -117,6 +120,69 @@ describe(materializeEnvFile, () => {
         // Untouched committed keys preserved.
         expect(env).toContain("APP_ID=com.example.demoapp");
         expect(env).toContain("LOCAL_ONLY=keep-me");
+      } finally {
+        project.dispose();
+      }
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("writes a value with `$` unchanged, readable by the current user only", () =>
+    Effect.gen(function* () {
+      const project = setupProject({ packageJson: RNC_PKG, env: "API_PASSWORD=dev\nLAST=1\n" });
+      try {
+        yield* materializeEnvFile({
+          projectRoot: project.root,
+          envVars: { API_PASSWORD: "pa$$word$&" },
+        });
+        expect(readFileSync(project.envPath, "utf8")).toBe("API_PASSWORD=pa$$word$&\nLAST=1\n");
+        expect((statSync(project.envPath).mode % 0o1000).toString(8)).toBe("600");
+      } finally {
+        project.dispose();
+      }
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("leaves out a value with a line break, and names it", () =>
+    Effect.gen(function* () {
+      const project = setupProject({ packageJson: RNC_PKG, env: "SIGNING_KEY=committed\n" });
+      try {
+        yield* materializeEnvFile({
+          projectRoot: project.root,
+          envVars: {
+            SIGNING_KEY: "first\nAPI_URL=injected",
+            CR: "a\rb",
+            // Pasted with its line break, which the reader ignores.
+            APP_ID: "com.example.app\n",
+          },
+        });
+        expect(readFileSync(project.envPath, "utf8")).toBe(
+          "SIGNING_KEY=committed\nAPP_ID=com.example.app\n",
+        );
+        const lines = (yield* TestConsole.logLines).join("\n");
+        expect(lines).toContain("Left out SIGNING_KEY, CR:");
+        expect(lines).toContain("Materialized 1 environment variable(s)");
+        expect(lines).not.toContain("injected");
+      } finally {
+        project.dispose();
+      }
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("fails, and claims nothing, when the .env cannot be written", () =>
+    Effect.gen(function* () {
+      const project = setupProject({ packageJson: RNC_PKG });
+      // A link to itself: neither readable nor writable, for root too.
+      symlinkSync(".env", project.envPath);
+      try {
+        const error = yield* materializeEnvFile({
+          projectRoot: project.root,
+          envVars: { APP_ID: "com.example.app" },
+        }).pipe(Effect.flip);
+        expect(error).toMatchObject({
+          _tag: "BuildFailedError",
+          message: expect.stringContaining(project.envPath),
+        });
+        expect(yield* TestConsole.logLines).toStrictEqual([]);
       } finally {
         project.dispose();
       }

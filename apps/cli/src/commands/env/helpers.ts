@@ -1,9 +1,12 @@
 import { resolveEnvVarOverrides } from "@better-update/api";
-import { Data, Effect } from "effect";
+import { parseDotenvEntries } from "@better-update/dotenv";
+import { Data, Effect, FileSystem } from "effect";
+import { partition } from "es-toolkit";
 
 import type { EnvVar, EnvVarListScope } from "@better-update/api";
 
 import { InvalidArgumentError } from "../../lib/exit-codes";
+import { printNotice } from "../../lib/output";
 import { resolveEnvironmentScope } from "../../lib/profile-env";
 
 import type { BuildProfile } from "../../lib/build-profile";
@@ -123,45 +126,26 @@ export const optionalCell = (value: string | null | undefined): string => {
   return value;
 };
 
-const DOTENV_LINE = /^\s*(?:export\s+)?(?<key>[A-Z][A-Z0-9_]*)\s*=\s*(?<value>.*?)\s*$/u;
+/** The names the server accepts for a variable. */
+const ENV_VAR_KEY = /^[A-Z][A-Z0-9_]*$/u;
 
-const stripQuotes = (raw: string): string => {
-  if (raw.length < 2) {
-    return raw;
-  }
-  const [first] = raw;
-  const last = raw.at(-1);
-  const quoted = (first === '"' && last === '"') || (first === "'" && last === "'");
-  return quoted ? raw.slice(1, -1) : raw;
-};
-
-export interface DotenvEntry {
-  readonly key: string;
-  readonly value: string;
-}
-
-const parseDotenvLine = (rawLine: string): DotenvEntry | undefined => {
-  const line = rawLine.trim();
-  if (line === "" || line.startsWith("#")) {
-    return undefined;
-  }
-  const match = DOTENV_LINE.exec(line);
-  if (!match) {
-    return undefined;
-  }
-  const [, key, rawValue] = match;
-  if (key === undefined || rawValue === undefined) {
-    return undefined;
-  }
-  return { key, value: stripQuotes(rawValue) };
-};
-
-/** Parse a dotenv file's `KEY=VALUE` lines (comments + blanks skipped, quotes stripped). */
-export const parseDotenv = (content: string): readonly DotenvEntry[] =>
-  content
-    .split(/\r?\n/u)
-    .map(parseDotenvLine)
-    .filter((entry): entry is DotenvEntry => entry !== undefined);
+/** The variables of a dotenv file, saying which ones are left out for their name. */
+export const readDotenvFile = (file: string) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const [entries, refused] = partition(
+      parseDotenvEntries(yield* fs.readFileString(file)),
+      (entry) => ENV_VAR_KEY.test(entry.key),
+    );
+    if (refused.length > 0) {
+      yield* printNotice(
+        `Skipped ${String(refused.length)} key(s) that are not uppercase letters, digits and underscores: ${refused
+          .map((entry) => entry.key)
+          .join(", ")}.`,
+      );
+    }
+    return entries;
+  });
 
 const ENV_VARS_PAGE_LIMIT = 100;
 // Backstop against a buggy `hasMore` looping forever: the server caps each scope

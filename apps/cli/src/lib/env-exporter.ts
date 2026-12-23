@@ -1,14 +1,20 @@
-import { Effect } from "effect";
+import { BULK_IMPORT_MAX_ENTRIES } from "@better-update/api";
+import { Console, Effect } from "effect";
+import { chunk, sumBy } from "es-toolkit";
 
 import { openFromDownload, sealForUpload } from "../application/credential-cipher";
 import { openEnvVaultSessionInteractive } from "../application/env-vault-access";
+import { wrapUnlessAuthError } from "./auth-errors";
 import { requireSecretString } from "./credential-secret";
-import { EnvExportError } from "./exit-codes";
+import { EnvExportError, PartialCompletionError } from "./exit-codes";
+import { formatCause } from "./format-error";
 import { printHuman } from "./output";
+import { OutputMode } from "./output-mode";
+import { runInOrder } from "./run-in-order";
 
 import type { VaultSession } from "../application/credential-cipher";
 import type { ApiClient } from "../services/api-client";
-import type { OutputMode } from "./output-mode";
+import type { AuthRequiredError } from "./exit-codes";
 
 // Any of the org's environments (built-in or user-defined); the server is the
 // source of truth, so the CLI only format-checks names.
@@ -92,16 +98,18 @@ export const exportDecryptedEnvVars = (
   environment: EnvironmentName,
 ): Effect.Effect<
   readonly DecryptedEnvVar[],
-  EnvExportError,
+  AuthRequiredError | EnvExportError,
   Effect.Services<ReturnType<typeof openEnvVaultSessionInteractive>>
 > =>
   Effect.gen(function* () {
     const result = yield* api["env-vars"].export({ query: { projectId, environment } }).pipe(
       Effect.mapError(
-        (cause) =>
-          new EnvExportError({
-            message: `Failed to export environment variables for "${environment}": ${String(cause)}`,
-          }),
+        wrapUnlessAuthError(
+          (cause) =>
+            new EnvExportError({
+              message: `Failed to export environment variables for "${environment}": ${String(cause)}`,
+            }),
+        ),
       ),
     );
     if (result.items.length === 0) {
@@ -109,10 +117,12 @@ export const exportDecryptedEnvVars = (
     }
     const session = yield* openEnvVaultSessionInteractive(api).pipe(
       Effect.mapError(
-        (cause) =>
-          new EnvExportError({
-            message: `Could not unlock the credential vault to decrypt environment variables: ${cause.message}`,
-          }),
+        wrapUnlessAuthError(
+          (cause) =>
+            new EnvExportError({
+              message: `Could not unlock the credential vault to decrypt environment variables: ${formatCause(cause)}`,
+            }),
+        ),
       ),
     );
     return yield* decryptEnvVars(session, result.items);
@@ -122,6 +132,16 @@ export interface PullEnvVarsOptions {
   readonly projectId: string;
   readonly environment: string;
 }
+
+const describeLoaded = (environment: string, items: readonly DecryptedEnvVar[]): string =>
+  items.length === 0
+    ? `No environment variables found for the "${environment}" environment.`
+    : `Environment variables loaded from the "${environment}" environment: ${items
+        .map((item) => item.key)
+        .join(", ")}`;
+
+const toEnvironment = (items: readonly DecryptedEnvVar[]): Record<string, string> =>
+  Object.fromEntries(items.map((item) => [item.key, item.value]));
 
 /**
  * Pull + decrypt environment variables flattened into a key/value map for
@@ -133,7 +153,7 @@ export const pullEnvVars = (
   { projectId, environment }: PullEnvVarsOptions,
 ): Effect.Effect<
   Record<string, string>,
-  EnvExportError,
+  AuthRequiredError | EnvExportError,
   OutputMode | Effect.Services<ReturnType<typeof openEnvVaultSessionInteractive>>
 > =>
   Effect.gen(function* () {
@@ -144,15 +164,37 @@ export const pullEnvVars = (
       });
     }
     const items = yield* exportDecryptedEnvVars(api, projectId, validated);
-    yield* printHuman(
-      items.length === 0
-        ? `No environment variables found for the "${validated}" environment.`
-        : `Environment variables loaded from the "${validated}" environment: ${items
-            .map((item) => item.key)
-            .join(", ")}`,
-    );
-    return Object.fromEntries(items.map((item) => [item.key, item.value]));
+    yield* printHuman(describeLoaded(validated, items));
+    return toEnvironment(items);
   });
+
+/**
+ * {@link pullEnvVars} for a wrapped command. It reports on stderr, because stdout is the
+ * command's own. Best effort: when the variables cannot be loaded (an expired login, no
+ * vault access) it says so, and the command runs without them.
+ */
+export const pullEnvVarsForCommand = (
+  api: ApiClient,
+  { projectId, environment }: PullEnvVarsOptions,
+): Effect.Effect<
+  Record<string, string>,
+  never,
+  OutputMode | Effect.Services<ReturnType<typeof openEnvVaultSessionInteractive>>
+> =>
+  Effect.gen(function* () {
+    const items = yield* exportDecryptedEnvVars(api, projectId, environment);
+    const mode = yield* OutputMode;
+    if (!mode.json) {
+      yield* Console.error(describeLoaded(environment, items));
+    }
+    return toEnvironment(items);
+  }).pipe(
+    Effect.catch((error) =>
+      Console.error(
+        `Warning: running without the "${environment}" environment variables: ${error.message}`,
+      ).pipe(Effect.as({})),
+    ),
+  );
 
 export interface EnvEntryInput {
   readonly key: string;
@@ -160,9 +202,19 @@ export interface EnvEntryInput {
   readonly visibility: "plaintext" | "sensitive";
 }
 
+interface BulkImportCounts {
+  readonly created: number;
+  readonly updated: number;
+  readonly skipped: number;
+}
+
+const savedCount = (results: readonly BulkImportCounts[]): number =>
+  sumBy(results, (result) => result.created + result.updated);
+
 /**
- * Seal each entry for every target environment and bulk-upsert them. Unlocks the
- * vault once; the server stores only the sealed envelopes (never the plaintext).
+ * Seal each entry for every target environment and bulk-upsert them, in as many
+ * requests as the server's limit needs. Unlocks the vault once; the server stores only
+ * the sealed envelopes (never the plaintext). `skipped` counts repeated keys.
  */
 export const uploadEnvVars = (
   api: ApiClient,
@@ -175,23 +227,27 @@ export const uploadEnvVars = (
 ) =>
   Effect.gen(function* () {
     const session = yield* openEnvVaultSessionInteractive(api);
+    // The last value of a repeated key wins. The server would do the same, but only
+    // within one request: split over two, the key would get a revision for each.
+    const entries = [...new Map(params.entries.map((entry) => [entry.key, entry])).values()];
+    const repeated = (params.entries.length - entries.length) * params.environments.length;
     const pairs = params.environments.flatMap((environment) =>
-      params.entries.map((entry) => ({ ...entry, environment })),
+      entries.map((entry) => ({ entry, environment })),
     );
     const sealed = yield* Effect.forEach(
       pairs,
-      (pair) =>
+      ({ entry, environment }) =>
         Effect.map(
           sealForUpload({
             session,
             credentialType: "envVarValue",
-            metadata: { key: pair.key, environment: pair.environment },
-            secret: { value: pair.value },
+            metadata: { key: entry.key, environment },
+            secret: { value: entry.value },
           }),
           (envelope) => ({
-            key: pair.key,
-            environment: pair.environment,
-            visibility: pair.visibility,
+            key: entry.key,
+            environment,
+            visibility: entry.visibility,
             value: {
               id: envelope.id,
               ciphertext: envelope.ciphertext,
@@ -205,11 +261,35 @@ export const uploadEnvVars = (
         ),
       { concurrency: 8 },
     );
-    return yield* api["env-vars"].bulkImport({
-      payload: {
-        scope: params.scope,
-        ...(params.projectId === undefined ? {} : { projectId: params.projectId }),
-        entries: sealed,
+    const describeSaved = (saved: readonly BulkImportCounts[]): string =>
+      `${String(savedCount(saved))} of ${String(sealed.length)} values were saved. ` +
+      "Run the command again to finish; it is safe to repeat.";
+    const results = yield* runInOrder({
+      items: chunk(sealed, BULK_IMPORT_MAX_ENTRIES),
+      runOne: (batch, markLive: (live: BulkImportCounts) => Effect.Effect<void>) =>
+        api["env-vars"]
+          .bulkImport({
+            payload: {
+              scope: params.scope,
+              ...(params.projectId === undefined ? {} : { projectId: params.projectId }),
+              entries: batch,
+            },
+          })
+          .pipe(Effect.tap(markLive)),
+      onPartial: ({ live, error }) => {
+        const detail = describeSaved(live);
+        return new PartialCompletionError({
+          message: `${formatCause(error)}\n${detail}`,
+          failure: error,
+          data: { saved: savedCount(live), total: sealed.length },
+          detail,
+        });
       },
+      describeLive: describeSaved,
     });
+    return {
+      created: sumBy(results, (result) => result.created),
+      updated: sumBy(results, (result) => result.updated),
+      skipped: repeated + sumBy(results, (result) => result.skipped),
+    };
   });

@@ -66,6 +66,28 @@ export const pullBuildEnv = (api: ApiClient, projectId: string, profile: BuildPr
   );
 
 /**
+ * The env an `--environment` / `--profile` pair selects, and the scope it came
+ * from: the scope's server vars with the profile's `env` block on top, as
+ * {@link pullBuildEnv} gives a build.
+ */
+export const pullSelectedEnv = (
+  api: ApiClient,
+  params: {
+    readonly projectRoot: string;
+    readonly projectId: string;
+    readonly environment: string | undefined;
+    readonly profileName: string | undefined;
+  },
+) =>
+  Effect.gen(function* () {
+    const profile = yield* readOptionalProfile(params.projectRoot, params.profileName);
+    const environment = resolveEnvironmentScope(params.environment, profile);
+    yield* params.environment === undefined ? announceProfileEnvironment(profile) : Effect.void;
+    const remote = yield* pullEnvVars(api, { projectId: params.projectId, environment });
+    return { environment, envVars: overlayProfileEnv(remote, profile) };
+  });
+
+/**
  * Item-shaped overlay for `env pull`/`env export`: server entries the profile
  * overrides are replaced, profile-only keys are appended, and the combined set
  * is re-sorted so the key-order invariant of `exportDecryptedEnvVars` holds.

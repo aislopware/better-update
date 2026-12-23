@@ -1,13 +1,15 @@
 import path from "node:path";
 
+import { formatDotenvValue } from "@better-update/dotenv";
 import { FileSystem, Effect } from "effect";
 import { Command, Flag } from "effect/cli";
 
 import { exportDecryptedEnvVars } from "../../lib/env-exporter";
-import { InvalidArgumentError } from "../../lib/exit-codes";
+import { EnvExportError, InvalidArgumentError } from "../../lib/exit-codes";
 import { InteractiveMode } from "../../lib/interactive-mode";
 import { printHuman } from "../../lib/output";
 import { optionalFlag } from "../../lib/params";
+import { namesOpenDescriptor, writePrivateFile } from "../../lib/private-file";
 import { overlayProfileEnvItems, readOptionalProfile } from "../../lib/profile-env";
 import { readProjectId } from "../../lib/project-link";
 import { promptConfirm } from "../../lib/prompts";
@@ -22,16 +24,27 @@ const DEFAULT_PATH = ".env.local";
 
 const escapeShellSingleQuoted = (value: string): string => value.replaceAll("'", String.raw`'\''`);
 
-const escapeDotenvDoubleQuoted = (value: string): string =>
-  // Escape backslash first, then ", $ (to avoid shell expansion when sourced),
-  // and convert real newlines to literal \n so the file stays single-line per
-  // entry (dotenv parsers re-expand on read).
-  `"${value
-    .replaceAll("\\", String.raw`\\`)
-    .replaceAll('"', String.raw`\"`)
-    .replaceAll("$", String.raw`\$`)
-    .replaceAll("\n", String.raw`\n`)
-    .replaceAll("\r", String.raw`\r`)}"`;
+/**
+ * The dotenv file's text. Fails naming the variables that no quote style can hold, as a
+ * wrong value in the file would go unnoticed.
+ */
+const formatDotenvFile = (
+  items: readonly { readonly key: string; readonly value: string }[],
+): Effect.Effect<string, EnvExportError> =>
+  Effect.gen(function* () {
+    const lines = items.map(({ key, value }) => ({ key, formatted: formatDotenvValue(value) }));
+    const unwritable = lines.filter((line) => line.formatted === undefined).map((line) => line.key);
+    if (unwritable.length > 0) {
+      return yield* new EnvExportError({
+        message:
+          `A dotenv file cannot hold the value of ${unwritable.join(", ")}: it mixes quotes, ` +
+          "backslashes or carriage returns that no quote style can carry, or needs quotes " +
+          "and ends in a backslash. " +
+          "Use `env pull --stdout` or `env exec` instead.",
+      });
+    }
+    return `${lines.map((line) => `${line.key}=${String(line.formatted)}`).join("\n")}\n`;
+  });
 
 const printStdout = (
   items: readonly { readonly key: string; readonly value: string }[],
@@ -48,6 +61,7 @@ const writeDotenvFile = (params: {
   readonly force: boolean;
 }) =>
   Effect.gen(function* () {
+    const body = yield* formatDotenvFile(params.items);
     const fs = yield* FileSystem.FileSystem;
     const exists = yield* fs.exists(params.targetPath).pipe(Effect.orElseSucceed(() => false));
     if (exists && !params.force) {
@@ -65,11 +79,11 @@ const writeDotenvFile = (params: {
         return false;
       }
     }
-    const body = `${params.items
-      .map((item) => `${item.key}=${escapeDotenvDoubleQuoted(item.value)}`)
-      .join("\n")}\n`;
-    yield* fs.writeFileString(params.targetPath, body);
-    yield* printHuman(`Wrote ${String(params.items.length)} env vars to ${params.targetPath}`);
+    yield* writePrivateFile(params.targetPath, body);
+    // On Linux a line on stdout would overwrite the start of what `/dev/stdout` just got.
+    if (!namesOpenDescriptor(params.targetPath)) {
+      yield* printHuman(`Wrote ${String(params.items.length)} env vars to ${params.targetPath}`);
+    }
     return true;
   });
 

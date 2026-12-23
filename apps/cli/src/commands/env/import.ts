@@ -1,4 +1,4 @@
-import { FileSystem, Effect } from "effect";
+import { Effect } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 
 import { uploadEnvVars } from "../../lib/env-exporter";
@@ -6,7 +6,7 @@ import { printHuman } from "../../lib/output";
 import { readProjectId } from "../../lib/project-link";
 import { runCommand } from "../../lib/run-command";
 import { apiClient } from "../../services/api-client";
-import { parseDotenv, parseEnvironmentsArg } from "./helpers";
+import { parseEnvironmentsArg, readDotenvFile } from "./helpers";
 
 export const importCommand = Command.make(
   "import",
@@ -25,9 +25,7 @@ export const importCommand = Command.make(
   },
   Effect.fn(
     function* (args) {
-      const fs = yield* FileSystem.FileSystem;
-      const content = yield* fs.readFileString(args.file);
-      const entries = parseDotenv(content).map((entry) => ({
+      const entries = (yield* readDotenvFile(args.file)).map((entry) => ({
         key: entry.key,
         value: entry.value,
         visibility: args.visibility,

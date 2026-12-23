@@ -13,14 +13,15 @@ import { toBase64 } from "@better-update/encoding";
 import { NodeFileSystem, NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { Data, Effect, Exit, Layer } from "effect";
+import { TestConsole } from "effect/testing";
 
 import type { Identity } from "@better-update/credentials-crypto";
 
 import { CliRuntime } from "../services/cli-runtime";
 import { DeviceUnlockMemoLive } from "../services/device-unlock-memo";
 import { IdentityStore } from "../services/identity-store";
-import { pullEnvVars } from "./env-exporter";
-import { EnvExportError } from "./exit-codes";
+import { pullEnvVars, pullEnvVarsForCommand, uploadEnvVars } from "./env-exporter";
+import { AuthRequiredError, EnvExportError, PartialCompletionError } from "./exit-codes";
 import { makeInteractiveModeLayer } from "./interactive-mode";
 import { makeOutputModeLayer } from "./output-mode";
 import { failureError } from "./test-utils";
@@ -204,6 +205,19 @@ describe(pullEnvVars, () => {
     }),
   );
 
+  it.effect("lets a refused login through, so the command can offer a new one", () =>
+    Effect.gen(function* () {
+      const vault = yield* makeTestVault;
+      const refused = new AuthRequiredError({ message: "Your login is no longer valid." });
+      const api = buildApi(vault, () => Effect.fail(refused));
+      const error = yield* pullEnvVars(api, { projectId: "p_1", environment: "production" }).pipe(
+        Effect.provide(Layer.mergeAll(NodeServices.layer, vaultLayer(vault.identity.privateKey))),
+        Effect.flip,
+      );
+      expect(error).toBe(refused);
+    }),
+  );
+
   it("lists the loaded variable names in human mode (names only, never values)", async () => {
     const lines: string[] = [];
     const spy = vi.spyOn(console, "log").mockImplementation((value: unknown) => {
@@ -287,6 +301,145 @@ describe(pullEnvVars, () => {
         Effect.exit,
       );
       expect(Exit.isFailure(exit)).toBe(true);
+    }),
+  );
+});
+
+describe(pullEnvVarsForCommand, () => {
+  it.effect("names the loaded variables on stderr, as stdout is the command's own", () =>
+    Effect.gen(function* () {
+      const vault = yield* makeTestVault;
+      const items = [
+        sealEnvVar(vault, {
+          key: "SECRET",
+          environment: "production",
+          visibility: "sensitive",
+          value: "xyz",
+        }),
+      ];
+      const api = buildApi(vault, () => Effect.succeed({ environment: "production", items }));
+      const result = yield* pullEnvVarsForCommand(api, {
+        projectId: "p_1",
+        environment: "production",
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            vaultLayer(vault.identity.privateKey, { json: false }),
+          ),
+        ),
+      );
+      expect(result).toStrictEqual({ SECRET: "xyz" });
+      expect(yield* TestConsole.logLines).toStrictEqual([]);
+      expect(yield* TestConsole.errorLines).toStrictEqual([
+        'Environment variables loaded from the "production" environment: SECRET',
+      ]);
+    }),
+  );
+
+  it.effect("goes on without the variables when they cannot be loaded, and says why", () =>
+    Effect.gen(function* () {
+      const vault = yield* makeTestVault;
+      const api = buildApi(vault, () =>
+        Effect.fail(new AuthRequiredError({ message: "Your login is no longer valid." })),
+      );
+      const result = yield* pullEnvVarsForCommand(api, {
+        projectId: "p_1",
+        environment: "production",
+      }).pipe(
+        Effect.provide(Layer.mergeAll(NodeServices.layer, vaultLayer(vault.identity.privateKey))),
+      );
+      expect(result).toStrictEqual({});
+      expect(yield* TestConsole.logLines).toStrictEqual([]);
+      expect(yield* TestConsole.errorLines).toStrictEqual([
+        'Warning: running without the "production" environment variables: Your login is no longer valid.',
+      ]);
+    }),
+  );
+});
+
+describe(uploadEnvVars, () => {
+  interface SentEntry {
+    readonly key: string;
+    readonly environment: string;
+  }
+
+  /** Accepts `accepted` requests, then refuses, and records the entries of each. */
+  const uploadTo = (
+    entries: readonly { readonly key: string; readonly value: string }[],
+    { accepted = Infinity }: { readonly accepted?: number } = {},
+  ) =>
+    Effect.gen(function* () {
+      const vault = yield* makeTestVault;
+      const requests: (readonly SentEntry[])[] = [];
+      const base = buildApi(vault, () => Effect.die("not used"));
+      const api = {
+        ...base,
+        "env-vars": {
+          bulkImport: ({ payload }: { payload: { entries: readonly SentEntry[] } }) =>
+            Effect.suspend(() => {
+              if (requests.length >= accepted) {
+                return Effect.fail(new TestApiError({ message: "boom" }));
+              }
+              requests.push(payload.entries);
+              return Effect.succeed({
+                created: payload.entries.length - 1,
+                updated: 1,
+                skipped: 0,
+              });
+            }),
+        },
+      } as unknown as ApiClient;
+      const exit = yield* uploadEnvVars(api, {
+        scope: "project",
+        projectId: "p_1",
+        environments: ["development", "production"],
+        entries: entries.map((entry) => ({ ...entry, visibility: "plaintext" as const })),
+      }).pipe(
+        Effect.provide(Layer.mergeAll(NodeServices.layer, vaultLayer(vault.identity.privateKey))),
+        Effect.exit,
+      );
+      return { exit, requests };
+    });
+
+  const manyEntries = Array.from({ length: 160 }, (_, index) => ({
+    key: `KEY_${String(index)}`,
+    value: "example",
+  }));
+
+  it.effect("splits an import that is over the limit of one request", () =>
+    Effect.gen(function* () {
+      const { exit, requests } = yield* uploadTo(manyEntries);
+      expect(requests.map((entries) => entries.length)).toStrictEqual([300, 20]);
+      expect(exit).toStrictEqual(Exit.succeed({ created: 318, updated: 2, skipped: 0 }));
+    }),
+  );
+
+  it.effect("sends a repeated key once and counts the other as skipped", () =>
+    Effect.gen(function* () {
+      const { exit, requests } = yield* uploadTo([...manyEntries, { key: "KEY_0", value: "last" }]);
+      expect(requests.flat()).toHaveLength(320);
+      expect(exit).toStrictEqual(Exit.succeed({ created: 318, updated: 2, skipped: 2 }));
+    }),
+  );
+
+  it.effect("says how much was saved when a later request fails", () =>
+    Effect.gen(function* () {
+      const { exit } = yield* uploadTo(manyEntries, { accepted: 1 });
+      const error = failureError(exit);
+      expect(error).toBeInstanceOf(PartialCompletionError);
+      expect(error).toMatchObject({
+        failure: { _tag: "TestApiError" },
+        data: { saved: 300, total: 320 },
+        detail: expect.stringContaining("300 of 320 values were saved."),
+      });
+    }),
+  );
+
+  it.effect("passes the failure of the first request through", () =>
+    Effect.gen(function* () {
+      const { exit } = yield* uploadTo(manyEntries, { accepted: 0 });
+      expect(failureError(exit)).toBeInstanceOf(TestApiError);
     }),
   );
 });

@@ -2,9 +2,13 @@ import path from "node:path";
 
 import { asRecord } from "@better-update/type-guards";
 import { FileSystem, Effect } from "effect";
+import { partition } from "es-toolkit";
 
 import { setEnvVars } from "./dotenv-file";
-import { printHuman } from "./output";
+import { BuildFailedError } from "./exit-codes";
+import { formatCause } from "./format-error";
+import { printHuman, printNotice } from "./output";
+import { writePrivateFile } from "./private-file";
 
 import type { OutputMode } from "./output-mode";
 
@@ -63,21 +67,31 @@ export interface MaterializeEnvFileParams {
  * - WITHOUT react-native-config → no-op; the build still gets the env via the
  *   existing process.env injection, so nothing is lost and no stray file appears.
  *
- * Best-effort and non-fatal. Expo never reaches here (the caller gates on
- * non-Expo). An empty env set is a clean no-op, so this is safe to ship before
- * the server's env-vault is populated.
+ * The file is read line by line, so a value with a line break is left out with a
+ * notice: many such variables (a PEM key) are not meant for the app. A failed write
+ * fails the build, which would otherwise ship the committed values. Expo never reaches
+ * here (the caller gates on non-Expo). An empty env set is a clean no-op.
  */
 export const materializeEnvFile = (
   params: MaterializeEnvFileParams,
-): Effect.Effect<void, never, FileSystem.FileSystem | OutputMode> =>
+): Effect.Effect<void, BuildFailedError, FileSystem.FileSystem | OutputMode> =>
   Effect.gen(function* () {
-    const entries = Object.entries(params.envVars);
-    if (entries.length === 0) {
+    const variables = Object.entries(params.envVars).map(
+      // A pasted value often ends in a line break, which the reader ignores.
+      ([key, value]) => [key, value.replace(/[\r\n]+$/u, "")] as const,
+    );
+    if (variables.length === 0) {
       return;
     }
     const uses = yield* usesReactNativeConfig(params.projectRoot);
     if (!uses) {
       return;
+    }
+    const [multiLine, entries] = partition(variables, ([, value]) => /[\r\n]/u.test(value));
+    if (multiLine.length > 0) {
+      yield* printNotice(
+        `Left out ${multiLine.map(([key]) => key).join(", ")}: the .env that react-native-config reads cannot hold a value with a line break. A value already in the committed .env stays.`,
+      );
     }
     const fs = yield* FileSystem.FileSystem;
     const envPath = path.join(params.projectRoot, ".env");
@@ -86,7 +100,16 @@ export const materializeEnvFile = (
     if (next === current) {
       return;
     }
-    yield* fs.writeFileString(envPath, next).pipe(Effect.orElseSucceed(() => undefined));
+    yield* writePrivateFile(envPath, next).pipe(
+      Effect.mapError(
+        (cause) =>
+          new BuildFailedError({
+            step: "react-native-config .env",
+            exitCode: 1,
+            message: `Could not write the environment variables to ${envPath}: ${formatCause(cause)}`,
+          }),
+      ),
+    );
     yield* printHuman(
       `Materialized ${String(entries.length)} environment variable(s) into .env for react-native-config.`,
     );

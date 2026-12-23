@@ -2,8 +2,11 @@ import { Effect, Stdio } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 import { ChildProcess } from "effect/process";
 
-import { runExitCode } from "../../lib/child-process";
-import { pullEnvVars } from "../../lib/env-exporter";
+import type { PlatformError } from "effect/PlatformError";
+
+import { exitWith } from "../../application/command-exit";
+import { runInTerminal } from "../../lib/child-process";
+import { pullEnvVarsForCommand } from "../../lib/env-exporter";
 import { InvalidArgumentError } from "../../lib/exit-codes";
 import { optionalArgument, optionalFlag } from "../../lib/params";
 import { overlayProfileEnv, readOptionalProfile } from "../../lib/profile-env";
@@ -13,15 +16,19 @@ import { apiClient } from "../../services/api-client";
 import { CliRuntime } from "../../services/cli-runtime";
 import { parseEnvironmentScopeArg } from "./helpers";
 
-import type { ApiClient } from "../../services/api-client";
-import type { EnvironmentName } from "./helpers";
-
-// Best-effort: decrypt + inject the project's env vars, falling back to none on
-// any failure (e.g. the vault is locked) so the wrapped command still runs.
-const pullForExec = (api: ApiClient, projectId: string, environment: EnvironmentName) =>
-  pullEnvVars(api, { projectId, environment }).pipe(
-    Effect.orElseSucceed((): Record<string, string> => ({})),
-  );
+/** The code and the reason a shell gives for a command it could not start. */
+const reportNotStarted = (bin: string, { reason }: PlatformError) =>
+  reason._tag === "NotFound"
+    ? exitWith(127, {
+        tag: "CommandNotFoundError",
+        message: `Could not run "${bin}": command not found.`,
+      })
+    : exitWith(126, {
+        tag: "CommandNotExecutableError",
+        message: `Could not run "${bin}": ${
+          reason._tag === "PermissionDenied" ? "permission denied." : reason.message
+        }`,
+      });
 
 /**
  * Recover `<environment>` vs `<command...>` from the parsed positionals. The
@@ -102,17 +109,21 @@ export const execCommand = Command.make(
     const projectId = yield* readProjectId;
     const api = yield* apiClient;
     const baseEnv = yield* runtime.commandEnvironment();
-    const pulled = overlayProfileEnv(yield* pullForExec(api, projectId, environment), profile);
+    const pulled = overlayProfileEnv(
+      yield* pullEnvVarsForCommand(api, { projectId, environment }),
+      profile,
+    );
 
-    // Stdio has to be configured at construction time in v4 — the child
-    // takes over this terminal, so all three streams are inherited.
     const cmd = ChildProcess.make(bin, rest, {
       stdin: "inherit",
       stdout: "inherit",
       stderr: "inherit",
+      detached: false,
     }).pipe(ChildProcess.setEnv({ ...baseEnv, ...pulled }));
-    const code = yield* runExitCode(cmd).pipe(Effect.orDie);
-    yield* runtime.setExitCode(code);
+    yield* runInTerminal(cmd).pipe(
+      Effect.flatMap(runtime.setExitCode),
+      Effect.catch((error) => reportNotStarted(bin, error)),
+    );
   }, runCommand()),
 ).pipe(
   Command.withDescription(

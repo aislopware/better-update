@@ -1,15 +1,15 @@
-import { FileSystem, Effect } from "effect";
+import { Effect } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 
 import { uploadEnvVars } from "../../lib/env-exporter";
 import { InvalidArgumentError } from "../../lib/exit-codes";
-import { printHuman } from "../../lib/output";
+import { printHuman, printNotice } from "../../lib/output";
 import { readProfileEnvKeys } from "../../lib/profile-env";
 import { readProjectId } from "../../lib/project-link";
 import { runCommand } from "../../lib/run-command";
 import { apiClient } from "../../services/api-client";
 import { CliRuntime } from "../../services/cli-runtime";
-import { formatEnvironments, parseDotenv, parseEnvironmentsArg } from "./helpers";
+import { formatEnvironments, parseEnvironmentsArg, readDotenvFile } from "./helpers";
 
 type Visibility = "plaintext" | "sensitive";
 
@@ -38,61 +38,65 @@ export const pushCommand = Command.make(
       Flag.withDefault(false),
     ),
   },
-  Effect.fn(function* (args) {
-    const fs = yield* FileSystem.FileSystem;
-    const content = yield* fs.readFileString(args.file);
-    const parsed = parseDotenv(content);
+  Effect.fn(
+    function* (args) {
+      const parsed = yield* readDotenvFile(args.file);
 
-    if (parsed.length === 0) {
-      return yield* new InvalidArgumentError({
-        message: `No valid KEY=VALUE entries found in ${args.file}.`,
+      if (parsed.length === 0) {
+        return yield* new InvalidArgumentError({
+          message: `No valid KEY=VALUE entries found in ${args.file}.`,
+        });
+      }
+
+      // Per-app config belongs in eas.json — keys any build profile defines
+      // in its `env` block are skipped so an `env pull --profile` → `env push`
+      // round-trip can't copy them into the server store.
+      const runtime = yield* CliRuntime;
+      const cwd = yield* runtime.cwd;
+      const profileKeys = args["include-profile-keys"]
+        ? new Set<string>()
+        : yield* readProfileEnvKeys(cwd);
+      const entries = parsed.filter((entry) => !profileKeys.has(entry.key));
+      const skippedKeys = [
+        ...new Set(parsed.map((entry) => entry.key).filter((key) => profileKeys.has(key))),
+      ];
+
+      if (skippedKeys.length > 0) {
+        yield* printNotice(
+          `Skipped ${String(skippedKeys.length)} key(s) defined in eas.json build profiles (${skippedKeys.join(
+            ", ",
+          )}) — pass --include-profile-keys to push them anyway.`,
+        );
+      }
+      if (entries.length === 0) {
+        yield* printHuman("Nothing left to push.");
+        return { created: 0, updated: 0, skipped: 0, skippedKeys };
+      }
+
+      const environments = yield* parseEnvironmentsArg(args.environment);
+      const projectId = yield* readProjectId;
+      const api = yield* apiClient;
+
+      const result = yield* uploadEnvVars(api, {
+        scope: "project",
+        projectId,
+        environments,
+        entries: entries.map((entry) => ({
+          key: entry.key,
+          value: entry.value,
+          visibility: classifyVisibility(entry.key),
+        })),
       });
-    }
 
-    // Per-app config belongs in eas.json — keys any build profile defines
-    // in its `env` block are skipped so an `env pull --profile` → `env push`
-    // round-trip can't copy them into the server store.
-    const runtime = yield* CliRuntime;
-    const cwd = yield* runtime.cwd;
-    const profileKeys = args["include-profile-keys"]
-      ? new Set<string>()
-      : yield* readProfileEnvKeys(cwd);
-    const entries = parsed.filter((entry) => !profileKeys.has(entry.key));
-    const skipped = parsed.filter((entry) => profileKeys.has(entry.key));
-
-    if (skipped.length > 0) {
       yield* printHuman(
-        `Skipped ${String(skipped.length)} key(s) defined in eas.json build profiles (${skipped
-          .map((entry) => entry.key)
-          .join(", ")}) — pass --include-profile-keys to push them anyway.`,
+        `Pushed to ${formatEnvironments(environments)}: ${String(result.created)} created, ${String(
+          result.updated,
+        )} updated${result.skipped > 0 ? `, ${String(result.skipped)} skipped` : ""}.`,
       );
-    }
-    if (entries.length === 0) {
-      yield* printHuman("Nothing left to push.");
-      return;
-    }
-
-    const environments = yield* parseEnvironmentsArg(args.environment);
-    const projectId = yield* readProjectId;
-    const api = yield* apiClient;
-
-    const result = yield* uploadEnvVars(api, {
-      scope: "project",
-      projectId,
-      environments,
-      entries: entries.map((entry) => ({
-        key: entry.key,
-        value: entry.value,
-        visibility: classifyVisibility(entry.key),
-      })),
-    });
-
-    yield* printHuman(
-      `Pushed to ${formatEnvironments(environments)}: ${String(result.created)} created, ${String(
-        result.updated,
-      )} updated${result.skipped > 0 ? `, ${String(result.skipped)} skipped` : ""}.`,
-    );
-  }, runCommand()),
+      return { ...result, skippedKeys };
+    },
+    runCommand({ json: "value" }),
+  ),
 ).pipe(
   Command.withDescription(
     "Push (encrypt + upsert) env vars from a dotenv file. Auto-classifies EXPO_PUBLIC_* as plaintext, others as sensitive.",

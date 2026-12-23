@@ -67,13 +67,13 @@ const applyValueUpdate = (
     return undefined;
   });
 
-/** The human summary of which fields an update touched (in a stable order). */
-const summarizeChanges = (args: {
+/** The fields an update touched, in a stable order. */
+const changedFields = (args: {
   readonly value: string | undefined;
   readonly visibility: string | undefined;
   readonly label: string | undefined;
   readonly description: string | undefined;
-}): string => {
+}): readonly string[] => {
   const parts: string[] = [];
   if (args.value !== undefined) {
     parts.push("value");
@@ -87,7 +87,7 @@ const summarizeChanges = (args: {
   if (args.description !== undefined) {
     parts.push("description");
   }
-  return parts.join(" + ");
+  return parts;
 };
 
 export const updateCommand = Command.make(
@@ -119,42 +119,46 @@ export const updateCommand = Command.make(
       optionalFlag,
     ),
   },
-  Effect.fn(function* (args) {
-    const { key, value, visibility } = args;
-    const docs = describePayload(args.label, args.description);
-    const touchesValue = value !== undefined || visibility !== undefined;
+  Effect.fn(
+    function* (args) {
+      const { key, value, visibility } = args;
+      const docs = describePayload(args.label, args.description);
+      const touchesValue = value !== undefined || visibility !== undefined;
 
-    if (!touchesValue && !docs) {
-      return yield* new InvalidArgumentError({
-        message:
-          "Pass --value, --visibility, --label and/or --description. Nothing to update otherwise.",
+      if (!touchesValue && !docs) {
+        return yield* new InvalidArgumentError({
+          message:
+            "Pass --value, --visibility, --label and/or --description. Nothing to update otherwise.",
+        });
+      }
+
+      const environment = yield* parseSingleEnvironmentArg(args.environment);
+      const projectId = yield* readProjectId;
+      const api = yield* apiClient;
+
+      // Documentation (label/description) is non-secret and shared per (scope,
+      // key), so it is a separate no-vault call independent of the value change.
+      if (docs) {
+        yield* api["env-vars"].upsertDescription({
+          payload: { scope: "project", projectId, key, ...docs },
+        });
+      }
+
+      if (touchesValue) {
+        yield* applyValueUpdate(api, { projectId, key, environment, value, visibility });
+      }
+
+      const changed = changedFields({
+        value,
+        visibility,
+        label: args.label,
+        description: args.description,
       });
-    }
-
-    const environment = yield* parseSingleEnvironmentArg(args.environment);
-    const projectId = yield* readProjectId;
-    const api = yield* apiClient;
-
-    // Documentation (label/description) is non-secret and shared per (scope,
-    // key), so it is a separate no-vault call independent of the value change.
-    if (docs) {
-      yield* api["env-vars"].upsertDescription({
-        payload: { scope: "project", projectId, key, ...docs },
-      });
-    }
-
-    if (touchesValue) {
-      yield* applyValueUpdate(api, { projectId, key, environment, value, visibility });
-    }
-
-    const changed = summarizeChanges({
-      value,
-      visibility,
-      label: args.label,
-      description: args.description,
-    });
-    const envSuffix = touchesValue ? ` (${environment})` : "";
-    yield* printHuman(`Updated ${changed} for ${key}${envSuffix}.`);
-    return undefined;
-  }, runCommand()),
+      const envSuffix = touchesValue ? ` (${environment})` : "";
+      yield* printHuman(`Updated ${changed.join(" + ")} for ${key}${envSuffix}.`);
+      // A label or description belongs to the key in every environment.
+      return { key, environment: touchesValue ? environment : null, changed };
+    },
+    runCommand({ json: "value" }),
+  ),
 ).pipe(Command.withDescription("Update a project env var's value, visibility, or documentation"));
