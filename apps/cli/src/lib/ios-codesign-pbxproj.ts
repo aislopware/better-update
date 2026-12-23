@@ -5,6 +5,7 @@ import { FileSystem, Effect } from "effect";
 import type { XcodeProject } from "xcode";
 
 import { XcodeProjectError } from "./exit-codes";
+import { locateXcodeProject, parseProject, unquote } from "./xcode-targets";
 
 export interface TargetSigningSettings {
   readonly teamId: string;
@@ -44,47 +45,10 @@ export interface TargetSigningEntry {
 
 export interface ApplyTargetSigningOptions {
   readonly iosDir: string;
+  /** The exact `.xcodeproj`; the first one in `iosDir` when omitted. */
+  readonly projectPath?: string | undefined;
   readonly entries: readonly TargetSigningEntry[];
 }
-
-interface XcodeModule {
-  readonly project: (projectPath: string) => XcodeProject;
-}
-
-const loadXcodeModule = (): XcodeModule =>
-  // eslint-disable-next-line typescript/no-unsafe-type-assertion -- CJS require returns `any`; narrow at the xcode package boundary
-  require("xcode") as XcodeModule;
-
-const findXcodeProjectDir = (
-  iosDir: string,
-): Effect.Effect<string, XcodeProjectError, FileSystem.FileSystem> =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const entries = yield* fs.readDirectory(iosDir).pipe(
-      Effect.mapError(
-        (cause) =>
-          new XcodeProjectError({
-            message: `Failed to read ${iosDir}: ${String(cause)}`,
-          }),
-      ),
-    );
-    const projectDir = entries.find((entry) => entry.endsWith(".xcodeproj"));
-    if (!projectDir) {
-      return yield* new XcodeProjectError({
-        message: `No .xcodeproj directory found under ${iosDir}.`,
-      });
-    }
-    return path.join(iosDir, projectDir);
-  });
-
-const parseProject = (pbxprojPath: string): Effect.Effect<XcodeProject, XcodeProjectError> =>
-  Effect.try({
-    try: () => loadXcodeModule().project(pbxprojPath).parseSync(),
-    catch: (cause) =>
-      new XcodeProjectError({
-        message: `Failed to parse ${pbxprojPath}: ${cause instanceof Error ? cause.message : String(cause)}`,
-      }),
-  });
 
 /**
  * Always wrap a value in double quotes for safe pbxproj serialization. The
@@ -101,10 +65,28 @@ const quote = (value: string): string => `"${value.replaceAll('"', String.raw`\"
 const SAFE_PBX_TOKEN = /^[A-Za-z0-9._-]+$/u;
 const pbxValue = (value: string): string => (SAFE_PBX_TOKEN.test(value) ? value : quote(value));
 
-const SDK_CONDITIONAL_IDENTITY_KEYS = [
-  '"CODE_SIGN_IDENTITY[sdk=iphoneos*]"',
-  "CODE_SIGN_IDENTITY[sdk=iphoneos*]",
-] as const;
+const SIGNING_SETTINGS = [
+  "CODE_SIGN_IDENTITY",
+  "CODE_SIGN_STYLE",
+  "DEVELOPMENT_TEAM",
+  "PROVISIONING_PROFILE",
+  "PROVISIONING_PROFILE_SPECIFIER",
+];
+
+/**
+ * Drop the conditional variants of `names` (`"DEVELOPMENT_TEAM[sdk=iphoneos*]"`,
+ * as Xcode's manual-signing UI writes them): where the condition holds they win
+ * over the plain setting.
+ */
+const deleteConditional = (settings: Record<string, unknown>, names: readonly string[]): void => {
+  for (const key of Object.keys(settings)) {
+    const [name, condition] = unquote(key).split("[", 2);
+    if (condition !== undefined && name !== undefined && names.includes(name)) {
+      // eslint-disable-next-line typescript/no-dynamic-delete -- the pbxproj writer emits every key present, so the variant has to go
+      delete settings[key];
+    }
+  }
+};
 
 const mutateConfig = (
   project: XcodeProject,
@@ -124,21 +106,20 @@ const mutateConfig = (
   cfg.buildSettings["CODE_SIGN_IDENTITY"] = quote(settings.signingIdentity);
   cfg.buildSettings["PROVISIONING_PROFILE_SPECIFIER"] = quote(settings.profileSpecifier);
 
-  // Remove legacy / SDK-conditional keys that would override our base values.
+  // Remove legacy / conditional keys that would override our base values.
   delete cfg.buildSettings["PROVISIONING_PROFILE"];
-  for (const key of SDK_CONDITIONAL_IDENTITY_KEYS) {
-    // eslint-disable-next-line typescript/no-dynamic-delete -- delete optional Xcode-emitted SDK-conditional CODE_SIGN_IDENTITY variants if present
-    delete cfg.buildSettings[key];
-  }
+  deleteConditional(cfg.buildSettings, SIGNING_SETTINGS);
 
   // Materialize the eas.json version override into the target's build settings
   // (non-Expo only — see TargetVersionSettings). Setting them at target scope
   // overrides any project-level inheritance, so xcodebuild archives this value.
   if (versions?.marketingVersion !== undefined) {
     cfg.buildSettings["MARKETING_VERSION"] = pbxValue(versions.marketingVersion);
+    deleteConditional(cfg.buildSettings, ["MARKETING_VERSION"]);
   }
   if (versions?.currentProjectVersion !== undefined) {
     cfg.buildSettings["CURRENT_PROJECT_VERSION"] = pbxValue(versions.currentProjectVersion);
+    deleteConditional(cfg.buildSettings, ["CURRENT_PROJECT_VERSION"]);
   }
   return true;
 };
@@ -160,7 +141,7 @@ export const applyTargetSigning = (
 ): Effect.Effect<void, XcodeProjectError, FileSystem.FileSystem> =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
-    const projectDir = yield* findXcodeProjectDir(options.iosDir);
+    const projectDir = yield* locateXcodeProject(options);
     const pbxprojPath = path.join(projectDir, "project.pbxproj");
     const project = yield* parseProject(pbxprojPath);
 

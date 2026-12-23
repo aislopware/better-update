@@ -18,6 +18,7 @@ import { FileSystem, Effect } from "effect";
 
 import type { BuildWithArtifact, DesktopRelease } from "@better-update/api";
 
+import { deltaWorthIt } from "../lib/delta-worth";
 import { fetchBytes } from "../lib/fetch-bytes";
 import { formatCause } from "../lib/format-error";
 import {
@@ -29,7 +30,7 @@ import {
   NativeRunError,
 } from "../lib/native-runner";
 import { printHuman } from "../lib/output";
-import { parsePlist } from "../lib/plist";
+import { decodePlist } from "../lib/plist";
 import { printWarn } from "../lib/warning-style";
 import { CliRuntime } from "../services/cli-runtime";
 import { PresignedUploadClient } from "../services/presigned-upload";
@@ -38,9 +39,9 @@ import type { ApiClient } from "../services/api-client";
 
 /** The Sparkle release whose BinaryDelta makes every delta. */
 const SPARKLE_TOOLS = {
-  version: "2.10.0",
-  url: "https://github.com/sparkle-project/Sparkle/releases/download/2.10.0/Sparkle-2.10.0.tar.xz",
-  sha256: "c2bf58aa8387266ac179357b1415d6f2635f044da8be41042af32425dae6da0c",
+  version: "2.11.0",
+  url: "https://github.com/sparkle-project/Sparkle/releases/download/2.11.0/Sparkle-2.11.0.tar.xz",
+  sha256: "34940e60a4f8a0b1c3bcbb8a6ecc15a0708b55d0b667e9a3bfc732df354bb89e",
 } as const;
 
 /** Archives an app bundle is unpacked from; an installer package has none to patch. */
@@ -81,10 +82,6 @@ export const deltaFormatFor = (frameworkVersion: string | undefined): number => 
   }
   return compareBundleVersions(frameworkVersion, "2010") >= 0 ? 3 : 2;
 };
-
-/** generate_appcast keeps a delta only when it is under ⅞ of the full archive. */
-export const deltaWorthIt = (deltaSize: number, archiveSize: number): boolean =>
-  deltaSize / 7 <= archiveSize / 8;
 
 /** An older release to patch from, and its bundle version (`sparkle:deltaFrom`). */
 export interface DeltaSource {
@@ -175,7 +172,8 @@ const sparkleFrameworkOf = (appPath: string) =>
       return undefined;
     }
     const resources = yield* fs.realPath(path.join(framework, "Resources"));
-    const info = parsePlist(Buffer.from(yield* fs.readFile(path.join(resources, "Info.plist"))));
+    const infoPath = path.join(resources, "Info.plist");
+    const info = yield* decodePlist(yield* fs.readFile(infoPath), infoPath);
     const version = info["CFBundleVersion"];
     const executable = yield* fs.stat(yield* fs.realPath(path.join(framework, "Sparkle")));
     const locales = (yield* fs.readDirectory(resources))

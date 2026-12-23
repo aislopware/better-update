@@ -9,9 +9,14 @@
  */
 import { createHash } from "node:crypto";
 
-import { DESKTOP_ARTIFACT_FORMATS } from "@better-update/api";
+import {
+  DESKTOP_ARTIFACT_FORMATS,
+  readDesktopBuildMetadata,
+  readMacosBuildMetadata,
+} from "@better-update/api";
 import { compact } from "@better-update/type-guards";
 import { FileSystem, Effect } from "effect";
+import { uniqBy } from "es-toolkit";
 
 import type { BuildWithArtifact, DesktopPlatform } from "@better-update/api";
 
@@ -52,9 +57,29 @@ const FEED_FORMAT_LIST: Record<DesktopPlatform, string> = {
 const RECENT_BUILDS = 50;
 
 /**
+ * What a build is to the feeds: they serve one per format and set of
+ * architectures, except that the APT repository serves every deb package, so
+ * a deb is rebuilt only by one of the same package name.
+ */
+const feedSlot = (build: BuildWithArtifact, platform: DesktopPlatform): string => {
+  const format = build.artifact?.format ?? "none";
+  const slot = (architectures: readonly string[] = []) =>
+    `${format}:${architectures.toSorted().join(",")}`;
+  if (platform === "macos") {
+    return slot(readMacosBuildMetadata(build.metadataJson)?.architectures);
+  }
+  const metadata = readDesktopBuildMetadata(platform, build.metadataJson);
+  return format === "deb"
+    ? [slot(metadata?.architectures), metadata?.packageName].join(":")
+    : slot(metadata?.architectures);
+};
+
+/**
  * Builds with no release on `channel` yet, among the newest version's: an
  * electron-builder or Tauri run uploads one build per installer and package,
- * and a release of that version should ship them all.
+ * and a release of that version should ship them all. Of one built twice only
+ * the newest counts, even when it is released already: feeds serve the latest
+ * release, so publishing the superseded build now would put it back in front.
  */
 const unreleasedOfNewestVersion = (
   api: ApiClient,
@@ -86,20 +111,30 @@ const unreleasedOfNewestVersion = (
       query: { platform, channel, limit: 100 },
     });
     const releasedIds = new Set(released.map((release) => release.buildId));
-    const candidates = items.filter(
-      (build) => build.appVersion === newest.appVersion && !releasedIds.has(build.id),
+    const ofVersion = items.filter((build) => build.appVersion === newest.appVersion);
+    // The list is newest first, so the first build of each slot is the current one.
+    const current = uniqBy(ofVersion, (build) => feedSlot(build, platform));
+    const superseded = ofVersion.filter(
+      (build) => !current.includes(build) && !releasedIds.has(build.id),
     );
+    if (superseded.length > 0) {
+      yield* printHuman(
+        `Skipping superseded ${label} builds of version ${newest.appVersion ?? "(none)"}, rebuilt since for the same format and architecture: ${superseded.map((build) => build.id).join(", ")}. Pass a build ID to release one anyway.`,
+      );
+    }
+    const candidates = current.filter((build) => !releasedIds.has(build.id));
     if (candidates.length === 0) {
       return yield* new InvalidArgumentError({
         message: `Every ${label} build of version ${newest.appVersion ?? "(none)"} is already released to "${channel}". Pass a build ID to release another.`,
       });
     }
-    return candidates.map((build) => build.id);
+    // Published in turn, so oldest first gives the newest build the latest release.
+    return candidates.toReversed().map((build) => build.id);
   });
 
 /**
- * The builds to release: the ids given, or every unreleased build of the
- * newest version. Refuses one of another platform up front, before any
+ * The builds to release: the ids given, in that order, or the unreleased
+ * builds of the newest version, oldest first. Refuses one of another platform up front, before any
  * download or signing.
  */
 export const resolveReleaseBuilds = (

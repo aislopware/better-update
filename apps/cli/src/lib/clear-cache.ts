@@ -12,13 +12,15 @@ import { FileSystem, Console, Effect } from "effect";
  * the user's checkout never reach the build. The caches that DO carry state
  * from one build into the next live outside the project:
  *
- * - Metro's transform cache and haste maps, kept under the system temp dir
- *   (`metro-cache`, `haste-map-*`) and shared by every build on the machine;
+ * - Metro's transform cache and file maps, kept under the system temp dir
+ *   (`metro-cache`, `metro-file-map-*`, and `haste-map-*` from older versions)
+ *   and shared by every build on the machine;
  * - Gradle's build cache (`org.gradle.caching`), which the Android build skips
  *   for the run with `--no-build-cache` (see `runGradleBuild`). It is not
  *   deleted: `~/.gradle` is shared with every other Gradle project.
  */
-const isMetroCacheEntry = (name: string) => name === "metro-cache" || name.startsWith("haste-map");
+const isMetroCacheEntry = (name: string) =>
+  name === "metro-cache" || name.startsWith("metro-file-map-") || name.startsWith("haste-map");
 
 /**
  * Remove Metro's caches from the temp dir the build's Metro sees: `TMPDIR` in

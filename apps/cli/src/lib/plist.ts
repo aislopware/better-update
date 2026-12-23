@@ -1,7 +1,13 @@
+import { readFile } from "node:fs/promises";
+
 import plistMod from "@expo/plist";
 import { parseBuffer as parseBplistBuffer } from "bplist-parser";
+import { Effect } from "effect";
 
 import type { PlistObject } from "@expo/plist";
+
+import { PlistError } from "./exit-codes";
+import { formatCause } from "./format-error";
 
 export type { PlistObject } from "@expo/plist";
 
@@ -43,8 +49,25 @@ const BPLIST_MAGIC = Buffer.from("bplist00");
 
 /**
  * Auto-detect plist format (binary vs XML) and parse accordingly.
+ * Throws on malformed input — use {@link decodePlist} in an Effect.
  */
 export const parsePlist = (data: Buffer): PlistObject =>
   data.subarray(0, 8).equals(BPLIST_MAGIC)
     ? parsePlistBinary(data)
     : parsePlistXml(data.toString("utf8"));
+
+/** {@link parsePlist} failing with a {@link PlistError} that names `source`, the file path. */
+export const decodePlist = (data: Uint8Array, source: string) =>
+  Effect.try({
+    try: () => parsePlist(Buffer.from(data)),
+    catch: (cause) =>
+      new PlistError({ message: `Could not parse ${source}: ${formatCause(cause)}` }),
+  });
+
+/** Read and decode a plist file, failing with a {@link PlistError} that names it. */
+export const readPlistFile = (filePath: string) =>
+  Effect.tryPromise({
+    try: async () => readFile(filePath),
+    catch: (cause) =>
+      new PlistError({ message: `Could not read ${filePath}: ${formatCause(cause)}` }),
+  }).pipe(Effect.flatMap((data) => decodePlist(data, filePath)));

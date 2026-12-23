@@ -147,6 +147,134 @@ describe(collectNestedCode, () => {
   );
 });
 
+/** Write files under `root`, by their path relative to it. */
+const writeTree = (root: string, files: Readonly<Record<string, Buffer | string>>) =>
+  Effect.promise(async () => {
+    await Promise.all(
+      Object.entries(files).map(async ([relative, content]) => {
+        const file = path.join(root, relative);
+        await mkdir(path.dirname(file), { recursive: true });
+        await writeFile(file, content);
+      }),
+    );
+  });
+
+const infoPlist = (name: string, executable?: string) =>
+  buildPlistXml({
+    CFBundleIdentifier: `com.example.${name}`,
+    ...(executable === undefined ? {} : { CFBundleExecutable: executable }),
+  });
+
+/** Paths of the nested code in `root`, relative to it, with their kinds. */
+const nestedIn = (root: string, files: Readonly<Record<string, Buffer | string>>) =>
+  Effect.gen(function* () {
+    yield* writeTree(root, files);
+    const found = yield* collectNestedCode(root);
+    return Object.fromEntries(found.map((item) => [path.relative(root, item.path), item.kind]));
+  });
+
+describe("resource bundles", () => {
+  it.effect("skips bundles without an Info.plist, which codesign cannot sign", () =>
+    withTempDir((root) =>
+      Effect.gen(function* () {
+        const found = yield* nestedIn(root, {
+          "Contents/Resources/Flat_Flat.bundle/data.json": "{}",
+          "Contents/Resources/Deep.bundle/Contents/Resources/data.json": "{}",
+          "Contents/PlugIns/Loose.plugin/data.json": "{}",
+          // Loose code inside one still needs its own signature.
+          "Contents/Resources/Flat_Flat.bundle/libextra.dylib": thinHeader(6),
+        });
+        expect(found).toStrictEqual({
+          "Contents/Resources/Flat_Flat.bundle/libextra.dylib": "dylib",
+        });
+      }),
+    ),
+  );
+
+  it.effect("leaves a bundle without code under Resources to its parent's seal", () =>
+    withTempDir((root) =>
+      Effect.gen(function* () {
+        const found = yield* nestedIn(root, {
+          "Contents/Resources/Deep.bundle/Contents/Info.plist": infoPlist("deep"),
+          "Contents/Resources/Flat.bundle/Info.plist": infoPlist("flat"),
+          "Contents/Resources/Named.bundle/Contents/Info.plist": infoPlist("named", "Missing"),
+          "Contents/Resources/Named.bundle/Inner.bundle/Info.plist": infoPlist("inner"),
+        });
+        expect(found).toStrictEqual({});
+      }),
+    ),
+  );
+
+  it.effect("keeps a bundle with an executable wherever it is", () =>
+    withTempDir((root) =>
+      Effect.gen(function* () {
+        const found = yield* nestedIn(root, {
+          "Contents/Resources/Code.bundle/Contents/Info.plist": infoPlist("code", "Code"),
+          "Contents/Resources/Code.bundle/Contents/MacOS/Code": thinHeader(8),
+          "Contents/Resources/Flat.plugin/Info.plist": infoPlist("flat", "Flat"),
+          "Contents/Resources/Flat.plugin/Flat": thinHeader(8),
+        });
+        expect(found).toStrictEqual({
+          "Contents/Resources/Code.bundle": "bundle",
+          "Contents/Resources/Code.bundle/Contents/MacOS/Code": "bundle",
+          "Contents/Resources/Flat.plugin": "bundle",
+          "Contents/Resources/Flat.plugin/Flat": "bundle",
+        });
+        expect(
+          yield* readBundleInfo(path.join(root, "Contents/Resources/Flat.plugin")),
+        ).toMatchObject({ mainExecutable: path.join(root, "Contents/Resources/Flat.plugin/Flat") });
+      }),
+    ),
+  );
+
+  it.effect("keeps one with only an Info.plist outside Resources, where codesign requires it", () =>
+    withTempDir((root) =>
+      Effect.gen(function* () {
+        const found = yield* nestedIn(root, {
+          "Contents/PlugIns/Data.bundle/Contents/Info.plist": infoPlist("data"),
+          // The app in Resources is code of its own, so its PlugIns count again.
+          "Contents/Resources/Helper.app/Contents/Info.plist": infoPlist("helper", "Helper"),
+          "Contents/Resources/Helper.app/Contents/PlugIns/Data.bundle/Info.plist":
+            infoPlist("more"),
+        });
+        expect(found).toStrictEqual({
+          "Contents/PlugIns/Data.bundle": "bundle",
+          "Contents/Resources/Helper.app": "bundle",
+          "Contents/Resources/Helper.app/Contents/PlugIns/Data.bundle": "bundle",
+        });
+      }),
+    ),
+  );
+});
+
+describe("system extensions and drivers", () => {
+  it.effect("are bundles whose main executable is not loose code", () =>
+    withTempDir((root) =>
+      Effect.gen(function* () {
+        const extension = "Contents/Library/SystemExtensions/com.example.ext.systemextension";
+        const driver = "Contents/Library/SystemExtensions/com.example.driver.dext";
+        const found = yield* nestedIn(root, {
+          [`${extension}/Contents/Info.plist`]: infoPlist("ext", "com.example.ext"),
+          [`${extension}/Contents/MacOS/com.example.ext`]: thinHeader(2),
+          [`${driver}/Info.plist`]: infoPlist("driver", "com.example.driver"),
+          [`${driver}/com.example.driver`]: thinHeader(2),
+        });
+        expect(found).toMatchObject({ [extension]: "bundle", [driver]: "bundle" });
+        expect(yield* readBundleInfo(path.join(root, extension))).toStrictEqual({
+          bundleId: "com.example.ext",
+          mainExecutable: path.join(root, extension, "Contents/MacOS/com.example.ext"),
+          profilePath: path.join(root, extension, "Contents/embedded.provisionprofile"),
+        });
+        expect(yield* readBundleInfo(path.join(root, driver))).toStrictEqual({
+          bundleId: "com.example.driver",
+          mainExecutable: path.join(root, driver, "com.example.driver"),
+          profilePath: path.join(root, driver, "embedded.provisionprofile"),
+        });
+      }),
+    ),
+  );
+});
+
 describe(readBundleInfo, () => {
   it.effect("resolves app, XPC, and versioned-framework main executables", () =>
     withTempDir((root) =>
@@ -155,13 +283,15 @@ describe(readBundleInfo, () => {
         expect(yield* readBundleInfo(fixture.app)).toStrictEqual({
           bundleId: "com.example.app",
           mainExecutable: path.join(fixture.macos, "My"),
+          profilePath: path.join(fixture.app, "Contents", "embedded.provisionprofile"),
         });
         expect(yield* readBundleInfo(fixture.xpc)).toStrictEqual({
           bundleId: "com.example.app.helper",
           mainExecutable: path.join(fixture.xpc, "Contents", "MacOS", "Helper"),
+          profilePath: path.join(fixture.xpc, "Contents", "embedded.provisionprofile"),
         });
         // Built from the literal Versions/A path so it matches discovery output.
-        expect(yield* readBundleInfo(fixture.framework)).toStrictEqual({
+        expect(yield* readBundleInfo(fixture.framework)).toMatchObject({
           bundleId: "com.example.kit",
           mainExecutable: path.join(fixture.versionA, "Kit"),
         });
@@ -174,7 +304,7 @@ describe(readBundleInfo, () => {
       Effect.gen(function* () {
         const bare = path.join(root, "Bare.app");
         yield* Effect.promise(async () => mkdir(bare));
-        expect(yield* readBundleInfo(bare)).toStrictEqual({
+        expect(yield* readBundleInfo(bare)).toMatchObject({
           bundleId: undefined,
           mainExecutable: undefined,
         });

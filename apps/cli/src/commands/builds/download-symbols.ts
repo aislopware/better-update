@@ -5,7 +5,7 @@ import { FileSystem, Effect } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 
 import { UploadFailedError } from "../../lib/exit-codes";
-import { fetchBytes } from "../../lib/fetch-bytes";
+import { downloadToFile } from "../../lib/fetch-bytes";
 import { printHuman, printKeyValue } from "../../lib/output";
 import { optionalFlag } from "../../lib/params";
 import { runCommand } from "../../lib/run-command";
@@ -74,9 +74,8 @@ export const downloadSymbolsCommand = Command.make(
           const download = yield* api.builds.getDebugArtifactDownload({
             params: { id: args.id, type: item.type },
           });
-          const bytes = yield* fetchBytes(download.url, "debug artifact");
           const outputPath = path.join(outputDir, `${args.id}-${item.type}.${FILE_EXT[item.type]}`);
-          yield* fs.writeFile(outputPath, bytes);
+          yield* downloadToFile({ url: download.url, outputPath, label: "debug artifact" });
           return [item.type, outputPath] as const;
         }),
       { concurrency: 2 },

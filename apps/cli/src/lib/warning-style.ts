@@ -1,20 +1,12 @@
+import { stripVTControlCharacters } from "node:util";
+
 import chalk from "chalk";
 import { Console, Effect } from "effect";
 
 import { currentLogPrefix, prefixLine } from "./log-prefix";
 import { OutputMode } from "./output-mode";
 
-// Match ANSI escapes (CSI / OSC introduced by ESC or 8-bit CSI). Mirrors the
-// regex used in tests/helpers/pty-driver.ts. Handles SGR, DEC private modes,
-// and the parameter forms commonly emitted by xcodebuild, CocoaPods, etc.
-const ANSI_REGEX_GLOBAL = /[][[()#;?]*(?:\d{1,4}(?:;\d{0,4})*)?[\dA-ORZcf-ntqry=><]/gu;
-
-const stripAnsi = (input: string): string => input.replaceAll(ANSI_REGEX_GLOBAL, "");
-
-const hasAnsi = (input: string): boolean => {
-  ANSI_REGEX_GLOBAL.lastIndex = 0;
-  return ANSI_REGEX_GLOBAL.test(input);
-};
+const hasAnsi = (input: string): boolean => stripVTControlCharacters(input) !== input;
 
 // Conservative pattern set — restrictive to avoid false positives like
 // "0 warnings, 1 error" or paths containing the word "warning".
@@ -31,7 +23,7 @@ const WARNING_PATTERNS: readonly RegExp[] = [
 ];
 
 export const isWarningLine = (rawLine: string): boolean => {
-  const plain = stripAnsi(rawLine);
+  const plain = stripVTControlCharacters(rawLine);
   return WARNING_PATTERNS.some((pattern) => pattern.test(plain));
 };
 

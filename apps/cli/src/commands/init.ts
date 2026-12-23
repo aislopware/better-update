@@ -4,57 +4,108 @@ import { compact, isRecord } from "@better-update/type-guards";
 import { FileSystem, Effect, Option } from "effect";
 import { Command, Flag } from "effect/cli";
 
-import { ensureDefaultBuildProfiles, readEasJsonRaw, writeEasJsonPatch } from "../lib/eas-json";
+import type { Project } from "@better-update/api";
+
+import { easJsonPath } from "../lib/eas-config";
+import {
+  ensureDefaultBuildProfiles,
+  readEasJsonRaw,
+  readEasLinkedProjectId,
+  requireUsableEasJson,
+  writeEasJsonPatch,
+} from "../lib/eas-json";
 import { ProjectNotLinkedError } from "../lib/exit-codes";
-import { extractSlug, writeProjectId } from "../lib/expo-config";
+import { extractSlug } from "../lib/expo-config";
+import { writeProjectId } from "../lib/expo-config-write";
 import { InteractiveMode } from "../lib/interactive-mode";
 import { printHuman } from "../lib/output";
 import { optionalFlag } from "../lib/params";
-import { readExpoConfigOptional } from "../lib/project-link";
+import { readExpoConfigIfPresent } from "../lib/project-link";
 import { promptConfirm } from "../lib/prompts";
 import { runCommand } from "../lib/run-command";
 import { apiClient } from "../services/api-client";
 import { CliRuntime } from "../services/cli-runtime";
 
+import type { InteractiveProhibitedError } from "../lib/exit-codes";
 import type { ExpoConfig } from "../lib/expo-config";
+import type { OutputMode } from "../lib/output-mode";
+import type { PromptServices } from "../lib/prompts";
 import type { ApiClient } from "../services/api-client";
 
+/** What to do about a link the project already has. */
+type LinkState =
+  /** Not linked, or the user agreed to replace the link: find or create by slug. */
+  | { readonly action: "resolve" }
+  /** Linked to this project, which exists in the active organization. */
+  | { readonly action: "keep"; readonly project: typeof Project.Type }
+  | { readonly action: "abort" };
+
+/**
+ * Check the project already linked as `linkedId`. Replacing the link needs a
+ * yes: the server answers "not found" for a project of another organization
+ * too, and re-linking there sends every later publish to an empty project. Any
+ * other failure says nothing about the link and stops the command.
+ */
 const checkExistingLink = (
   api: ApiClient,
-  config: { readonly extra?: { readonly betterUpdate?: { readonly projectId?: unknown } } },
-  localSlug: string,
-) =>
+  linkedId: string,
+  /** `undefined` when the slug would only be guessed from a package or directory name. */
+  wantedSlug: string | undefined,
+): Effect.Effect<
+  LinkState,
+  | Effect.Error<ReturnType<ApiClient["projects"]["get"]>>
+  | InteractiveProhibitedError
+  | ProjectNotLinkedError,
+  OutputMode | PromptServices
+> =>
   Effect.gen(function* () {
-    const existingId = config.extra?.betterUpdate?.projectId;
-    if (typeof existingId !== "string" || existingId.length === 0) {
-      return "no-link" as const;
+    const mode = yield* InteractiveMode;
+    const project = yield* api.projects
+      .get({ params: { id: linkedId } })
+      .pipe(Effect.catchTag("NotFound", () => Effect.succeed(undefined)));
+
+    if (project !== undefined && (wantedSlug === undefined || project.slug === wantedSlug)) {
+      return { action: "keep", project };
     }
 
-    const project = yield* api.projects
-      .get({ params: { id: existingId } })
-      .pipe(Effect.orElseSucceed(() => undefined));
     if (project === undefined) {
+      const problem = `This directory is linked to project "${linkedId}", which was deleted or belongs to another organization than the active one.`;
+      const advice =
+        "Switch with `better-update org switch`, or replace the link with `better-update init --id <projectId>`.";
+      if (!mode.allow) {
+        return yield* new ProjectNotLinkedError({ message: `${problem} ${advice}` });
+      }
+      yield* printHuman(`${problem}\n${advice}`);
+    } else {
       yield* printHuman(
-        `Existing projectId "${existingId}" not found on server. Re-linking by local slug "${localSlug}".`,
+        `Linked projectId "${linkedId}" points to slug "${project.slug}" but local slug is "${wantedSlug}".`,
       );
-      return "stale" as const;
+      if (!mode.allow) {
+        yield* printHuman("Re-running in interactive mode would prompt to overwrite. Aborting.");
+        return { action: "abort" };
+      }
     }
-    if (project.slug === localSlug) {
-      yield* printHuman(`Already linked to "${project.name}" (${project.id}). Nothing to do.`);
-      return "matched" as const;
-    }
-    yield* printHuman(
-      `Linked projectId "${existingId}" points to slug "${project.slug}" but local slug is "${localSlug}".`,
-    );
-    const mode = yield* InteractiveMode;
-    if (!mode.allow) {
-      yield* printHuman("Re-running in interactive mode would prompt to overwrite. Aborting.");
-      return "mismatch-abort" as const;
-    }
+
     const overwrite = yield* promptConfirm("Overwrite local projectId with a fresh link by slug?", {
       initialValue: false,
     });
-    return overwrite ? ("mismatch-overwrite" as const) : ("mismatch-abort" as const);
+    return { action: overwrite ? "resolve" : "abort" };
+  });
+
+/** The project with `slug` in the active organization, archived ones included; created if absent. */
+const findOrCreateProject = (api: ApiClient, name: string, slug: string) =>
+  Effect.gen(function* () {
+    const existing = yield* api.projects
+      .getBySlug({ params: { slug } })
+      .pipe(Effect.catchTag("NotFound", () => Effect.succeed(undefined)));
+    if (existing !== undefined) {
+      yield* printHuman(`Found existing project: ${existing.name} (${existing.id})`);
+      return existing;
+    }
+    yield* printHuman("No existing project found. Creating new project...");
+    const created = yield* api.projects.create({ payload: { name, slug } });
+    yield* printHuman(`Created project: ${created.name} (${created.id})`);
+    return created;
   });
 
 /** kebab-case a project name into a default slug (lowercase, non-alnum → `-`). */
@@ -118,12 +169,32 @@ const resolveNameAndSlug = (
 /**
  * Persist the resolved project id: into the Expo config (`extra.betterUpdate`)
  * when an Expo project is present, otherwise as `eas.json`'s top-level
- * `projectId` extension key.
+ * `projectId` extension key. An id that an Expo project also has in `eas.json`
+ * is updated first, because it wins over the Expo config; the project is then
+ * linked, so an Expo config that cannot be written (a dynamic one) is a note
+ * and not a failure. An `eas.json` that already holds this id is not written: a
+ * file with comments would refuse a write that changes nothing.
  */
-const persistLink = (projectRoot: string, projectId: string, hasExpoConfig: boolean) =>
+export const persistLink = (projectRoot: string, projectId: string, hasExpoConfig: boolean) =>
   Effect.gen(function* () {
+    const easProjectId = yield* readEasLinkedProjectId(projectRoot);
     if (hasExpoConfig) {
-      const writeResult = yield* writeProjectId(projectRoot, projectId);
+      if (easProjectId !== undefined && easProjectId !== projectId) {
+        yield* writeEasJsonPatch(projectRoot, { projectId });
+        yield* printHuman("Updated the projectId in eas.json, which wins over your Expo config.");
+      }
+      const writeResult = yield* writeProjectId(projectRoot, projectId).pipe(
+        Effect.catchTag("ProjectNotLinkedError", (error) =>
+          easProjectId === undefined
+            ? Effect.fail(error)
+            : printHuman(
+                `Project linked by the projectId in eas.json. The Expo config was not changed: ${error.message}`,
+              ).pipe(Effect.as(undefined)),
+        ),
+      );
+      if (writeResult === undefined) {
+        return { projectId, configPath: easJsonPath(projectRoot) };
+      }
       const target = writeResult.configPath
         ? path.relative(projectRoot, writeResult.configPath)
         : "your Expo config";
@@ -132,6 +203,13 @@ const persistLink = (projectRoot: string, projectId: string, hasExpoConfig: bool
         yield* printHuman(`Note: ${writeResult.message}`);
       }
       return { projectId, ...compact({ configPath: writeResult.configPath }) };
+    }
+    if (easProjectId === projectId) {
+      const configPath = easJsonPath(projectRoot);
+      yield* printHuman(
+        `Project already linked. ${path.relative(projectRoot, configPath)} holds this ID.`,
+      );
+      return { projectId, configPath };
     }
     const filePath = yield* writeEasJsonPatch(projectRoot, { projectId });
     yield* printHuman(
@@ -145,8 +223,10 @@ const persistLink = (projectRoot: string, projectId: string, hasExpoConfig: bool
  * `init`ed project can `build` straight away. Only acts when no `build` section
  * exists yet — a project that already defines profiles is left untouched (run
  * `build configure` to top those up). Use `build configure` to re-scaffold.
+ * The link is already saved here, so an `eas.json` that cannot be written is a
+ * note, not a failed `init`.
  */
-const scaffoldBuildProfiles = (projectRoot: string) =>
+export const scaffoldBuildProfiles = (projectRoot: string) =>
   Effect.gen(function* () {
     const existing = yield* readEasJsonRaw(projectRoot);
     const existingBuild = isRecord(existing?.["build"]) ? existing["build"] : {};
@@ -158,6 +238,75 @@ const scaffoldBuildProfiles = (projectRoot: string) =>
       `Scaffolded eas.json with default build profiles: ${result.added.join(", ")}.`,
     );
     return result.added;
+  }).pipe(
+    Effect.catchTag("ProjectNotLinkedError", (error) =>
+      printHuman(`Note: default build profiles were not added. ${error.message}`).pipe(
+        Effect.as([]),
+      ),
+    ),
+  );
+
+const linkAndScaffold = (
+  projectRoot: string,
+  project: typeof Project.Type,
+  hasExpoConfig: boolean,
+) =>
+  Effect.gen(function* () {
+    if (project.archivedAt !== null) {
+      yield* printHuman(
+        `Note: "${project.name}" is archived and read-only. Run \`better-update projects unarchive ${project.id}\` before you publish.`,
+      );
+    }
+    const linked = yield* persistLink(projectRoot, project.id, hasExpoConfig);
+    const buildProfiles = yield* scaffoldBuildProfiles(projectRoot);
+    return { linked: true as const, ...linked, buildProfiles };
+  });
+
+export const linkProject = (args: {
+  readonly id?: string | undefined;
+  readonly name?: string | undefined;
+  readonly slug?: string | undefined;
+}) =>
+  Effect.gen(function* () {
+    const runtime = yield* CliRuntime;
+    const projectRoot = yield* runtime.cwd;
+    // Both files are written at the end; one that cannot be read stops the
+    // command here, before a project is created on the server.
+    yield* requireUsableEasJson(projectRoot);
+    const expoConfig = yield* readExpoConfigIfPresent(projectRoot);
+    const hasExpoConfig = Option.isSome(expoConfig);
+    const api = yield* apiClient;
+
+    // --id branch: skip slug lookup, link by explicit ID; name comes from the server.
+    if (args.id !== undefined && args.id.length > 0) {
+      const project = yield* api.projects.get({ params: { id: args.id } });
+      yield* printHuman(`Linking project: ${project.name} (${project.id})`);
+      return yield* linkAndScaffold(projectRoot, project, hasExpoConfig);
+    }
+
+    const { name, slug } = yield* resolveNameAndSlug(args, projectRoot, expoConfig);
+    yield* printHuman(`Linking project: ${name} (${slug})`);
+
+    // Same precedence as `readProjectId`.
+    const expoProjectId = Option.getOrUndefined(expoConfig)?.extra?.betterUpdate?.projectId;
+    const linkedId = (yield* readEasLinkedProjectId(projectRoot)) ?? expoProjectId;
+    const slugIsExplicit = hasExpoConfig || args.slug !== undefined || args.name !== undefined;
+    const state: LinkState =
+      typeof linkedId === "string" && linkedId.length > 0
+        ? yield* checkExistingLink(api, linkedId, slugIsExplicit ? slug : undefined)
+        : { action: "resolve" };
+    if (state.action === "abort") {
+      return { linked: false as const };
+    }
+    if (state.action === "keep" && state.project.id === expoProjectId) {
+      const { project } = state;
+      yield* printHuman(`Already linked to "${project.name}" (${project.id}). Nothing to do.`);
+      return { linked: false as const };
+    }
+
+    const project =
+      state.action === "keep" ? state.project : yield* findOrCreateProject(api, name, slug);
+    return yield* linkAndScaffold(projectRoot, project, hasExpoConfig);
   });
 
 export const initCommand = Command.make(
@@ -180,53 +329,7 @@ export const initCommand = Command.make(
       optionalFlag,
     ),
   },
-  Effect.fn(
-    function* (args) {
-      const runtime = yield* CliRuntime;
-      const projectRoot = yield* runtime.cwd;
-      const api = yield* apiClient;
-      const expoConfig = yield* readExpoConfigOptional(projectRoot);
-      const hasExpoConfig = Option.isSome(expoConfig);
-
-      // --id branch: skip slug lookup, link by explicit ID; name comes from the server.
-      if (args.id !== undefined && args.id.length > 0) {
-        const project = yield* api.projects.get({ params: { id: args.id } });
-        yield* printHuman(`Linking project: ${project.name} (${project.id})`);
-        const linked = yield* persistLink(projectRoot, project.id, hasExpoConfig);
-        const buildProfiles = yield* scaffoldBuildProfiles(projectRoot);
-        return { linked: true, ...linked, buildProfiles };
-      }
-
-      const { name, slug } = yield* resolveNameAndSlug(args, projectRoot, expoConfig);
-      yield* printHuman(`Linking project: ${name} (${slug})`);
-
-      // Only an Expo config can carry a prior extra.betterUpdate.projectId link.
-      if (Option.isSome(expoConfig)) {
-        const linkState = yield* checkExistingLink(api, expoConfig.value, slug);
-        if (linkState === "matched" || linkState === "mismatch-abort") {
-          return { linked: false as const };
-        }
-      }
-
-      const { items } = yield* api.projects.list({ query: { page: 1, limit: 100 } });
-      const existing = items.find((project) => project.slug === slug);
-      const linkedProjectId = yield* Effect.gen(function* () {
-        if (existing) {
-          yield* printHuman(`Found existing project: ${existing.name} (${existing.id})`);
-          return existing.id;
-        }
-        yield* printHuman("No existing project found. Creating new project...");
-        const created = yield* api.projects.create({ payload: { name, slug } });
-        yield* printHuman(`Created project: ${created.name} (${created.id})`);
-        return created.id;
-      });
-
-      const linked = yield* persistLink(projectRoot, linkedProjectId, hasExpoConfig);
-      const buildProfiles = yield* scaffoldBuildProfiles(projectRoot);
-      return { linked: true, ...linked, buildProfiles };
-    },
-    runCommand({ json: "value" }),
-  ),
+  (args) => linkProject(args).pipe(runCommand({ json: "value" })),
 ).pipe(
   Command.withDescription(
     "Link the local project to a better-update project (Expo or any build system)",

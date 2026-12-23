@@ -1,7 +1,10 @@
 import { Effect, Result, Semaphore } from "effect";
 
+import { isAuthError } from "../lib/auth-errors";
+import { describeFailure } from "../lib/describe-failure";
 import { warnIgnoredEasFields } from "../lib/eas-ignored-fields";
-import { InvalidArgumentError } from "../lib/exit-codes";
+import { InvalidArgumentError, PartialCompletionError } from "../lib/exit-codes";
+import { formatCause } from "../lib/format-error";
 import { platformLogPrefix, withLogPrefix } from "../lib/log-prefix";
 import { printHuman } from "../lib/output";
 import { OutputMode } from "../lib/output-mode";
@@ -14,6 +17,63 @@ import type { Platform } from "../lib/build-profile";
 import type { RunBuildWorkflowOptions } from "./build-workflow";
 
 export type RunBuildWorkflowAllOptions = Omit<RunBuildWorkflowOptions, "platform" | "mutex">;
+
+interface PlatformFailure {
+  readonly platform: Platform;
+  readonly error: unknown;
+}
+
+/**
+ * The summary printed before the first failure is re-raised. The command
+ * boundary prints that one with its hint, so only the others are spelled out.
+ */
+export const describeBuildFailures = (failures: readonly PlatformFailure[]): readonly string[] => {
+  const [first, ...others] = failures;
+  const platforms = failures.map((failure) => failure.platform).join(", ");
+  return [
+    first !== undefined && others.length > 0
+      ? `Build failed for: ${platforms} (the ${first.platform} error is printed last)`
+      : `Build failed for: ${platforms}`,
+    ...others.map((other) => `${platformLogPrefix(other.platform)}${describeFailure(other.error)}`),
+  ];
+};
+
+/**
+ * What `--platform all` fails with, or undefined when both builds are done. A
+ * refused login stays bare only when it stopped both, because `runCommand` then
+ * logs in and builds both again; the other platform's build must not be stored,
+ * or submitted, a second time.
+ */
+export const combinedBuildFailure = (
+  platforms: readonly Platform[],
+  failures: readonly PlatformFailure[],
+): unknown => {
+  const [first] = failures;
+  if (first === undefined || !isAuthError(first.error)) {
+    return first?.error;
+  }
+  if (
+    platforms.every((platform) =>
+      failures.some((failure) => failure.platform === platform && isAuthError(failure.error)),
+    )
+  ) {
+    return first.error;
+  }
+  const failed = failures.map((failure) => failure.platform);
+  const finished = platforms.filter((platform) => !failed.includes(platform));
+  const detail = [
+    ...finished.map((platform) => `The ${platform} build is done.`),
+    finished.length === 0
+      ? "Sign in, then build again."
+      : `Sign in, then build again with --platform ${first.platform}.`,
+  ].join(" ");
+  return new PartialCompletionError({
+    message: `${formatCause(first.error)}\n${detail}`,
+    failure: first.error,
+    data: { finished, failed },
+    detail,
+  });
+};
 
 /**
  * `build --platform all`: run the iOS and Android builds IN PARALLEL, each as
@@ -82,11 +142,11 @@ export const runBuildWorkflowAll = (options: RunBuildWorkflowAllOptions) =>
         ? [{ platform: entry.platform, error: entry.outcome.failure }]
         : [],
     );
-    const [firstFailure] = failures;
+    const failure = combinedBuildFailure(["ios", "android"], failures);
     yield* printHuman("");
-    if (firstFailure !== undefined) {
-      yield* printHuman(`Build failed for: ${failures.map((entry) => entry.platform).join(", ")}`);
-      return yield* Effect.fail(firstFailure.error);
+    if (failure !== undefined) {
+      yield* Effect.forEach(describeBuildFailures(failures), printHuman);
+      return yield* Effect.fail(failure);
     }
     yield* printHuman("Both platform builds completed.");
   });

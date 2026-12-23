@@ -88,6 +88,55 @@ describe(findIgnoredEasFields, () => {
     expect(findIgnoredEasFields(root, "everything")).toStrictEqual([]);
   });
 
+  it("reports values that are not accepted, and what is", () => {
+    const profile = {
+      distribution: "Internal",
+      credentialsSource: "Local",
+      autoIncrement: "buildnumber",
+      env: { FLAG: true, COUNT: 5, API_URL: "x", ID: 2 ** 60, LIST: ["hidden"] },
+      ios: { distribution: "adhoc", simulator: "true", buildNumber: 7 },
+      android: { buildType: "APK", versionCode: 7 },
+      macos: { notarize: "false", artifact: "DMG", futureKey: 1 },
+      windows: { arch: ["x64", "x86"] },
+      linux: { arch: "arm64", appName: 5 },
+      custom: "./build.sh",
+    };
+    const fields = findIgnoredEasFields({ build: { app: profile } }, "app");
+    const inEnv = expect.stringContaining("put the value in quotes");
+    expect(Object.fromEntries(fields.map((field) => [field.path, field.hint]))).toStrictEqual({
+      distribution: '"Internal" is not accepted, use "internal" or "store"',
+      credentialsSource: '"Local" is not accepted, use "remote" or "local"',
+      autoIncrement:
+        '"buildnumber" is not accepted, use true, false, "buildNumber", "versionCode", or "version"',
+      custom: '"./build.sh" is not accepted, use an object',
+      "env.ID": inEnv,
+      "env.LIST": inEnv,
+      "ios.distribution":
+        '"adhoc" is not accepted, use "app-store", "ad-hoc", "development", or "enterprise"',
+      "ios.simulator": '"true" is not accepted, use true or false, without quotes',
+      "android.buildType": '"APK" is not accepted, use "debug", "release", "apk", or "app-bundle"',
+      "macos.notarize": '"false" is not accepted, use true or false, without quotes',
+      "macos.artifact": '"DMG" is not accepted, use "dmg", "zip", "pkg", or "tar.gz"',
+      "windows.arch":
+        '["x64","x86"] is not accepted, use "x64", "arm64", "ia32", or "armv7l", alone or in a list',
+      "linux.appName": "5 is not accepted, use a string",
+    });
+  });
+
+  it("reports values of a custom command that are not accepted", () => {
+    const custom = {
+      ios: "./build.sh",
+      macos: { command: ["make"], cwd: "app", env: { CI: true, ID: 2 ** 60 } },
+      windows: { command: "build.cmd", artifactPath: "out/*.exe" },
+    };
+    const fields = findIgnoredEasFields({ build: { app: { custom } } }, "app");
+    expect(Object.fromEntries(fields.map((field) => [field.path, field.hint]))).toStrictEqual({
+      "custom.ios": '"./build.sh" is not accepted, use an object',
+      "custom.macos.command": '["make"] is not accepted, use a string',
+      "custom.macos.env.ID": expect.stringContaining("put the value in quotes"),
+    });
+  });
+
   it("reports a field once when several profiles in the chain set it", () => {
     const root = { build: { base: { node: "20" }, app: { extends: "base", node: "22" } } };
     expect(paths(root, "app")).toStrictEqual(["node"]);

@@ -19,6 +19,23 @@ import type { AppMeta, Platform } from "./build-profile";
 import type { ExpoConfig } from "./expo-config";
 
 /**
+ * The project id set outside the Expo config, `undefined` when there is none:
+ * `BETTER_UPDATE_PROJECT_ID` env > `eas.json` top-level `projectId`. It wins
+ * over the Expo config, so that config may describe another project.
+ */
+export const readProjectIdOverride: Effect.Effect<
+  string | undefined,
+  never,
+  CliRuntime | FileSystem.FileSystem
+> = Effect.gen(function* () {
+  const runtime = yield* CliRuntime;
+  const fromEnv = yield* runtime.getEnv(BETTER_UPDATE_PROJECT_ID_ENV);
+  return fromEnv !== undefined && fromEnv.length > 0
+    ? fromEnv
+    : yield* readEasLinkedProjectId(yield* runtime.cwd);
+});
+
+/**
  * Resolve the active better-update project id, build-system-agnostically.
  *
  * Precedence: `BETTER_UPDATE_PROJECT_ID` env > `eas.json` top-level `projectId`
@@ -33,19 +50,13 @@ export const readProjectId: Effect.Effect<
   ProjectNotLinkedError,
   CliRuntime | FileSystem.FileSystem
 > = Effect.gen(function* () {
+  const override = yield* readProjectIdOverride;
+  if (override !== undefined) {
+    return override;
+  }
+
   const runtime = yield* CliRuntime;
-
-  const fromEnv = yield* runtime.getEnv(BETTER_UPDATE_PROJECT_ID_ENV);
-  if (fromEnv !== undefined && fromEnv.length > 0) {
-    return fromEnv;
-  }
-
   const projectRoot = yield* runtime.cwd;
-
-  const fromConfig = yield* readEasLinkedProjectId(projectRoot);
-  if (fromConfig !== undefined) {
-    return fromConfig;
-  }
 
   // Expo fallback — only when @expo/config is installed (so the require reached
   // inside readExpoConfig can't throw at the module boundary) AND the project
@@ -54,9 +65,9 @@ export const readProjectId: Effect.Effect<
   // app.config.ts) is surfaced as-is: hiding it behind the generic "not
   // linked" message sent users chasing their projectId instead of the real
   // error. Only a config with no `extra.betterUpdate.projectId` falls through.
-  if (isExpoConfigInstalled() && (yield* hasExpoConfigFile(projectRoot))) {
-    const config = yield* readExpoConfig(projectRoot);
-    const fromExpo = yield* extractProjectId(config).pipe(Effect.option);
+  const expoConfig = yield* readExpoConfigIfPresent(projectRoot);
+  if (Option.isSome(expoConfig)) {
+    const fromExpo = yield* extractProjectId(expoConfig.value).pipe(Effect.option);
     if (Option.isSome(fromExpo)) {
       return fromExpo.value;
     }
@@ -89,23 +100,19 @@ export const autoBindProjectId: Effect.Effect<
 );
 
 /**
- * Read the Expo config without failing: `Option.some(config)` when an Expo
- * project is present and loads, otherwise `Option.none()` (no `@expo/config`
- * installed, no config file, or a config that errors). Lets `init` decide
- * whether to write the link into the Expo config vs `eas.json`.
+ * The Expo config of an Expo project, `Option.none()` when the project has no
+ * config file. A config that exists but does not load fails: taking it for a
+ * non-Expo project would link the wrong name in `eas.json`, which every later
+ * command then prefers over the repaired config.
  */
-export const readExpoConfigOptional = (
+export const readExpoConfigIfPresent = (
   projectRoot: string,
-): Effect.Effect<Option.Option<ExpoConfig>> =>
-  Effect.suspend(() => {
-    if (!isExpoConfigInstalled()) {
-      return Effect.succeed(Option.none<ExpoConfig>());
+): Effect.Effect<Option.Option<ExpoConfig>, ProjectNotLinkedError> =>
+  Effect.gen(function* () {
+    if (!isExpoConfigInstalled() || !(yield* hasExpoConfigFile(projectRoot))) {
+      return Option.none<ExpoConfig>();
     }
-    return readExpoConfig(projectRoot).pipe(
-      Effect.map(Option.some),
-      Effect.orElseSucceed(() => Option.none<ExpoConfig>()),
-      Effect.catchDefect(() => Effect.succeed(Option.none<ExpoConfig>())),
-    );
+    return Option.some(yield* readExpoConfig(projectRoot));
   });
 
 /** AppMeta with every field cleared — the result when no Expo config is present. */

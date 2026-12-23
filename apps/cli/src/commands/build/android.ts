@@ -18,9 +18,9 @@ import { BuildFailedError } from "../../lib/exit-codes";
 import { formatCause } from "../../lib/format-error";
 import { loadLocalAndroidCredentials } from "../../lib/local-credentials";
 import { sha256File } from "../../lib/sha256";
+import { stagedEnvironment } from "../../lib/staged-environment";
 import { setAndroidUpdateChannel } from "../../lib/update-channel-native";
 import { printWarn } from "../../lib/warning-style";
-import { CliRuntime } from "../../services/cli-runtime";
 import { gradleTaskArgs, wantsUniversalApk } from "./gradle-task";
 import { runStep, shellInvocation } from "./run-step";
 
@@ -128,7 +128,8 @@ const resolveAndroidCredentials = (
   Effect.Services<ReturnType<typeof downloadAndroidCredentials>>
 > => {
   if (input.skipCredentials) {
-    // @effect-diagnostics-next-line effect/effectSucceedWithVoid:off -- undefined is a load-bearing success value (AndroidSigningCredentials | undefined); Effect.void breaks the declared return type
+    // undefined is a load-bearing success value (AndroidSigningCredentials | undefined);
+    // Effect.void breaks the declared return type
     return Effect.succeed(undefined);
   }
   return input.credentialsSource === "local"
@@ -186,6 +187,8 @@ const runGradleBuild = (input: RunAndroidBuildInput, commandEnv: Record<string, 
     if (input.nativeVersion !== undefined) {
       yield* applyAndroidVersion({
         projectRoot: input.projectRoot,
+        module: moduleName,
+        flavor,
         ...compact({
           versionName: input.nativeVersion.versionName,
           versionCode: input.nativeVersion.versionCode,
@@ -221,7 +224,7 @@ const runGradleBuild = (input: RunAndroidBuildInput, commandEnv: Record<string, 
       "gradlew",
     );
 
-    const artifactPath = yield* findAndroidArtifact({
+    const { path: artifactPath, splits } = yield* findAndroidArtifact({
       projectRoot: input.projectRoot,
       format,
       buildType,
@@ -229,6 +232,13 @@ const runGradleBuild = (input: RunAndroidBuildInput, commandEnv: Record<string, 
       module: moduleName,
       ...compact({ flavor }),
     });
+    if (splits.length > 0) {
+      yield* printWarn(
+        `Gradle wrote only split APKs (${splits.map((apk) => path.basename(apk)).join(", ")}). ` +
+          `Using ${path.basename(artifactPath)}, which installs only on devices it matches. ` +
+          "Set `universalApk true` under `splits.abi` to build one APK for every device.",
+      );
+    }
 
     const { sha256, byteSize } = yield* sha256File(artifactPath);
     const installArtifact = yield* resolveGradleInstallArtifact({
@@ -266,6 +276,11 @@ const resolveGradleInstallArtifact = (params: {
   readonly moduleName: string;
   readonly credentials: AndroidSigningCredentials | undefined;
 }) => {
+  const viaBundletool = deriveUniversalApkWithBundletool({
+    aabPath: params.aabPath,
+    tempDir: params.input.tempDir,
+    credentials: params.credentials,
+  });
   if (params.viaGradle) {
     return findGradleUniversalApk({
       projectRoot: params.input.projectRoot,
@@ -273,23 +288,22 @@ const resolveGradleInstallArtifact = (params: {
       minMtimeMs: params.buildStartMs,
       module: params.moduleName,
       flavor: params.input.androidProfile.flavor,
+      whenOnlySplits: viaBundletool,
     });
   }
   if (wantsUniversalApk(params.input.androidProfile)) {
-    return deriveUniversalApkWithBundletool({
-      aabPath: params.aabPath,
-      tempDir: params.input.tempDir,
-      credentials: params.credentials,
-    });
+    return viaBundletool;
   }
-  // @effect-diagnostics-next-line effect/effectSucceedWithVoid:off -- undefined is a load-bearing success value (AndroidInstallArtifact | undefined); Effect.void breaks the declared return type
+  // undefined is a load-bearing success value (AndroidInstallArtifact | undefined); Effect.void
+  // breaks the declared return type
   return Effect.succeed(undefined);
 };
 
 /**
  * The APK that `assemble<Variant>` wrote next to the bundle. Gradle already
  * succeeded, so a missing file means an unusual output layout — warn rather
- * than fail a build whose `.aab` is in hand.
+ * than fail a build whose `.aab` is in hand. A split APK is never attached: it
+ * would not install on most devices.
  */
 const findGradleUniversalApk = (params: {
   readonly projectRoot: string;
@@ -297,9 +311,10 @@ const findGradleUniversalApk = (params: {
   readonly minMtimeMs: number;
   readonly module: string;
   readonly flavor: string | undefined;
+  readonly whenOnlySplits: ReturnType<typeof deriveUniversalApkWithBundletool>;
 }) =>
   Effect.gen(function* () {
-    const apkPath = yield* findAndroidArtifact({
+    const { path: apkPath, splits } = yield* findAndroidArtifact({
       projectRoot: params.projectRoot,
       format: "apk",
       buildType: params.buildType,
@@ -307,6 +322,9 @@ const findGradleUniversalApk = (params: {
       module: params.module,
       ...compact({ flavor: params.flavor }),
     });
+    if (splits.length > 0) {
+      return yield* params.whenOnlySplits;
+    }
     const { sha256, byteSize } = yield* sha256File(apkPath);
     return { path: apkPath, sha256, byteSize } satisfies AndroidInstallArtifact;
   }).pipe(
@@ -390,8 +408,7 @@ const runAndroidCustom = (input: RunAndroidBuildInput, commandEnv: Record<string
 
 export const runAndroidBuild = (input: RunAndroidBuildInput) =>
   Effect.gen(function* () {
-    const runtime = yield* CliRuntime;
-    const commandEnv = yield* runtime.commandEnvironment(input.envVars);
+    const commandEnv = yield* stagedEnvironment(input.envVars);
 
     // Expo regenerates `android/` from app.json before building; bare/KMP/native
     // build the committed `android/` as-is.

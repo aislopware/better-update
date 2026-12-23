@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import nodePath from "node:path";
 
@@ -7,7 +7,9 @@ import { it } from "@effect/vitest";
 import { Effect, Layer } from "effect";
 
 import { fromGenericProfile } from "../lib/build-profile";
+import { FingerprintError } from "../lib/fingerprint";
 import { makeOutputModeLayer } from "../lib/output-mode";
+import { CliRuntime } from "../services/cli-runtime";
 import { resolveNativeBuildMeta } from "./resolve-native-build-meta";
 
 const TestLayer = Layer.mergeAll(NodeServices.layer, makeOutputModeLayer(false));
@@ -56,7 +58,8 @@ const resolve = (dir: string) =>
     profile,
     projectType: "bare",
     envVars: {},
-  });
+    fingerprint: Effect.fail(new FingerprintError({ message: "no fingerprint in these tests" })),
+  }).pipe(Effect.provideService(CliRuntime, {} as unknown as CliRuntime["Service"]));
 
 describe(resolveNativeBuildMeta, () => {
   // The regression this guards: `runtimeVersion` used to be hard-coded to
@@ -129,5 +132,26 @@ describe(resolveNativeBuildMeta, () => {
       const meta = yield* resolve(dir).pipe(Effect.ensuring(Effect.sync(dispose)));
       expect(meta.runtimeVersion).toBeUndefined();
     }).pipe(Effect.provide(TestLayer)),
+  );
+
+  // The Expo default (1.0.0) is what prebuild writes, not what this project ships.
+  it.effect.each(["appVersion", "nativeVersion"])(
+    "records no runtimeVersion when the %s policy has no literal version to read",
+    (policy) =>
+      Effect.gen(function* () {
+        const { dir, dispose } = makeProject({
+          expoUpdates: true,
+          appJson: { expo: { name: "fixture", slug: "fixture", runtimeVersion: { policy } } },
+        });
+        const appDir = nodePath.join(dir, "android", "app");
+        mkdirSync(appDir, { recursive: true });
+        writeFileSync(
+          nodePath.join(appDir, "build.gradle"),
+          `android {\n  defaultConfig {\n    versionName rootProject.ext.versionName\n  }\n}`,
+        );
+        const meta = yield* resolve(dir).pipe(Effect.ensuring(Effect.sync(dispose)));
+        expect(meta.appMeta.appVersion).toBeUndefined();
+        expect(meta.runtimeVersion).toBeUndefined();
+      }).pipe(Effect.provide(TestLayer)),
   );
 });

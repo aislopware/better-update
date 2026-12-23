@@ -20,8 +20,8 @@ import { readExpoConfig } from "../lib/expo-config";
 import { runFingerprintForPlatform } from "../lib/fingerprint";
 import { formatCause } from "../lib/format-error";
 import { readGitContext } from "../lib/git-context";
+import { locateIosProject } from "../lib/ios-project-dir";
 import { oncePerBuild, unlessParallel, withOptionalPermit } from "../lib/optional-mutex";
-import { wantsOtaExpoConfig } from "../lib/ota-expo-config";
 import { printHuman, printKeyValue } from "../lib/output";
 import { detectPlatform, detectPlatformGeneric } from "../lib/platform-detect";
 import { pullBuildEnv } from "../lib/profile-env";
@@ -29,20 +29,22 @@ import { readProjectId } from "../lib/project-link";
 import { prepareStagingProject } from "../lib/project-staging";
 import { ensureRepoClean } from "../lib/repo-clean";
 import { resolveProfileName } from "../lib/resolve-profile-name";
+import { stagedEnvironment } from "../lib/staged-environment";
 import { warnOnUpdatesUrl } from "../lib/updates-url-check";
 import { printWarn } from "../lib/warning-style";
 import { apiClient } from "../services/api-client";
 import { CliRuntime } from "../services/cli-runtime";
-import { runAutoSubmit } from "./build-auto-submit";
+import { checkAutoSubmit, finishStoredBuild } from "./build-auto-submit";
 import { attachBuildCompanions, exportBuildOutputs, universalApkRow } from "./build-companions";
+import { withoutRebuildAfterLogin } from "./build-not-uploaded";
 import { runPlatformBuild } from "./platform-build";
+import { resolveFingerprintHash } from "./resolve-build-fingerprint";
 import { resolveExpoBuildMeta } from "./resolve-expo-build-meta";
 import { resolveNativeBuildMeta } from "./resolve-native-build-meta";
 import { resolveUpdateChannel } from "./resolve-update-channel";
 
 import type { Platform } from "../lib/build-profile";
 import type { PackageManager } from "../lib/project-staging";
-import type { FingerprintRun } from "../lib/runtime-version";
 import type { BuildMeta } from "./resolve-expo-build-meta";
 
 export interface RunBuildWorkflowOptions {
@@ -68,10 +70,10 @@ export interface RunBuildWorkflowOptions {
   readonly mutex?: Semaphore.Semaphore;
 }
 
-const dirExists = (root: string, name: string) =>
+const pathExists = (target: string) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
-    return yield* fs.exists(path.join(root, name)).pipe(Effect.orElseSucceed(() => false));
+    return yield* fs.exists(target).pipe(Effect.orElseSucceed(() => false));
   });
 
 /**
@@ -162,37 +164,6 @@ const runExpoDoctor = (params: {
       )
     : Effect.void;
 
-/**
- * Per-platform fingerprint (matching EAS) so the recorded build hash lines up
- * with the per-platform `fingerprint`-policy runtime version and with updates
- * fingerprinted the same way. Best-effort: a failure records no hash.
- *
- * `fingerprint` is the same memoized run the runtime version resolved from, so
- * a `fingerprint`-policy build hashes the tree once and records exactly the
- * hash it stamped as its runtime version.
- *
- * Gated on the project doing OTA at all, NOT on it being Expo-managed: a bare
- * tree shipping expo-updates can use the `fingerprint` policy too, and
- * recording its runtime version without the hash to correlate against leaves
- * `builds compatibility-matrix` unable to answer for exactly the builds this
- * gate exists to cover. Matches the gate in `upload-workflow`, so `build` and
- * `upload` record the same fields.
- */
-const resolveFingerprintHash = (params: {
-  readonly isExpo: boolean;
-  readonly userCwd: string;
-  readonly fingerprint: FingerprintRun;
-}) =>
-  Effect.gen(function* () {
-    const doesOta = params.isExpo || (yield* wantsOtaExpoConfig(params.userCwd));
-    return doesOta
-      ? yield* params.fingerprint.pipe(
-          Effect.map((entry) => entry.hash),
-          Effect.orElseSucceed(() => undefined),
-        )
-      : undefined;
-  });
-
 export const runBuildWorkflow = (options: RunBuildWorkflowOptions) =>
   Effect.scoped(
     // eslint-disable-next-line eslint/max-statements -- build orchestration is inherently sequential (read config → detect platform → resolve profile → pull env → build → upload → optional submit); splitting further fragments the pipeline
@@ -243,20 +214,21 @@ export const runBuildWorkflow = (options: RunBuildWorkflowOptions) =>
         ? yield* detectPlatform(options.platform, readExpoConfig(userCwd, envVars))
         : yield* detectPlatformGeneric(options.platform, {
             profile,
-            hasAndroidDir: yield* dirExists(userCwd, "android"),
-            hasIosDir: yield* dirExists(userCwd, "ios"),
+            hasAndroidDir: yield* pathExists(path.join(userCwd, "android")),
+            hasIosDir: yield* pathExists((yield* locateIosProject(userCwd, profile.ios)).iosDir),
           });
 
-      const updateChannel = yield* resolveUpdateChannel({ userCwd, profile });
+      const submitProfileName = options.autoSubmitProfile ?? profile.name;
+      yield* checkAutoSubmit({
+        requested: options.autoSubmit === true && !options.noUpload,
+        projectRoot: userCwd,
+        platform,
+        buildProfile: profile,
+        submitProfileName,
+        whatToTest: options.whatToTest,
+      });
 
-      // One `@expo/fingerprint` run per build, shared by the `fingerprint`
-      // runtime-version policy and the hash recorded at upload. Lazy: a build
-      // with another policy and no OTA never runs it. The build steps run in the
-      // staged copy, so nothing in this build changes the hashed tree; and
-      // because the result is frozen at first use, the recorded hash still
-      // equals the runtime version when the other `--platform all` fiber's
-      // autoIncrement rewrites app.json in between.
-      const fingerprint = yield* Effect.cached(runFingerprintForPlatform(userCwd, platform));
+      const updateChannel = yield* resolveUpdateChannel({ userCwd, profile });
 
       // Best-effort git context — used for build metadata at upload time and
       // exposed to subprocesses (EAS_BUILD_GIT_COMMIT_HASH parity).
@@ -281,6 +253,17 @@ export const runBuildWorkflow = (options: RunBuildWorkflowOptions) =>
         EXPO_NO_GIT_STATUS: "1",
         ...compact({ BETTER_UPDATE_BUILD_GIT_COMMIT_HASH: rawGitContext.commit }),
       });
+
+      // One `@expo/fingerprint` run per build, shared by the `fingerprint`
+      // runtime-version policy and the hash recorded at upload. It gets the env
+      // the native build runs with, because expo-updates computes the device's
+      // hash in there. Lazy: a build with another policy and no OTA never runs
+      // it. The result is frozen at first use, so the recorded hash still equals
+      // the runtime version when the other `--platform all` fiber's
+      // autoIncrement rewrites app.json in between.
+      const fingerprint = yield* Effect.cached(
+        runFingerprintForPlatform({ projectRoot: userCwd, platform, envVars: envWithBuildId }),
+      );
 
       // Resolve app metadata + OTA runtimeVersion. Expo reads app.json (with the
       // env overlay), applies autoIncrement to the user's tree, and derives a
@@ -349,13 +332,23 @@ export const runBuildWorkflow = (options: RunBuildWorkflowOptions) =>
       // Mirror cwd (or its workspace root for monorepos) into a staging dir
       // and reinstall deps there. From here on, every native build command
       // runs against `staging.projectRoot`; the user's tree is untouched.
-      const staging = yield* prepareStagingProject({
-        userCwd,
-        tempDir,
-        envVars: buildEnvVars,
-        projectType,
-        ...compact({ copyMutex: options.mutex }),
-      });
+      // The recorded fingerprint is taken at the same time as the copy: the build
+      // takes long enough for the user to go on editing the tree.
+      const [staging, fingerprintHash] = yield* Effect.all(
+        [
+          prepareStagingProject({
+            userCwd,
+            tempDir,
+            envVars: buildEnvVars,
+            projectType,
+            ...compact({ copyMutex: options.mutex }),
+          }),
+          options.noUpload
+            ? Effect.succeed(undefined)
+            : resolveFingerprintHash({ isExpo, userCwd, fingerprint }),
+        ],
+        { concurrency: 2 },
+      );
       const workingDir = { BETTER_UPDATE_BUILD_WORKINGDIR: staging.stagingRoot };
       const buildEnv = withBuildIdentity(buildEnvVars, workingDir);
 
@@ -363,7 +356,7 @@ export const runBuildWorkflow = (options: RunBuildWorkflowOptions) =>
         isExpo,
         doctor: options.doctor,
         projectRoot: staging.projectRoot,
-        env: yield* runtime.commandEnvironment(buildEnv),
+        env: yield* stagedEnvironment(buildEnv),
       });
 
       yield* printBuildHeader({
@@ -402,7 +395,7 @@ export const runBuildWorkflow = (options: RunBuildWorkflowOptions) =>
         succeeded: Result.isSuccess(buildOutcome),
         projectRoot: staging.projectRoot,
         packageManager: staging.packageManager,
-        env: yield* runtime.commandEnvironment({
+        env: yield* stagedEnvironment({
           ...buildEnv,
           BETTER_UPDATE_BUILD_STATUS: lifecycleStatus,
           EAS_BUILD_STATUS: lifecycleStatus,
@@ -439,8 +432,6 @@ export const runBuildWorkflow = (options: RunBuildWorkflowOptions) =>
         dirty: rawGitContext.dirty,
       });
 
-      const fingerprintHash = yield* resolveFingerprintHash({ isExpo, userCwd, fingerprint });
-
       const result = yield* reserveAndUpload(api, {
         target,
         projectId,
@@ -457,40 +448,43 @@ export const runBuildWorkflow = (options: RunBuildWorkflowOptions) =>
           message: options.message,
           fingerprintHash,
         }),
-      });
+      }).pipe(
+        withoutRebuildAfterLogin({
+          platform,
+          profileName: profile.name,
+          exported: [exportedArtifactPath],
+          // `builds upload` records every iOS artifact as an .ipa.
+          uploadable: target.artifactFormat !== "tar.gz",
+        }),
+      );
 
       const companions = yield* attachBuildCompanions(api, { buildId: result.id, build });
 
-      yield* printHuman("");
-      yield* printKeyValue([
-        ["Build ID", result.id],
-        ["Status", result.status],
-        ["Platform", platform],
-        ["Profile", profile.name],
-        ...(runtimeVersion === undefined ? [] : [["Runtime version", runtimeVersion] as const]),
-        ["Artifact", build.artifactPath],
-        ...universalApkRow(target, companions.universalApk),
-        ["SHA-256", build.sha256],
-        ["Bytes", String(build.byteSize)],
-        [
-          "Debug artifacts",
-          companions.debugArtifacts.length === 0 ? "none" : companions.debugArtifacts.join(", "),
+      yield* finishStoredBuild({
+        api,
+        projectRoot: userCwd,
+        projectId,
+        platform,
+        buildId: result.id,
+        artifactPath: build.artifactPath,
+        profileName: submitProfileName,
+        autoSubmit: options.autoSubmit === true,
+        ...compact({ whatToTest: options.whatToTest, mutex: options.mutex }),
+        summary: [
+          ["Build ID", result.id],
+          ["Status", result.status],
+          ["Platform", platform],
+          ["Profile", profile.name],
+          ...(runtimeVersion === undefined ? [] : [["Runtime version", runtimeVersion] as const]),
+          ["Artifact", build.artifactPath],
+          ...universalApkRow(target, companions.universalApk),
+          ["SHA-256", build.sha256],
+          ["Bytes", String(build.byteSize)],
+          [
+            "Debug artifacts",
+            companions.debugArtifacts.length === 0 ? "none" : companions.debugArtifacts.join(", "),
+          ],
         ],
-      ]);
-
-      if (options.autoSubmit === true) {
-        yield* runAutoSubmit({
-          api,
-          buildId: result.id,
-          projectId,
-          platform,
-          profileName: options.autoSubmitProfile ?? profile.name,
-          ...compact({ whatToTest: options.whatToTest }),
-        }).pipe(
-          // Submits can prompt (ASC key picker, Apple login) — serialize them
-          // across parallel platform builds.
-          withOptionalPermit(options.mutex),
-        );
-      }
+      });
     }),
   );

@@ -1,11 +1,16 @@
 import { compact } from "@better-update/type-guards";
 import { Effect } from "effect";
 
+import { wrapUnlessAuthError } from "../../lib/auth-errors";
 import { CompleteError, ReserveError } from "../../lib/exit-codes";
 import { formatCause } from "../../lib/format-error";
 import { PresignedUploadClient } from "../../services/presigned-upload";
 
-import type { PresignedUrlExpiredError, UploadFailedError } from "../../lib/exit-codes";
+import type {
+  AuthRequiredError,
+  PresignedUrlExpiredError,
+  UploadFailedError,
+} from "../../lib/exit-codes";
 import type { ApiClient } from "../../services/api-client";
 
 export type BuildTarget =
@@ -168,7 +173,7 @@ export const reserveAndUpload = (
   input: ReserveAndUploadInput,
 ): Effect.Effect<
   ReserveAndUploadResult,
-  ReserveError | UploadFailedError | PresignedUrlExpiredError | CompleteError,
+  AuthRequiredError | ReserveError | UploadFailedError | PresignedUrlExpiredError | CompleteError,
   PresignedUploadClient
 > =>
   Effect.gen(function* () {
@@ -176,10 +181,12 @@ export const reserveAndUpload = (
 
     const reserveResult = yield* callReserve(api, input).pipe(
       Effect.mapError(
-        (cause) =>
-          new ReserveError({
-            message: `Failed to reserve build: ${formatCause(cause)}`,
-          }),
+        wrapUnlessAuthError(
+          (cause) =>
+            new ReserveError({
+              message: `Failed to reserve build: ${formatCause(cause)}`,
+            }),
+        ),
       ),
     );
 
@@ -198,10 +205,12 @@ export const reserveAndUpload = (
       })
       .pipe(
         Effect.mapError(
-          (cause) =>
-            new CompleteError({
-              message: `Failed to complete build ${reserveResult.id}: ${formatCause(cause)}`,
-            }),
+          wrapUnlessAuthError(
+            (cause) =>
+              new CompleteError({
+                message: `Failed to complete build ${reserveResult.id}: ${formatCause(cause)}`,
+              }),
+          ),
         ),
       );
 

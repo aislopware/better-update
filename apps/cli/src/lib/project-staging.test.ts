@@ -238,6 +238,67 @@ describe(buildIgnoreInstance, () => {
     }).pipe(Effect.provide(NodeFileSystem.layer)),
   );
 
+  it.effect("honors a nested .gitignore below a dir that an allowlist root re-includes", () =>
+    Effect.gen(function* () {
+      const root = makeDir("ignore-nested-allowlist-");
+      const app = path.join(root, "apps", "mobile");
+      mkdirSync(app, { recursive: true });
+      writeFileSync(path.join(root, ".gitignore"), "/*\n!/apps/\n");
+      writeFileSync(path.join(app, ".gitignore"), "gen/\n.env.local\n");
+      try {
+        const ig = yield* buildIgnoreInstance(root);
+        expect(ig.ignores("apps/mobile/gen/")).toBe(true);
+        expect(ig.ignores("apps/mobile/.env.local")).toBe(true);
+        expect(ig.ignores("apps/mobile/src/index.ts")).toBe(false);
+        expect(ig.ignores("scratch/notes.txt")).toBe(true);
+      } finally {
+        dispose(root);
+      }
+    }).pipe(Effect.provide(NodeFileSystem.layer)),
+  );
+
+  it.effect.each(["[id]", "#drafts", "!old", "a*b", "what?", String.raw`back\slash`])(
+    "scopes a nested .gitignore to a directory called %s",
+    (name) =>
+      Effect.gen(function* () {
+        const root = makeDir("ignore-nested-name-");
+        mkdirSync(path.join(root, name, "sub"), { recursive: true });
+        writeFileSync(path.join(root, name, ".gitignore"), "/secret.ts\n*.env\n!keep.env\n");
+        try {
+          const ig = yield* buildIgnoreInstance(root);
+          expect(ig.ignores(`${name}/secret.ts`)).toBe(true);
+          expect(ig.ignores(`${name}/sub/a.env`)).toBe(true);
+          expect(ig.ignores(`${name}/sub/keep.env`)).toBe(false);
+          expect(ig.ignores(`${name}/index.ts`)).toBe(false);
+          // Names the directory's own would match as a pattern.
+          for (const other of ["i", "d", "axb", "whats", "secret.ts"]) {
+            expect(ig.ignores(`${other}/secret.ts`)).toBe(false);
+          }
+        } finally {
+          dispose(root);
+        }
+      }).pipe(Effect.provide(NodeFileSystem.layer)),
+  );
+
+  it.effect("never copies .git and node_modules, whatever an ignore file re-includes", () =>
+    Effect.gen(function* () {
+      const root = makeDir("ignore-allowlist-dirs-");
+      mkdirSync(path.join(root, "app", "node_modules", "lib"), { recursive: true });
+      writeFileSync(path.join(root, ".gitignore"), "*\n!*/\n!*.ts\n!dist\n");
+      writeFileSync(path.join(root, "app", ".gitignore"), "!*/\n");
+      try {
+        const ig = yield* buildIgnoreInstance(root);
+        expect(ig.ignores(".git/")).toBe(true);
+        expect(ig.ignores("node_modules/")).toBe(true);
+        expect(ig.ignores("app/node_modules/")).toBe(true);
+        expect(ig.ignores("app/index.ts")).toBe(false);
+        expect(ig.ignores("dist/")).toBe(false);
+      } finally {
+        dispose(root);
+      }
+    }).pipe(Effect.provide(NodeFileSystem.layer)),
+  );
+
   it.effect("matches an unanchored nested pattern at any depth below its dir", () =>
     Effect.gen(function* () {
       const root = makeDir("ignore-nested-unanchored-");

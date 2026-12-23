@@ -15,9 +15,8 @@ import { discoverSignedTargets } from "../../lib/xcode-targets";
 
 /**
  * Tier-1 integration test: drive the real materialize-version pipeline against
- * fixtures shaped like the Echo Park Paper app (a bare RN project with a
- * NotificationService app-extension and a react-native-config build.gradle),
- * with the eas.json version (18 / 6.0.5) DELIBERATELY different from the value
+ * fixtures of a bare React Native project with a NotificationService app
+ * extension and a react-native-config build.gradle, with the eas.json version (18 / 6.0.5) DELIBERATELY different from the value
  * baked into the native files (16 / 6.0.4). Anything still reading 16 / 6.0.4
  * after the run means the override never reached the binary inputs.
  *

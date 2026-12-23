@@ -11,6 +11,7 @@ import {
 } from "../../application/macos-signing-identity";
 import { CodesignError } from "../../lib/exit-codes";
 import { auditDeveloperIdApp, formatAuditIssues } from "../../lib/macos-code-inspect";
+import { classifyMacosArtifact } from "../../lib/macos-notary";
 import { signMacosApp, signMacosFile } from "../../lib/macos-signing";
 import { printHuman, printHumanKeyValue } from "../../lib/output";
 import { optionalFlag } from "../../lib/params";
@@ -61,7 +62,9 @@ export const signCommand = Command.make(
       optionalFlag,
     ),
     notarize: Flag.Boolean("notarize").pipe(
-      Flag.withDescription("Submit to the Apple notary service and staple after signing"),
+      Flag.withDescription(
+        "Submit the .app or .dmg to the Apple notary service and staple after signing",
+      ),
       Flag.withDefault(false),
     ),
     "asc-key-id": Flag.String("asc-key-id").pipe(
@@ -100,10 +103,24 @@ export const signCommand = Command.make(
             "--identifier applies to a bare binary; an .app is identified by its CFBundleIdentifier.",
         });
       }
+      if (args.notarize && classifyMacosArtifact(targetPath) === null) {
+        return yield* new CodesignError({
+          message: `The notary service does not take a bare binary, so --notarize cannot apply to "${targetPath}". Sign it without --notarize, zip it, and notarize the zip:\n  ditto -c -k --keepParent <binary> <binary>.zip\n  better-update macos notarize <binary>.zip`,
+        });
+      }
       const entitlementsPath =
         args.entitlements === undefined || args.entitlements.length === 0
           ? undefined
           : path.resolve(cwd, args.entitlements);
+
+      // Settled first, so a missing flag or key fails before anything is signed.
+      const notaryAuth = args.notarize
+        ? yield* resolveNotaryAuth(api, {
+            ascKeyId: args["asc-key-id"],
+            appleId: args["apple-id"],
+            teamId: args["team-id"],
+          })
+        : undefined;
 
       const signed = yield* Effect.scoped(
         Effect.gen(function* () {
@@ -150,7 +167,7 @@ export const signCommand = Command.make(
         ["Certificate", `${identity.serialNumber} (team ${identity.teamId})`],
       ]);
 
-      if (!args.notarize) {
+      if (notaryAuth === undefined) {
         return {
           path: targetPath,
           identity: identity.name,
@@ -160,14 +177,9 @@ export const signCommand = Command.make(
         };
       }
 
-      const auth = yield* resolveNotaryAuth(api, {
-        ascKeyId: args["asc-key-id"],
-        appleId: args["apple-id"],
-        teamId: args["team-id"],
-      });
       const notarization = yield* notarizeMacosArtifact(api, {
         artifactPath: targetPath,
-        auth,
+        auth: notaryAuth,
         wait: true,
         staple: true,
         timeout: args["notarize-timeout"],

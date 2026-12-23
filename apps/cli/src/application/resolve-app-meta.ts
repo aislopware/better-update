@@ -1,12 +1,14 @@
 import path from "node:path";
 
-import { Effect } from "effect";
+import { Effect, Option } from "effect";
 
 import type { FileSystem } from "effect";
 
+import { resolveXcodeContainer } from "../commands/build/ios-prepare";
 import { BuildProfileError } from "../lib/exit-codes";
 import { readGradleConfig } from "../lib/gradle-config";
 import { readIosNativeMeta } from "../lib/ios-native-meta";
+import { locateIosProject } from "../lib/ios-project-dir";
 import { printWarn } from "../lib/warning-style";
 
 import type { AppMeta, BuildProfile, Platform } from "../lib/build-profile";
@@ -33,7 +35,8 @@ const warnIfMismatch = (label: string, override: string | undefined, native: str
 
 const resolveAndroidMeta = (projectRoot: string, profile: BuildProfile) =>
   Effect.gen(function* () {
-    const gradle = yield* readGradleConfig(path.join(projectRoot, "android"));
+    const gradleModule = profile.android?.module ?? "app";
+    const gradle = yield* readGradleConfig(path.join(projectRoot, "android"), gradleModule);
     const override = profile.android?.metaOverride;
     yield* warnIfMismatch("android.applicationId", override?.applicationId, gradle?.applicationId);
 
@@ -42,7 +45,7 @@ const resolveAndroidMeta = (projectRoot: string, profile: BuildProfile) =>
       return yield* new BuildProfileError({
         message:
           "Could not determine the Android applicationId. Set android.applicationId under this " +
-          "build profile in eas.json, or ensure android/app/build.gradle defines it.",
+          `build profile in eas.json, or ensure android/${gradleModule}/build.gradle defines it.`,
       });
     }
     const versionCode =
@@ -58,12 +61,25 @@ const resolveAndroidMeta = (projectRoot: string, profile: BuildProfile) =>
 
 const resolveIosMeta = (projectRoot: string, profile: BuildProfile) =>
   Effect.gen(function* () {
-    const configurationName = profile.ios?.buildConfiguration ?? "Release";
-    const native = yield* readIosNativeMeta({
-      iosDir: path.join(projectRoot, "ios"),
-      configurationName,
-    }).pipe(Effect.orElseSucceed((): IosNativeMeta => ({})));
     const override = profile.ios?.metaOverride;
+    const location = profile.ios ?? {};
+    const { iosDir, projectPath } = yield* locateIosProject(projectRoot, location);
+    const container = Option.getOrUndefined(
+      yield* resolveXcodeContainer(projectRoot, iosDir, location).pipe(Effect.option),
+    );
+    const native = yield* readIosNativeMeta({
+      iosDir,
+      projectPath,
+      configurationName: profile.ios?.buildConfiguration ?? "Release",
+      scheme:
+        container === undefined
+          ? undefined
+          : {
+              name: profile.ios?.scheme ?? container.schemeBase,
+              containerPath: container.containerPath,
+            },
+      bundleId: override?.bundleIdentifier,
+    }).pipe(Effect.orElseSucceed((): IosNativeMeta => ({})));
     yield* warnIfMismatch("ios.bundleIdentifier", override?.bundleIdentifier, native.bundleId);
 
     const bundleId = override?.bundleIdentifier ?? native.bundleId;
@@ -72,7 +88,7 @@ const resolveIosMeta = (projectRoot: string, profile: BuildProfile) =>
         message:
           "Could not determine the iOS bundle identifier. Set ios.bundleIdentifier under this " +
           "build profile in eas.json, or ensure the Xcode project defines " +
-          "PRODUCT_BUNDLE_IDENTIFIER for the build configuration.",
+          "PRODUCT_BUNDLE_IDENTIFIER for the build configuration, without a variable in it.",
       });
     }
     return {

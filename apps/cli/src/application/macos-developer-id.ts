@@ -7,11 +7,12 @@
  * certificate uploaded rather than generated.
  */
 import { fromBase64 } from "@better-update/encoding";
-import { Effect } from "effect";
+import { Clock, Effect } from "effect";
 
 import { makeAppleTeamLabeler } from "../lib/credential-choices";
 import { requireSecretString } from "../lib/credential-secret";
 import { CredentialValidationError, IdentityError } from "../lib/exit-codes";
+import { InteractiveMode } from "../lib/interactive-mode";
 import { printHuman } from "../lib/output";
 import { promptSelect } from "../lib/prompts";
 import { openFromDownload, openVaultSessionInteractive } from "./credential-cipher";
@@ -35,13 +36,22 @@ const MISSING_HINT: Readonly<Record<DeveloperIdKind, string>> = {
   DEVELOPER_ID_INSTALLER: `Apple's API cannot issue these: have the Account Holder create one in the developer portal, then ${UPLOAD_HINT}.`,
 };
 
+/** What names one of several certificates: the eas.json field for `build`, the flags elsewhere. */
+const CHOICE_HINT: Readonly<Record<DeveloperIdKind, string>> = {
+  DEVELOPER_ID_APPLICATION:
+    'Set "macos.certificateId" in eas.json (`build`), or pass --certificate-id (`macos sign`, `macos package`).',
+  DEVELOPER_ID_INSTALLER:
+    'Set "macos.installerCertificateId" in eas.json (`build`), or pass --installer-certificate-id (`macos package`).',
+};
+
 /**
- * Resolve which stored Developer ID Application certificate to sign with:
- * `--certificate-id` wins; a lone stored cert is used with a printed note; more
- * than one opens a team-labeled picker (which fails with guidance when
- * non-interactive).
+ * Resolve which stored Developer ID certificate to sign with: the given id
+ * (`--certificate-id`, or `macos.certificateId` in eas.json) wins; a lone valid
+ * cert is used with a printed note; more than one opens a team-labeled picker,
+ * or fails listing the ids when nobody can answer it. An expired certificate is
+ * never used: codesign refuses it, after the whole build.
  *
- * The flag is checked against the same candidate set rather than trusted: an id
+ * The id is checked against the same candidate set rather than trusted: one
  * copied out of `credentials list` can just as easily be an App Store
  * certificate, and codesign's complaint about it names neither the flag nor the
  * certificate kind.
@@ -53,23 +63,34 @@ export const resolveDeveloperIdCertificateId = (
 ) =>
   Effect.gen(function* () {
     const listing = yield* api.appleDistributionCertificates.list();
-    const candidates = listing.items.filter((cert) => cert.certificateType === kind);
+    const stored = listing.items.filter((cert) => cert.certificateType === kind);
+    const now = yield* Clock.currentTimeMillis;
+    // A date that does not parse says nothing; let codesign be the judge.
+    const isExpired = (cert: (typeof stored)[number]) => Date.parse(cert.validUntil) <= now;
     if (flagCertId !== undefined && flagCertId.length > 0) {
-      const flagged = candidates.find((cert) => cert.id === flagCertId);
-      if (flagged === undefined) {
-        const stored = listing.items.find((cert) => cert.id === flagCertId);
+      const flagged = listing.items.find((cert) => cert.id === flagCertId);
+      if (flagged?.certificateType !== kind) {
         return yield* new CredentialValidationError({
           message:
-            stored === undefined
+            flagged === undefined
               ? `Certificate ${flagCertId} is not stored for this organization.`
-              : `Certificate ${flagCertId} is a ${stored.certificateType} certificate, not a ${KIND_LABEL[kind]} certificate.`,
+              : `Certificate ${flagCertId} is a ${flagged.certificateType} certificate, not a ${KIND_LABEL[kind]} certificate.`,
+        });
+      }
+      if (isExpired(flagged)) {
+        return yield* new CredentialValidationError({
+          message: `${KIND_LABEL[kind]} certificate ${flagCertId} expired on ${flagged.validUntil.slice(0, 10)}; choose another. ${MISSING_HINT[kind]}`,
         });
       }
       return flagged.id;
     }
+    const candidates = stored.filter((cert) => !isExpired(cert));
     if (candidates.length === 0) {
       return yield* new CredentialValidationError({
-        message: `No ${KIND_LABEL[kind]} certificate stored for this organization. ${MISSING_HINT[kind]}`,
+        message:
+          stored.length === 0
+            ? `No ${KIND_LABEL[kind]} certificate stored for this organization. ${MISSING_HINT[kind]}`
+            : `Every stored ${KIND_LABEL[kind]} certificate has expired (${stored.map((cert) => `${cert.id} on ${cert.validUntil.slice(0, 10)}`).join(", ")}). ${MISSING_HINT[kind]}`,
       });
     }
     const teamLabel = makeAppleTeamLabeler((yield* api.appleTeams.list()).items);
@@ -79,6 +100,11 @@ export const resolveDeveloperIdCertificateId = (
     if (candidates.length === 1 && lone !== undefined) {
       yield* printHuman(`Using stored ${KIND_LABEL[kind]} certificate: ${label(lone)}`);
       return lone.id;
+    }
+    if (!(yield* InteractiveMode).allow) {
+      return yield* new CredentialValidationError({
+        message: `Several valid ${KIND_LABEL[kind]} certificates are stored, and this run cannot ask which to use. ${CHOICE_HINT[kind]}\n${candidates.map((cert) => `  - ${cert.id}: ${label(cert)}`).join("\n")}`,
+      });
     }
     return yield* promptSelect<string>(
       `Which ${KIND_LABEL[kind]} certificate should sign this?`,

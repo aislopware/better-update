@@ -1,8 +1,17 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
+
+import { it } from "@effect/vitest";
+import { Effect } from "effect";
+
 import {
+  auditDeveloperIdApp,
   distributionEntitlements,
   parseCodesignDisplay,
   restrictedEntitlements,
 } from "./macos-code-inspect";
+import { buildPlistXml } from "./plist";
+import { fakeTools, scopedTempDir } from "./test-fake-tools";
 
 // Real `codesign -dvvv` output (identity anonymized).
 const DEVELOPER_ID_OUTPUT = `Executable=/tmp/My.app/Contents/MacOS/sidecar
@@ -107,4 +116,41 @@ describe(restrictedEntitlements, () => {
       }),
     ).toStrictEqual(["com.apple.developer.associated-domains", "keychain-access-groups"]);
   });
+});
+
+describe(auditDeveloperIdApp, () => {
+  it.effect("requires a profile of a system extension and nothing of a resource bundle", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const extension =
+          "My.app/Contents/Library/SystemExtensions/com.example.ext.systemextension";
+        const tools = yield* fakeTools({
+          codesign:
+            'case "$*" in *.bundle*) echo "code object is not signed at all" >&2; exit 1 ;; *--entitlements*.systemextension) cat "$TOOL_DIR/entitlements" ;; *--entitlements*) ;; *) cat "$TOOL_DIR/display" >&2 ;; esac',
+        });
+        const root = yield* scopedTempDir;
+        yield* Effect.promise(async () => {
+          await writeFile(path.join(tools, "display"), DEVELOPER_ID_OUTPUT);
+          await writeFile(
+            path.join(tools, "entitlements"),
+            buildPlistXml({ "com.apple.developer.endpoint-security.client": true }),
+          );
+          await mkdir(path.join(root, extension, "Contents"), { recursive: true });
+          await writeFile(
+            path.join(root, extension, "Contents", "Info.plist"),
+            buildPlistXml({ CFBundleIdentifier: "com.example.ext" }),
+          );
+          const resources = path.join(root, "My.app/Contents/Resources/Kit_Kit.bundle");
+          await mkdir(resources, { recursive: true });
+          await writeFile(path.join(resources, "data.json"), "{}");
+        });
+        const issues = yield* auditDeveloperIdApp(path.join(root, "My.app"));
+        expect(issues).toHaveLength(1);
+        expect(issues[0]?.path).toBe(extension);
+        expect(issues[0]?.message).toContain(
+          "without an embedded Developer ID provisioning profile",
+        );
+      }),
+    ),
+  );
 });

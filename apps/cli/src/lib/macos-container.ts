@@ -17,7 +17,7 @@ import { Effect } from "effect";
 import { execFailureDetail, runTool } from "./exec-tool";
 import { CodesignError } from "./exit-codes";
 
-import type { ExecResult } from "./altool";
+import type { ExecResult } from "./exec-tool";
 import type { MacosPackageFormat } from "./macos-packaging";
 
 const failOn = (step: string) => (result: ExecResult) =>

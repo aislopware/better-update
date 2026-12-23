@@ -1,11 +1,6 @@
 import type { DesktopRelease } from "@better-update/api";
 
-import {
-  compareBundleVersions,
-  deltaFormatFor,
-  deltaSources,
-  deltaWorthIt,
-} from "./sparkle-deltas";
+import { compareBundleVersions, deltaFormatFor, deltaSources } from "./sparkle-deltas";
 
 const release = (overrides: Partial<DesktopRelease>): DesktopRelease => ({
   id: "release",
@@ -56,14 +51,6 @@ describe(deltaFormatFor, () => {
 
   it("uses the newest format when the app embeds no Sparkle framework", () => {
     expect(deltaFormatFor(undefined)).toBe(4);
-  });
-});
-
-describe(deltaWorthIt, () => {
-  it("keeps a delta under seven eighths of the archive, as generate_appcast does", () => {
-    expect(deltaWorthIt(10, 100)).toBe(true);
-    expect(deltaWorthIt(87, 100)).toBe(true);
-    expect(deltaWorthIt(88, 100)).toBe(false);
   });
 });
 

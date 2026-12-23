@@ -21,14 +21,19 @@ import { findArtifactByGlob, findBundleByGlob } from "../../lib/artifact-finder"
 import { runBuildHook } from "../../lib/build-hooks";
 import { BuildFailedError } from "../../lib/exit-codes";
 import { renderExportOptionsPlist } from "../../lib/ios-export-options";
+import {
+  explicitXcodeDir,
+  explicitXcodeProject,
+  locatePodfileDir,
+} from "../../lib/ios-project-dir";
 import { signMacosApp } from "../../lib/macos-signing";
 import { prepareXcodeProfiles } from "../../lib/macos-xcode-profiles";
 import { printHuman } from "../../lib/output";
-import { parsePlist } from "../../lib/plist";
+import { decodePlist } from "../../lib/plist";
+import { stagedEnvironment } from "../../lib/staged-environment";
 import { printWarn } from "../../lib/warning-style";
 import { xcodeCompileSettings } from "../../lib/xcode-build-settings";
 import { createXcodebuildFormatter } from "../../lib/xcpretty-formatter";
-import { CliRuntime } from "../../services/cli-runtime";
 import { collectIosDebugArtifacts } from "./ios-debug-artifacts";
 import { findAppDirectory, podInstallSteps, resolveXcodeContainer } from "./ios-prepare";
 import { runStep, runStepFormatted } from "./run-step";
@@ -85,9 +90,9 @@ const exists = (target: string) =>
  */
 const resolveMacosDir = (projectRoot: string, profile: MacosProfile) =>
   Effect.gen(function* () {
-    const explicit = profile.workspace ?? profile.project;
+    const explicit = explicitXcodeDir(projectRoot, profile);
     if (explicit !== undefined) {
-      return path.dirname(path.resolve(projectRoot, explicit));
+      return explicit;
     }
     const conventional = path.join(projectRoot, "macos");
     return (yield* exists(conventional)) ? conventional : projectRoot;
@@ -103,12 +108,18 @@ const installPods = (params: {
     if (params.profile.podInstall === false) {
       return;
     }
-    if (!(yield* exists(path.join(params.macosDir, "Podfile")))) {
+    const project = explicitXcodeProject(params.projectRoot, params.profile);
+    const podsDir = yield* locatePodfileDir(
+      params.projectRoot,
+      params.profile,
+      project === undefined ? params.macosDir : path.dirname(project),
+    );
+    if (podsDir === undefined) {
       return;
     }
     const steps = podInstallSteps({
       projectRoot: params.projectRoot,
-      iosDir: params.macosDir,
+      podsDir,
       hasGemfile: yield* exists(path.join(params.projectRoot, "Gemfile")),
       // CocoaPods aborts on a non-UTF-8 locale.
       env: { ...params.env, LANG: "en_US.UTF-8" },
@@ -151,15 +162,12 @@ export const macosArchiveSettings = (params: {
 const readArchiveApplicationPath = (archivePath: string) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
-    const bytes = yield* fs
-      .readFile(path.join(archivePath, "Info.plist"))
-      .pipe(Effect.orElseSucceed(() => undefined));
-    if (bytes === undefined) {
-      return undefined;
-    }
-    const applicationPath = asRecord(parsePlist(Buffer.from(bytes))["ApplicationProperties"])?.[
-      "ApplicationPath"
-    ];
+    const infoPath = path.join(archivePath, "Info.plist");
+    const info = yield* fs.readFile(infoPath).pipe(
+      Effect.flatMap((bytes) => decodePlist(bytes, infoPath)),
+      Effect.orElseSucceed(() => undefined),
+    );
+    const applicationPath = asRecord(info?.["ApplicationProperties"])?.["ApplicationPath"];
     return typeof applicationPath === "string" ? applicationPath : undefined;
   });
 
@@ -258,9 +266,8 @@ const runMacosXcodeBuild = <ProfileError, ProfileServices>(
   input: RunMacosBuildInput<ProfileError, ProfileServices>,
 ) =>
   Effect.gen(function* () {
-    const runtime = yield* CliRuntime;
     const { macosProfile: profile, projectRoot, tempDir } = input;
-    const commandEnv = yield* runtime.commandEnvironment(input.envVars);
+    const commandEnv = yield* stagedEnvironment(input.envVars);
     const macosDir = yield* resolveMacosDir(projectRoot, profile);
 
     yield* installPods({ projectRoot, macosDir, profile, env: commandEnv });
@@ -278,6 +285,7 @@ const runMacosXcodeBuild = <ProfileError, ProfileServices>(
       resolveProfiles: input.resolveProfiles,
       identity: input.identity,
       macosDir,
+      projectPath: explicitXcodeProject(projectRoot, profile),
       container,
       scheme,
       configuration,
@@ -414,7 +422,6 @@ const runMacosCustomBuild = <ProfileError, ProfileServices>(
   input: RunMacosBuildInput<ProfileError, ProfileServices>,
 ) =>
   Effect.gen(function* () {
-    const runtime = yield* CliRuntime;
     const custom = input.customCommand;
     if (custom?.artifactPath === undefined) {
       return yield* new BuildFailedError({
@@ -433,7 +440,7 @@ const runMacosCustomBuild = <ProfileError, ProfileServices>(
         message: `artifactPath "${custom.artifactPath}" must name a .app, .dmg, .zip, .pkg or .app.tar.gz.`,
       });
     }
-    const commandEnv = yield* runtime.commandEnvironment(input.envVars);
+    const commandEnv = yield* stagedEnvironment(input.envVars);
     const cwd =
       custom.cwd === undefined ? input.projectRoot : path.join(input.projectRoot, custom.cwd);
     const buildStartMs = Date.now();

@@ -1,11 +1,14 @@
 import { asVersionSlot } from "@better-update/type-guards";
-import { Console, Effect } from "effect";
+import { Effect } from "effect";
 
 import { BuildProfileError } from "./exit-codes";
-import { writeExpoConfigPatch } from "./expo-config";
+import { writeExpoConfigPatch } from "./expo-config-write";
+import { printHuman } from "./output";
+import { printWarn } from "./warning-style";
 
 import type { AndroidAutoIncrement, IosAutoIncrement, Platform } from "./build-profile";
 import type { ExpoConfig } from "./expo-config";
+import type { OutputMode } from "./output-mode";
 
 interface BumpedValues {
   readonly nextBuildNumber?: string;
@@ -13,18 +16,22 @@ interface BumpedValues {
   readonly nextVersion?: string;
 }
 
+/** What App Store Connect accepts as a CFBundleVersion: `42`, `1.0.42`. */
+const BUILD_NUMBER = /^(?<lead>(?:\d+\.){0,2})(?<last>\d+)$/u;
+
+/** Bump the last part only, as EAS does: the store refuses a build number that goes down. */
 export const bumpBuildNumber = (
-  current: string | undefined,
+  current: number | string | undefined,
 ): Effect.Effect<string, BuildProfileError> =>
   Effect.gen(function* () {
-    const raw = current ?? "0";
-    const parsed = Number.parseInt(raw, 10);
-    if (Number.isNaN(parsed)) {
+    // app.json is hand-written, so `buildNumber` can also be a JSON number.
+    const { lead, last } = BUILD_NUMBER.exec(String(asVersionSlot(current ?? "0")))?.groups ?? {};
+    if (lead === undefined || last === undefined) {
       return yield* new BuildProfileError({
-        message: `Cannot autoIncrement ios.buildNumber: current value "${raw}" is not a base-10 integer.`,
+        message: `Cannot autoIncrement ios.buildNumber: current value "${String(current)}" is not one to three dot-separated integers like "42" or "1.0.42".`,
       });
     }
-    return String(parsed + 1);
+    return `${lead}${String(BigInt(last) + 1n)}`;
   });
 
 export const bumpVersionCode = (
@@ -126,6 +133,8 @@ export interface ApplyAutoIncrementInput {
   readonly projectRoot: string;
   readonly platform: Platform;
   readonly config: ExpoConfig;
+  /** The variables `config` was read with; a dynamic config needs them to be written back. */
+  readonly envVars?: Record<string, string>;
   readonly iosMode?: IosAutoIncrement;
   readonly androidMode?: AndroidAutoIncrement;
 }
@@ -156,14 +165,14 @@ const hasAnyBump = (bumps: BumpedValues): boolean =>
  */
 export const applyAutoIncrement = (
   input: ApplyAutoIncrementInput,
-): Effect.Effect<BumpedValues, BuildProfileError> =>
+): Effect.Effect<BumpedValues, BuildProfileError, OutputMode> =>
   Effect.gen(function* () {
     const bumps = yield* computeBumps(input);
     if (!hasAnyBump(bumps)) {
       return bumps;
     }
     const patch = buildPatch(input.platform, bumps);
-    const result = yield* writeExpoConfigPatch(input.projectRoot, patch).pipe(
+    const result = yield* writeExpoConfigPatch(input.projectRoot, patch, input.envVars).pipe(
       Effect.mapError(
         (cause) =>
           new BuildProfileError({
@@ -171,12 +180,15 @@ export const applyAutoIncrement = (
           }),
       ),
     );
+    if (result.lostContent !== undefined) {
+      yield* printWarn(`autoIncrement: ${result.lostContent}`);
+    }
     if (result.type === "warn" && result.configPath === null) {
-      yield* Console.log(
+      yield* printWarn(
         `autoIncrement: dynamic Expo config detected, cannot write back. Update manually: ${describeBumps(input.platform, bumps)}`,
       );
       return bumps;
     }
-    yield* Console.log(`autoIncrement: bumped ${describeBumps(input.platform, bumps)}`);
+    yield* printHuman(`autoIncrement: bumped ${describeBumps(input.platform, bumps)}`);
     return bumps;
   });

@@ -7,15 +7,16 @@ import ignore from "ignore";
 import type { Semaphore } from "effect";
 import type { Ignore } from "ignore";
 
-import { CliRuntime } from "../services/cli-runtime";
 import { runBuildHook } from "./build-hooks";
 import { withBuildIdentity } from "./build-identity-env";
 import { withOptionalPermit } from "./optional-mutex";
 import { printHuman } from "./output";
+import { stagedEnvironment } from "./staged-environment";
 import { copyProjectTree } from "./staging-copy";
 import { runStagedInstall } from "./staging-install";
 import { commitStagingSnapshot, initGitRepo } from "./staging-snapshot";
 
+import type { CliRuntime } from "../services/cli-runtime";
 import type { ProjectType } from "./detect-project-type";
 import type { BuildFailedError, StagingError } from "./exit-codes";
 import type { OutputMode } from "./output-mode";
@@ -57,11 +58,14 @@ const NATIVE_BUILD_OUTPUTS = [
   "android/.kotlin",
 ] as const;
 
-/** Non-native dirs never copied into staging (reinstalled / regenerated fresh). */
-const GENERAL_IGNORE = ["node_modules", ".git", ".expo", ".gradle", ".turbo", "dist"] as const;
+/** Never copied, whatever the project's ignore files re-include. */
+const NEVER_COPIED = ["node_modules", ".git"] as const;
+
+/** Non-native dirs left out of staging by default (reinstalled / regenerated fresh). */
+const GENERAL_IGNORE = [...NEVER_COPIED, ".expo", ".gradle", ".turbo", "dist"] as const;
 
 /**
- * Paths never copied into staging — covers generated native build outputs and
+ * Paths left out of staging by default — covers generated native build outputs and
  * dependency dirs that must be reinstalled fresh in staging.
  */
 const ALWAYS_IGNORE = [...GENERAL_IGNORE, ...NATIVE_BUILD_OUTPUTS] as const;
@@ -159,12 +163,20 @@ const rebaseGitignoreLine = (prefix: string, rawLine: string): string | undefine
 };
 
 /**
+ * A directory path as a pattern for that directory alone: the brackets of a route
+ * such as `app/[id]` would match other names, and a leading `#` or `!` starts a
+ * comment or a negation.
+ */
+const literalPattern = (dir: string): string =>
+  dir.replaceAll(/[\\[\]*?]|^[#!]/gu, String.raw`\$&`);
+
+/**
  * Rebase every line of a nested `.gitignore` to its own directory (`relDir`,
  * posix, relative to the workspace root) — mirroring how git scopes a
  * `.gitignore` to the dir it lives in.
  */
 const rebaseGitignore = (relDir: string, content: string): string[] => {
-  const prefix = `${relDir}/`;
+  const prefix = `${literalPattern(relDir)}/`;
   return content
     .split(/\r?\n/u)
     .map((rawLine) => rebaseGitignoreLine(prefix, rawLine))
@@ -208,9 +220,10 @@ const addNestedGitignores = (workspaceRoot: string, ig: Ignore): Effect.Effect<v
     const subdirs = entries.filter((entry) => entry.isDirectory());
     for (const entry of subdirs) {
       const childRel = relDir === "" ? entry.name : `${relDir}/${entry.name}`;
-      // `foo/` rules only match with a trailing slash, so test both forms;
-      // pruning here keeps the walk out of huge ignored trees entirely.
-      if (!ig.ignores(childRel) && !ig.ignores(`${childRel}/`)) {
+      // Pruning keeps the walk out of huge ignored trees. Test the directory form,
+      // as the copy walk in staging-copy.ts does: it matches `foo` and `foo/` rules
+      // alike, while the bare name misses a `!/foo/` that re-includes the directory.
+      if (!ig.ignores(`${childRel}/`)) {
         await walk(path.join(absDir, entry.name), childRel);
       }
     }
@@ -263,11 +276,17 @@ export const buildIgnoreInstance = (
       ig.add([`!${base}android`, `!${base}ios`]);
     }
 
+    // An allowlist root (`*`, `!*/`) re-includes every directory, these too: excluded
+    // again before the nested scan, which must not walk them, and after it.
+    ig.add([...NEVER_COPIED]);
+
     // Honor NESTED `.gitignore` files (git / EAS semantics). `.easignore`, when
     // present, REPLACES all `.gitignore` files, so it is skipped in that mode.
     if (!hasEasignore) {
       yield* addNestedGitignores(workspaceRoot, ig);
     }
+
+    ig.add([...NEVER_COPIED]);
 
     // Re-exclude generated native build outputs last, so neither the native
     // re-include above nor any nested `.gitignore` can pull them into staging.
@@ -310,7 +329,6 @@ export const prepareStagingProject = (
 > =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
-    const runtime = yield* CliRuntime;
     const { workspaceRoot, packageManager, lockfileFound } = yield* detectWorkspaceRoot(
       input.userCwd,
     );
@@ -338,7 +356,7 @@ export const prepareStagingProject = (
       .exists(path.join(workspaceRoot, "package.json"))
       .pipe(Effect.orElseSucceed(() => false));
     if (hasPackageJson) {
-      const commandEnv = yield* runtime.commandEnvironment(
+      const commandEnv = yield* stagedEnvironment(
         withBuildIdentity(input.envVars, { BETTER_UPDATE_BUILD_WORKINGDIR: stagingRoot }),
       );
       yield* runBuildHook({

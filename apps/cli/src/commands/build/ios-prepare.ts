@@ -4,6 +4,8 @@ import { FileSystem, Effect } from "effect";
 
 import { runBuildHook } from "../../lib/build-hooks";
 import { ArtifactNotFoundError, BuildFailedError } from "../../lib/exit-codes";
+import { locateIosProject, locatePodfileDir } from "../../lib/ios-project-dir";
+import { readBundleId } from "../../lib/post-build-validation";
 import { setIosUpdateChannel } from "../../lib/update-channel-native";
 import { runStep } from "./run-step";
 
@@ -85,7 +87,8 @@ export const resolveXcodeContainer = (
  */
 export const podInstallSteps = (params: {
   readonly projectRoot: string;
-  readonly iosDir: string;
+  /** The directory of the Podfile. */
+  readonly podsDir: string;
   readonly hasGemfile: boolean;
   readonly env: Record<string, string>;
 }): readonly { readonly name: string; readonly command: RunStepCommand }[] =>
@@ -105,7 +108,7 @@ export const podInstallSteps = (params: {
           command: {
             command: "bundle",
             args: ["exec", "pod", "install"],
-            cwd: params.iosDir,
+            cwd: params.podsDir,
             env: params.env,
           },
         },
@@ -113,7 +116,7 @@ export const podInstallSteps = (params: {
     : [
         {
           name: "pod install",
-          command: { command: "pod", args: ["install"], cwd: params.iosDir, env: params.env },
+          command: { command: "pod", args: ["install"], cwd: params.podsDir, env: params.env },
         },
       ];
 
@@ -121,7 +124,8 @@ export const podInstallSteps = (params: {
  * Prepare the `ios/` dir for an xcodebuild. Expo regenerates it from app.json
  * via prebuild (which installs deps + pods itself — no separate `pod install`);
  * bare/KMP/native build the committed dir and only run `pod install` when a
- * Podfile is present (unless disabled).
+ * Podfile is present (unless disabled). Returns where the project is, looked up
+ * once prebuild has written it.
  *
  * CocoaPods requires a UTF-8 locale (it aborts on ASCII-8BIT shells), so every
  * step that may run pods forces `LANG=en_US.UTF-8` — same as EAS Build.
@@ -129,7 +133,6 @@ export const podInstallSteps = (params: {
 export const prepareIosNative = (params: {
   readonly strategy: IosBuildStrategy;
   readonly projectRoot: string;
-  readonly iosDir: string;
   readonly iosProfile: IosProfile;
   readonly commandEnv: Record<string, string>;
   /** Package manager of the staged workspace — used to run lifecycle hooks. */
@@ -149,18 +152,22 @@ export const prepareIosNative = (params: {
         },
         "expo prebuild ios",
       );
-    } else if (params.iosProfile.podInstall !== false) {
+    }
+    const project = yield* locateIosProject(params.projectRoot, params.iosProfile);
+    if (params.strategy !== "expo" && params.iosProfile.podInstall !== false) {
       const fs = yield* FileSystem.FileSystem;
-      const hasPodfile = yield* fs
-        .exists(path.join(params.iosDir, "Podfile"))
-        .pipe(Effect.orElseSucceed(() => false));
-      if (hasPodfile) {
+      const podsDir = yield* locatePodfileDir(
+        params.projectRoot,
+        params.iosProfile,
+        project.iosDir,
+      );
+      if (podsDir !== undefined) {
         const hasGemfile = yield* fs
           .exists(path.join(params.projectRoot, "Gemfile"))
           .pipe(Effect.orElseSucceed(() => false));
         const steps = podInstallSteps({
           projectRoot: params.projectRoot,
-          iosDir: params.iosDir,
+          podsDir,
           hasGemfile,
           env: podEnv,
         });
@@ -180,7 +187,7 @@ export const prepareIosNative = (params: {
     // The `custom` strategy never reaches this function — `runIosBuild` routes
     // it straight to `runIosCustom`, which does its own injection.
     if (params.updateChannel !== undefined) {
-      yield* setIosUpdateChannel({ iosDir: params.iosDir, channel: params.updateChannel });
+      yield* setIosUpdateChannel({ iosDir: project.iosDir, channel: params.updateChannel });
     }
 
     yield* runBuildHook({
@@ -189,6 +196,7 @@ export const prepareIosNative = (params: {
       packageManager: params.packageManager,
       env: params.commandEnv,
     });
+    return project;
   });
 
 /** Recursively locate the first `.app` bundle under `root` (simulator output). */
@@ -217,4 +225,33 @@ export const findAppDirectory = (root: string) =>
     return yield* new ArtifactNotFoundError({
       message: `No .app bundle found under "${root}".`,
     });
+  });
+
+/**
+ * The simulator build's `.app`. Xcode puts an App Clip next to the app that
+ * embeds it, so among several the bundle id decides; an App Clip's extends its
+ * app's.
+ */
+export const findSimulatorApp = (productsRoot: string, bundleId: string) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const entries = yield* fs.readDirectory(productsRoot).pipe(Effect.orElseSucceed(() => []));
+    const names = entries.filter((entry) => entry.endsWith(".app")).toSorted();
+    if (names.length < 2) {
+      return yield* findAppDirectory(productsRoot);
+    }
+    const apps = yield* Effect.all(
+      names.map((name) => {
+        const dir = path.join(productsRoot, name);
+        return readBundleId(dir).pipe(
+          Effect.orElseSucceed(() => undefined),
+          Effect.map((id) => ({ dir, id })),
+        );
+      }),
+    );
+    const app =
+      apps.find(({ id }) => id === bundleId) ??
+      apps.find(({ id }) => !apps.some((other) => id?.startsWith(`${String(other.id)}.`))) ??
+      apps[0];
+    return app === undefined ? yield* findAppDirectory(productsRoot) : app.dir;
   });

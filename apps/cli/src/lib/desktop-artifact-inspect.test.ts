@@ -1,4 +1,4 @@
-import { deflateRawSync, gzipSync, zstdCompressSync } from "node:zlib";
+import { deflateRawSync, gunzipSync, gzipSync, zstdCompressSync } from "node:zlib";
 
 import {
   CONTROL,
@@ -58,6 +58,7 @@ describe(archFromFileName, () => {
     ["App_1.0.0_x64_en-US.msi", "x64"],
     ["app_1.0.0_amd64.deb", "x64"],
     ["app-1.0.0-1.x86_64.rpm", "x64"],
+    ["App-1.0.0-x86-64.exe", "x64"],
     ["App-1.0.0-arm64.AppImage", "arm64"],
     ["app_1.0.0_aarch64.AppImage", "arm64"],
     ["App_1.0.0_x86-setup.exe", "ia32"],
@@ -124,6 +125,14 @@ const XZ_CONTROL_TAR = Buffer.from(
   "base64",
 );
 
+/** The same of a `./control` with 17 MB of zeros after it, and `gzip` on top, as `xz` alone leaves 3 kB. */
+const XZ_BOMB = gunzipSync(
+  Buffer.from(
+    "H4sIAAAAAAAC//trXhURxcDAmKl0z4yJQZFRhoGBQeB8xJn//9UZt8YyiHOfeH7z6cXDV6fWOidESfsnvLy7Q+RrGX9yfP5am8uHF2yXnBy3r+rRX+VnntYbGh8ceGQp8C1nZ8TpS2FL5RUbxX57WW+12r+nUd1WUW2xX8uDF0KGBZkuBjOkn04TeNY+KalxtvzcNK35WbJ2ShpLfvOueV4bdOnUn7SuOatX7DKY1XuGM/zoipyrHMlfY+NuLf79cs29vQeLIhZVHDOzrV3Hd517y9yNaa1+ceUas7hmhORd7z7VYR9v+PuE/wth2+2PG3Ypr/jB1n3za/01Xmn72vLVzSKKeRevVn22EwlOKlsT+eRpNCvHz+O31v75HaRdclYuWsHp591g2x+aKZzWDae1cu5vtf5wZK9e/Cp+O+80pwnCfP8FJv8orIj8wX32/1QNN/6Vf2ru/Z5loBd2oL/1c3PjgdQjqsE/vk40M2RduuFd/sECX3eeixMFV61NkN11bqO6RExk28u0oIh9L2lr9fqqC3Pn/xdg1GZ4Uxy8/O++dTWGUvO39xrmFcxbrhz/RuN068WpM7rqtCZ+Ui/9LnmAbYbvjL831l+dwD8oXD8AVgfy228aDbDRABsNsNEAGw2w0QAbDTBcATaBO4Fh5qAMsOsRHz8D262cGv31DIyHRRs6DnB4MZdb2xnwdjMBxRkYI6MA7rSKr+gKAAA=",
+    "base64",
+  ),
+);
+
 describe(debPackageFields, () => {
   it("reads a gzip control member, dropping the epoch but keeping the control file as written", async () => {
     await expect(
@@ -170,6 +179,23 @@ describe(debPackageFields, () => {
     await expect(withArch("armhf")).resolves.toStrictEqual(["armv7l"]);
     await expect(withArch("all")).resolves.toStrictEqual([]);
     await expect(withArch("riscv64")).resolves.toBeUndefined();
+  });
+
+  it("gives up on an entry with a negative size", async () => {
+    const archive = tar({ "./md5sums": "x", "./control": CONTROL });
+    archive.set(ascii("-0000001000\0"), 124);
+    await expect(debPackageFields(deb("control.tar", archive))).resolves.toBeUndefined();
+  });
+
+  it("gives up on a control archive that inflates to far more than one holds", async () => {
+    const archive = concat(tar({ "./control": CONTROL }), new Uint8Array(17 * 1024 * 1024));
+    await expect(
+      debPackageFields(deb("control.tar.gz", gzipSync(archive))),
+    ).resolves.toBeUndefined();
+    await expect(
+      debPackageFields(deb("control.tar.zst", zstdCompressSync(archive))),
+    ).resolves.toBeUndefined();
+    await expect(debPackageFields(deb("control.tar.xz", XZ_BOMB))).resolves.toBeUndefined();
   });
 
   it("gives up on a corrupt xz or gzip member and a non-deb", async () => {

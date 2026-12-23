@@ -8,6 +8,7 @@ import { FileSystem, Data, Effect, Exit, Layer } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
 import {
+  AuthRequiredError,
   CompleteError,
   PresignedUrlExpiredError,
   ReserveError,
@@ -196,6 +197,20 @@ describe(reserveAndUpload, () => {
         const error = failureError(exit);
         expect(error).toBeInstanceOf(ReserveError);
       }
+    }),
+  );
+
+  it.effect("lets a refused login through instead of reporting a reserve failure", () =>
+    Effect.gen(function* () {
+      const refused = new AuthRequiredError({ message: "Your login is no longer valid." });
+      const error = yield* reserveAndUpload(
+        makeApi({ reserve: () => Effect.fail(refused) }),
+        baseInput("/dev/null"),
+      ).pipe(
+        Effect.provide(makePresignedUploadLayer(FileSystem.layerNoop({}), okResponse)),
+        Effect.flip,
+      );
+      expect(error).toBe(refused);
     }),
   );
 

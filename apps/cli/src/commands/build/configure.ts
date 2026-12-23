@@ -6,6 +6,7 @@ import {
   DEFAULT_EAS_JSON,
   DEFAULT_PROFILE_NAMES,
   ensureDefaultBuildProfiles,
+  writeEasJson,
 } from "../../lib/eas-json";
 import { BuildProfileError } from "../../lib/exit-codes";
 import { InteractiveMode } from "../../lib/interactive-mode";
@@ -13,19 +14,6 @@ import { printHuman, printHumanKeyValue } from "../../lib/output";
 import { promptConfirm } from "../../lib/prompts";
 import { runCommand } from "../../lib/run-command";
 import { CliRuntime } from "../../services/cli-runtime";
-
-const writeEasJson = (filePath: string, value: unknown) =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    yield* fs
-      .writeFileString(filePath, `${JSON.stringify(value, null, 2)}\n`)
-      .pipe(
-        Effect.mapError(
-          (cause) =>
-            new BuildProfileError({ message: `Failed to write eas.json: ${cause.message}` }),
-        ),
-      );
-  });
 
 export const configureBuildCommand = Command.make(
   "configure",
@@ -60,7 +48,9 @@ export const configureBuildCommand = Command.make(
           yield* printHuman("Aborted. eas.json was not modified.");
           return { action: "aborted" as const, path: filePath };
         }
-        yield* writeEasJson(filePath, DEFAULT_EAS_JSON);
+        yield* writeEasJson(filePath, DEFAULT_EAS_JSON).pipe(
+          Effect.mapError(({ message }) => new BuildProfileError({ message })),
+        );
         yield* printHuman(
           exists
             ? "Overwrote eas.json with default profiles."

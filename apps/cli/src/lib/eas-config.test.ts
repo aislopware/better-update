@@ -13,6 +13,25 @@ describe(parseEasConfig, () => {
     }),
   );
 
+  it.effect("accepts comments and trailing commas, as EAS does", () =>
+    Effect.gen(function* () {
+      const config = yield* parseEasConfig(`{
+        // build profiles
+        "build": { "production": { "channel": "production" }, },
+      }`);
+      expect(config.build?.["production"]?.channel).toBe("production");
+    }),
+  );
+
+  it.effect("keeps the submit section of a config with no build section", () =>
+    Effect.gen(function* () {
+      const config = yield* parseEasConfig(
+        '{ "projectId": "p", "submit": { "production": { "android": { "track": "internal" } } } }',
+      );
+      expect(config).toStrictEqual({ submit: { production: { android: { track: "internal" } } } });
+    }),
+  );
+
   it.effect("parses cli.version when present", () =>
     Effect.gen(function* () {
       const config = yield* parseEasConfig(`{"cli":{"version":">=1.0.0"}}`);
@@ -48,6 +67,20 @@ describe(parseEasConfig, () => {
         }),
       );
       expect(config.build?.["production"]?.ios?.distribution).toBeUndefined();
+    }),
+  );
+
+  it.effect("reads booleans and numbers in env as the strings they look like", () =>
+    Effect.gen(function* () {
+      const config = yield* parseEasConfig(
+        '{ "build": { "production": { "env": { "FLAG": true, "OFF": false, "COUNT": 5, "RATIO": 0.5, "ID": 7123456789012345678, "LIST": [], "NONE": null } } } }',
+      );
+      expect(config.build?.["production"]?.env).toStrictEqual({
+        FLAG: "true",
+        OFF: "false",
+        COUNT: "5",
+        RATIO: "0.5",
+      });
     }),
   );
 
@@ -228,6 +261,26 @@ describe(resolveEasBuildProfile, () => {
         const error = failureError(exit);
         expect(error?.message).toContain("Cycle");
       }
+    }),
+  );
+
+  it.effect.each(["constructor", "toString", "__proto__", "hasOwnProperty"])(
+    "does not find a profile %s that the file does not define",
+    (name) =>
+      Effect.gen(function* () {
+        const config = yield* parseEasConfig('{ "build": { "production": {} } }');
+        const error = yield* Effect.flip(resolveEasBuildProfile(config, name));
+        expect(error.message).toBe(`Build profile "${name}" not found in eas.json.`);
+      }),
+  );
+
+  it.effect("reads a profile called __proto__ as one more profile", () =>
+    Effect.gen(function* () {
+      const config = yield* parseEasConfig('{ "build": { "__proto__": { "channel": "beta" } } }');
+      expect((yield* resolveEasBuildProfile(config, "__proto__")).channel).toBe("beta");
+      expect(Exit.isFailure(yield* Effect.exit(resolveEasBuildProfile(config, "channel")))).toBe(
+        true,
+      );
     }),
   );
 

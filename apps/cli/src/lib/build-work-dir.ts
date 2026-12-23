@@ -59,7 +59,13 @@ const takeLock = async (lockDir: string): Promise<LockOutcome> => {
     if (
       await fsp.mkdir(lockDir).then(
         () => true,
-        () => false,
+        (error: unknown) => {
+          if (errnoCode(error) === "EEXIST") {
+            return false;
+          }
+          // eslint-disable-next-line functional/no-throw-statements -- no permission or a full disk is not another build's lock; the caller reports it
+          throw error;
+        },
       )
     ) {
       await fsp.writeFile(path.join(lockDir, PID_FILE), String(process.pid));

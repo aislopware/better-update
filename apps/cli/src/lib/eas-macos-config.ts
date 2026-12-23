@@ -29,6 +29,10 @@ export interface EasMacosProfile {
   readonly notarizeTimeout?: string;
   /** Vault ASC API key that notarizes (see `credentials list`). */
   readonly ascApiKeyId?: string;
+  /** Vault Developer ID Application certificate that signs; needed when several are valid. */
+  readonly certificateId?: string;
+  /** Vault Developer ID Installer certificate that signs a `pkg`; needed when several are valid. */
+  readonly installerCertificateId?: string;
   /** Build `arm64` and `x86_64` even where Xcode's default would drop Intel. */
   readonly universal?: boolean;
   /** Entitlements for the outer app when the CLI (re-)signs it. */
@@ -65,6 +69,8 @@ export const parseMacosProfile = (raw: unknown): EasMacosProfile | undefined => 
     notarize: asBooleanValue(record["notarize"]),
     notarizeTimeout: asStringValue(record["notarizeTimeout"]),
     ascApiKeyId: asStringValue(record["ascApiKeyId"]),
+    certificateId: asStringValue(record["certificateId"]),
+    installerCertificateId: asStringValue(record["installerCertificateId"]),
     universal: asBooleanValue(record["universal"]),
     entitlements: asStringValue(record["entitlements"]),
     bundleIdentifier: asStringValue(record["bundleIdentifier"]),

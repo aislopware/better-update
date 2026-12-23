@@ -3,6 +3,7 @@ import { Effect } from "effect";
 
 import { MissingCredentialsError } from "./exit-codes";
 import { upsertIosBundleConfiguration } from "./ios-bundle-config-upsert";
+import { makeOutputModeLayer } from "./output-mode";
 import { failureError } from "./test-utils";
 
 import type { ApiClient } from "../services/api-client";
@@ -86,12 +87,15 @@ const baseInput = {
   appleProvisioningProfileId: "profile-new",
 };
 
+const upsert = (...args: Parameters<typeof upsertIosBundleConfiguration>) =>
+  upsertIosBundleConfiguration(...args).pipe(Effect.provide(makeOutputModeLayer(false)));
+
 describe(upsertIosBundleConfiguration, () => {
   it.effect("creates a fresh configuration when none exists", () =>
     Effect.gen(function* () {
       const captured: Captured[] = [];
       const api = buildApi([], captured);
-      const result = yield* upsertIosBundleConfiguration(api, baseInput);
+      const result = yield* upsert(api, baseInput);
       expect(result.action).toBe("created");
       expect(captured).toHaveLength(1);
       expect(captured[0]?.type).toBe("create");
@@ -112,7 +116,7 @@ describe(upsertIosBundleConfiguration, () => {
         appleTeamId: "team-row-1",
       };
       const api = buildApi([existing], captured);
-      const result = yield* upsertIosBundleConfiguration(api, baseInput);
+      const result = yield* upsert(api, baseInput);
       expect(result.action).toBe("updated");
       expect(captured).toHaveLength(1);
       const updated = captured[0] as CapturedUpdate;
@@ -135,7 +139,7 @@ describe(upsertIosBundleConfiguration, () => {
         appleTeamId: "team-row-1",
       };
       const api = buildApi([existing], captured);
-      yield* upsertIosBundleConfiguration(api, { ...baseInput, ascApiKeyId: "asc-1" });
+      yield* upsert(api, { ...baseInput, ascApiKeyId: "asc-1" });
       const updated = captured[0] as CapturedUpdate;
       expect(updated.payload.ascApiKeyId).toBe("asc-1");
     }),
@@ -151,7 +155,7 @@ describe(upsertIosBundleConfiguration, () => {
         appleTeamId: "team-other",
       };
       const api = buildApi([existing], captured);
-      const exit = yield* Effect.exit(upsertIosBundleConfiguration(api, baseInput));
+      const exit = yield* Effect.exit(upsert(api, baseInput));
       const err = failureError(exit);
       expect(err).toBeInstanceOf(MissingCredentialsError);
       expect(err?.message).toContain("different Apple team");
@@ -177,7 +181,7 @@ describe(upsertIosBundleConfiguration, () => {
         },
       ];
       const api = buildApi(existing, captured);
-      const result = yield* upsertIosBundleConfiguration(api, baseInput);
+      const result = yield* upsert(api, baseInput);
       expect(result.action).toBe("created");
       expect(captured[0]?.type).toBe("create");
     }),

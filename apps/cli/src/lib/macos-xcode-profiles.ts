@@ -7,22 +7,25 @@
  * project — a command-line `PROVISIONING_PROFILE_SPECIFIER` would apply one
  * profile to every target.
  */
+import { randomUUID } from "node:crypto";
 import { copyFile, mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 
-import { asRecord } from "@better-update/type-guards";
-import { Effect } from "effect";
+import { Effect, Option } from "effect";
+import { uniqBy } from "es-toolkit";
 
-import { execFailureDetail, runTool } from "./exec-tool";
-import { BuildFailedError } from "./exit-codes";
+import { XcodeProjectError } from "./exit-codes";
 import { applyTargetSigning } from "./ios-codesign-pbxproj";
 import { entitlementsNeedingProfile } from "./macos-code-inspect";
 import { parsePlist } from "./plist";
 import { xcodeProfileDirectories } from "./xcode-profile-dirs";
-import { discoverSignedTargets } from "./xcode-targets";
+import { showBuildSettings } from "./xcode-show-settings";
+import { dependentTargets, MACOS_FILTERS } from "./xcode-target-graph";
+import { discoverTargetConfigurations, locateXcodeProject, parseProject } from "./xcode-targets";
 
 import type { ProfileNeed, ResolvedProfile } from "../application/macos-provisioning";
 import type { PlistObject } from "./plist";
+import type { TargetSettings } from "./xcode-show-settings";
 
 export interface XcodeTarget {
   readonly targetName: string;
@@ -45,23 +48,99 @@ const readEntitlementsFile = (filePath: string) =>
     }
   });
 
-/** Bundle-producing targets (apps, extensions, XPC services) the scheme builds. */
+/** Bundle-producing targets (apps, extensions, XPC services) that can carry a profile. */
 const BUNDLE_WRAPPERS = new Set(["app", "appex", "xpc", "systemextension"]);
 
-/**
- * Every bundle target `scheme` builds in `configuration`, with its resolved
- * bundle id and entitlements.
- */
-export const readXcodeTargets = (params: {
+/** The product types behind {@link BUNDLE_WRAPPERS} on macOS. */
+const MACOS_PRODUCT_TYPES: ReadonlySet<string> = new Set([
+  "com.apple.product-type.application",
+  "com.apple.product-type.app-extension",
+  "com.apple.product-type.extensionkit-extension",
+  "com.apple.product-type.system-extension",
+  "com.apple.product-type.xpc-service",
+]);
+
+/** Settings of the targets the scheme's own depend on or embed, which the scheme query omits. */
+const readDependentSettings = (
+  params: ReadXcodeTargetsOptions,
+  schemeTargets: ReadonlySet<string>,
+) =>
+  Effect.gen(function* () {
+    // A workspace may keep its projects elsewhere; its scheme is then all there is to read.
+    const located = yield* locateXcodeProject({
+      iosDir: params.projectDir,
+      projectPath: params.projectPath,
+    }).pipe(
+      Effect.flatMap((projectPath) =>
+        parseProject(path.join(projectPath, "project.pbxproj")).pipe(
+          Effect.map((project) => ({ project, projectPath })),
+        ),
+      ),
+      Effect.option,
+    );
+    if (Option.isNone(located)) {
+      return [];
+    }
+    const { project, projectPath } = located.value;
+    const names = dependentTargets(project, schemeTargets, MACOS_PRODUCT_TYPES, MACOS_FILTERS);
+    if (names.length === 0) {
+      return [];
+    }
+    const settings = yield* showBuildSettings(
+      [
+        "-project",
+        projectPath,
+        ...names.flatMap((name) => ["-target", name]),
+        "-configuration",
+        params.configuration,
+        "-sdk",
+        "macosx",
+      ],
+      params.env,
+    );
+    return settings.filter(
+      (target) =>
+        stringSetting(target.settings, "SUPPORTED_PLATFORMS")?.split(" ").includes("macosx") !==
+        false,
+    );
+  });
+
+const toXcodeTarget = ({ targetName, settings }: TargetSettings, projectDir: string) =>
+  Effect.gen(function* () {
+    const bundleId = stringSetting(settings, "PRODUCT_BUNDLE_IDENTIFIER");
+    const wrapper = stringSetting(settings, "WRAPPER_EXTENSION");
+    if (bundleId === undefined || wrapper === undefined || !BUNDLE_WRAPPERS.has(wrapper)) {
+      return [];
+    }
+    const entitlementsSetting = stringSetting(settings, "CODE_SIGN_ENTITLEMENTS");
+    const srcRoot = stringSetting(settings, "SRCROOT") ?? projectDir;
+    const entitlements =
+      entitlementsSetting === undefined
+        ? undefined
+        : yield* readEntitlementsFile(path.resolve(srcRoot, entitlementsSetting));
+    return [{ targetName, bundleId, entitlements } satisfies XcodeTarget];
+  });
+
+export interface ReadXcodeTargetsOptions {
   readonly containerFlag: string;
   readonly containerPath: string;
+  /** Directory holding the `.xcodeproj` the profiles are selected in. */
+  readonly projectDir: string;
+  /** The exact `.xcodeproj`; the first one in `projectDir` when omitted. */
+  readonly projectPath?: string | undefined;
   readonly scheme: string;
   readonly configuration: string;
   readonly env: Record<string, string>;
-}) =>
+}
+
+/**
+ * Every bundle target building `scheme` in `configuration` produces — the
+ * scheme's own and the ones those depend on or embed — with its resolved
+ * bundle id and entitlements.
+ */
+export const readXcodeTargets = (params: ReadXcodeTargetsOptions) =>
   Effect.gen(function* () {
-    const result = yield* runTool(
-      "xcodebuild",
+    const listed = yield* showBuildSettings(
       [
         params.containerFlag,
         params.containerPath,
@@ -71,94 +150,51 @@ export const readXcodeTargets = (params: {
         params.configuration,
         "-destination",
         "generic/platform=macOS",
-        "-showBuildSettings",
-        "-json",
       ],
       params.env,
     );
-    const parsed: unknown = yield* Effect.try({
-      try: (): unknown => JSON.parse(result.stdout.slice(result.stdout.indexOf("["))),
-      catch: () =>
-        new BuildFailedError({
-          step: "xcodebuild -showBuildSettings",
-          exitCode: result.exitCode,
-          message: `Could not read the scheme's build settings: ${execFailureDetail(result)}`,
-        }),
-    });
-    const entries = Array.isArray(parsed) ? parsed : [];
-    // eslint-disable-next-line unicorn/no-array-method-this-argument -- false positive: Effect.forEach(iterable, f) is not Array.prototype.forEach
-    const targets = yield* Effect.forEach(entries, (entry) =>
-      Effect.gen(function* () {
-        const record = asRecord(entry);
-        const settings = asRecord(record?.["buildSettings"]) ?? {};
-        const targetName = typeof record?.["target"] === "string" ? record["target"] : undefined;
-        const bundleId = stringSetting(settings, "PRODUCT_BUNDLE_IDENTIFIER");
-        const wrapper = stringSetting(settings, "WRAPPER_EXTENSION");
-        if (
-          targetName === undefined ||
-          bundleId === undefined ||
-          wrapper === undefined ||
-          !BUNDLE_WRAPPERS.has(wrapper)
-        ) {
-          return [];
-        }
-        const entitlementsSetting = stringSetting(settings, "CODE_SIGN_ENTITLEMENTS");
-        const srcRoot = stringSetting(settings, "SRCROOT") ?? path.dirname(params.containerPath);
-        const entitlements =
-          entitlementsSetting === undefined
-            ? undefined
-            : yield* readEntitlementsFile(path.resolve(srcRoot, entitlementsSetting));
-        return [{ targetName, bundleId, entitlements } satisfies XcodeTarget];
-      }),
+    const dependent = yield* readDependentSettings(
+      params,
+      new Set(listed.map((target) => target.targetName)),
+    );
+    // xcodebuild can print one target twice.
+    const settings = uniqBy([...listed, ...dependent], (target) => target.targetName);
+    const targets = yield* Effect.all(
+      settings.map((target) => toXcodeTarget(target, params.projectDir)),
     );
     return targets.flat();
   });
 
-const fileExists = async (filePath: string) => {
-  try {
-    await readFile(filePath);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
 /**
- * Install profiles where Xcode finds them for the scope of the build, removing
- * only the copies this build added.
+ * Install profiles where Xcode finds them for the scope of the build. Xcode
+ * goes by their content, not their file name, so each build adds and removes
+ * copies of its own and cannot take away one another build still needs.
  */
 export const installXcodeProfiles = (
   profiles: readonly { readonly path: string; readonly uuid: string }[],
 ) =>
-  Effect.acquireRelease(
-    Effect.gen(function* () {
-      const { userData, mobileDevice } = yield* xcodeProfileDirectories;
-      return yield* Effect.promise(async () => {
-        const targets = profiles.flatMap((profile) =>
-          [userData, mobileDevice].map((dir) => ({
-            source: profile.path,
-            dir,
-            target: path.join(dir, `${profile.uuid}.provisionprofile`),
-          })),
-        );
-        const added = await Promise.all(
-          targets.map(async ({ source, dir, target }) => {
-            if (await fileExists(target)) {
-              return [];
-            }
+  Effect.suspend(() => {
+    const { userData, mobileDevice } = xcodeProfileDirectories();
+    const copies = profiles.flatMap((profile) =>
+      [userData, mobileDevice].map((dir) => ({
+        source: profile.path,
+        dir,
+        target: path.join(dir, `${profile.uuid}-${randomUUID()}.provisionprofile`),
+      })),
+    );
+    return Effect.forEach(
+      copies,
+      ({ source, dir, target }) =>
+        Effect.acquireRelease(
+          Effect.promise(async () => {
             await mkdir(dir, { recursive: true });
             await copyFile(source, target);
-            return [target];
           }),
-        );
-        return added.flat();
-      });
-    }),
-    (added) =>
-      Effect.promise(async () => {
-        await Promise.all(added.map(async (target) => rm(target, { force: true })));
-      }),
-  );
+          () => Effect.promise(async () => rm(target, { force: true })),
+        ),
+      { discard: true },
+    );
+  });
 
 /**
  * Select each target's profile in the project: the profile name for targets
@@ -167,18 +203,29 @@ export const installXcodeProfiles = (
  */
 export const selectXcodeProfiles = (params: {
   readonly projectDir: string;
+  readonly projectPath?: string | undefined;
   readonly configuration: string;
   readonly teamId: string;
   readonly identityName: string;
   readonly profileNamesByTarget: ReadonlyMap<string, string>;
 }) =>
   Effect.gen(function* () {
-    const targets = yield* discoverSignedTargets({
+    const targets = yield* discoverTargetConfigurations({
       iosDir: params.projectDir,
+      projectPath: params.projectPath,
       configurationName: params.configuration,
+      productTypes: MACOS_PRODUCT_TYPES,
     });
+    const found = new Set(targets.map((target) => target.targetName));
+    const missing = [...params.profileNamesByTarget.keys()].filter((name) => !found.has(name));
+    if (missing.length > 0) {
+      return yield* new XcodeProjectError({
+        message: `No target named ${missing.map((name) => `"${name}"`).join(", ")} in the Xcode project under ${params.projectDir} to select a provisioning profile for.`,
+      });
+    }
     yield* applyTargetSigning({
       iosDir: params.projectDir,
+      projectPath: params.projectPath,
       entries: targets.map((target) => ({
         targetName: target.targetName,
         buildConfigurationUuids: target.buildConfigurationUuids,
@@ -206,6 +253,7 @@ export const prepareXcodeProfiles = <ProfileError, ProfileServices>(params: {
   readonly resolveProfiles: ResolveProfiles<ProfileError, ProfileServices>;
   readonly identity: { readonly teamId: string; readonly name: string };
   readonly macosDir: string;
+  readonly projectPath?: string | undefined;
   readonly container: { readonly flag: string; readonly containerPath: string };
   readonly scheme: string;
   readonly configuration: string;
@@ -215,6 +263,8 @@ export const prepareXcodeProfiles = <ProfileError, ProfileServices>(params: {
     const targets = yield* readXcodeTargets({
       containerFlag: params.container.flag,
       containerPath: params.container.containerPath,
+      projectDir: params.macosDir,
+      projectPath: params.projectPath,
       scheme: params.scheme,
       configuration: params.configuration,
       env: params.env,
@@ -232,6 +282,7 @@ export const prepareXcodeProfiles = <ProfileError, ProfileServices>(params: {
     yield* installXcodeProfiles([...profiles.values()]);
     yield* selectXcodeProfiles({
       projectDir: params.macosDir,
+      projectPath: params.projectPath,
       configuration: params.configuration,
       teamId: params.identity.teamId,
       identityName: params.identity.name,

@@ -28,6 +28,11 @@ describe(isWarningLine, () => {
       const ansiYellow = `[33mwarning: stuff[0m`;
       expect(isWarningLine(ansiYellow)).toBe(true);
     });
+
+    it("matches a warning wrapped in an OSC 8 hyperlink", () => {
+      const linked = "\u001B]8;;https://example.com\u0007warning: linked\u001B]8;;\u0007";
+      expect(isWarningLine(linked)).toBe(true);
+    });
   });
 
   describe("negative matches (false-positive guards)", () => {

@@ -2,14 +2,16 @@ import path from "node:path";
 import process from "node:process";
 
 import { FileSystem, Effect } from "effect";
-import { ChildProcess } from "effect/process";
 
 import type { PlatformError } from "effect/PlatformError";
 import type { ChildProcessSpawner } from "effect/process";
 
-import { runExitCode } from "./child-process";
+import { runStreaming } from "./child-process";
 import { BuildFailedError } from "./exit-codes";
 import { which } from "./native-runner";
+import { writePrivateFile } from "./private-file";
+
+import type { OutputMode } from "./output-mode";
 
 /**
  * Google's bundletool, the reference `.aab` → `.apk` converter. Not shipped
@@ -109,20 +111,13 @@ const failWith =
     });
 
 const writeSecretFile = (filePath: string, value: string) =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    yield* fs.writeFileString(filePath, value);
-    yield* fs.chmod(filePath, 0o600);
-    return filePath;
-  }).pipe(Effect.mapError(failWith("Failed to stage keystore password")));
+  writePrivateFile(filePath, value).pipe(
+    Effect.as(filePath),
+    Effect.mapError(failWith("Failed to stage keystore password")),
+  );
 
 const runBundletool = (tool: BundletoolCommand, args: readonly string[]) =>
-  runExitCode(
-    ChildProcess.make(tool.command, [...tool.args, ...args], {
-      stdout: "inherit",
-      stderr: "inherit",
-    }),
-  ).pipe(
+  runStreaming(tool.command, [...tool.args, ...args]).pipe(
     Effect.mapError(failWith("bundletool failed to spawn")),
     Effect.flatMap((code) =>
       code === 0
@@ -148,7 +143,7 @@ export const buildUniversalApk = (
 ): Effect.Effect<
   string,
   BuildFailedError | PlatformError,
-  ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem
+  ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | OutputMode
 > =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -174,15 +169,18 @@ export const buildUniversalApk = (
 
     yield* runBundletool(tool, universalApkArgs({ aabPath: input.aabPath, apksPath, signing }));
 
-    // `unzip -j` drops the archive path so the APK lands directly in workDir.
-    const code = yield* runExitCode(
-      ChildProcess.make("unzip", ["-q", "-o", "-j", apksPath, "universal.apk", "-d", workDir]),
-    ).pipe(Effect.mapError(failWith("unzip failed to spawn")));
-    if (code !== 0) {
+    const extracted = yield* Effect.tryPromise({
+      try: async () =>
+        new Bun.Archive(Bun.file(apksPath), { format: "zip" }).extract(workDir, {
+          glob: "universal.apk",
+        }),
+      catch: failWith(`Could not extract universal.apk from ${apksPath}`),
+    });
+    if (extracted === 0) {
       return yield* new BuildFailedError({
         step: "bundletool",
-        exitCode: code,
-        message: `Could not extract universal.apk from ${apksPath} (unzip exited with ${String(code)})`,
+        exitCode: 1,
+        message: `No universal.apk in ${apksPath}`,
       });
     }
     return path.join(workDir, "universal.apk");

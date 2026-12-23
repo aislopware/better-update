@@ -16,6 +16,12 @@ describe(gradleTaskArgs, () => {
     });
   });
 
+  it("keeps the inner capitals of a flavor in the task name", () => {
+    expect(gradleTaskArgs(profile({ format: "apk", flavor: "prodEU" })).args).toStrictEqual([
+      ":app:assembleProdEURelease",
+    ]);
+  });
+
   it("passes gradleCommand through as written, split on whitespace", () => {
     expect(
       gradleTaskArgs(profile({ gradleCommand: "  :app:bundleProdRelease  --stacktrace " })),

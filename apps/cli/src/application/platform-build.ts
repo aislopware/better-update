@@ -8,9 +8,13 @@ import { runIosBuild } from "../commands/build/ios";
 import { resolveAndroidStrategy, resolveIosStrategy } from "../lib/build-strategy";
 import { materializeEnvFile } from "../lib/env-materialize";
 import { BuildProfileError } from "../lib/exit-codes";
-import { readGradleConfig, warnOnGradleMismatch } from "../lib/gradle-config";
+import { readGradleConfig, resolveApplicationId } from "../lib/gradle-config";
 import { withOptionalPermit } from "../lib/optional-mutex";
-import { ensureAndroidCredentials, ensureIosCredentials } from "./credentials-interactive";
+import {
+  ensureAndroidCredentials,
+  ensureIosCredentials,
+  makeIosSetupSession,
+} from "./credentials-interactive";
 
 import type { BuildTarget } from "../commands/build/reserve-and-upload";
 import type { Platform, readBuildProfile } from "../lib/build-profile";
@@ -72,6 +76,7 @@ const runIosPlatformBuild = (input: PlatformBuildInput) =>
     const strategy = resolveIosStrategy(profile, input.projectType);
     const isSimulator = iosProfile.simulator === true;
     const credentialsSource = profile.credentialsSource ?? "remote";
+    const setupSession = yield* makeIosSetupSession;
     // Custom builds own their own signing; only the native xcodebuild path needs
     // server-managed credentials pre-ensured here.
     if (strategy !== "custom" && !isSimulator && credentialsSource === "remote") {
@@ -82,7 +87,7 @@ const runIosPlatformBuild = (input: PlatformBuildInput) =>
           bundleIdentifier: iosBundleId,
           distribution: iosProfile.distribution,
         },
-        { freezeCredentials: input.freezeCredentials },
+        { freezeCredentials: input.freezeCredentials, setupSession },
       ).pipe(withOptionalPermit(input.mutex));
     }
     // Non-Expo projects don't regenerate native files, so an explicit eas.json
@@ -106,10 +111,14 @@ const runIosPlatformBuild = (input: PlatformBuildInput) =>
       envVars,
       projectId,
       credentialsSource,
+      // A simulator app is not signed. Not `developmentClient`, unlike Android:
+      // on a device an iOS dev client is signed like any other app.
+      skipCredentials: isSimulator || profile.withoutCredentials === true,
       strategy,
       packageManager: input.packageManager,
       rawOutput: input.rawOutput,
       freezeCredentials: input.freezeCredentials,
+      setupSession,
       updateChannel: input.updateChannel,
       ...compact({ customCommand: profile.customCommand?.ios, nativeVersion }),
     });
@@ -137,13 +146,19 @@ const runAndroidPlatformBuild = (input: PlatformBuildInput) =>
       });
     }
     const strategy = resolveAndroidStrategy(profile, input.projectType);
-    // Cross-validate Gradle config against the resolved package (Groovy only).
-    // When Gradle resolves a different applicationId, the built APK/AAB is signed
-    // under that id — so the credential resolver must key off the Gradle value.
-    const androidDir = `${projectRoot}/android`;
-    const gradleConfig = yield* readGradleConfig(androidDir);
-    yield* warnOnGradleMismatch(gradleConfig, androidBundleId);
-    const applicationIdentifier = gradleConfig?.applicationId ?? androidBundleId;
+    const androidOverride = androidProfile.metaOverride;
+    // When the committed Gradle config (Groovy only) names a different id, the
+    // APK/AAB is built under it, so the credentials must follow it. Prebuild
+    // replaces android/ from the Expo config, so what is there now says nothing.
+    const gradleConfig =
+      strategy === "expo"
+        ? undefined
+        : yield* readGradleConfig(`${projectRoot}/android`, androidProfile.module);
+    const applicationIdentifier = yield* resolveApplicationId({
+      override: androidOverride?.applicationId,
+      gradleConfig,
+      androidPackage: androidBundleId,
+    });
     const credentialsSource = profile.credentialsSource ?? "remote";
     // EAS parity: developmentClient=true or withoutCredentials=true skips the
     // server keystore lookup so dev builds work without registering a keystore.
@@ -156,14 +171,17 @@ const runAndroidPlatformBuild = (input: PlatformBuildInput) =>
         { freezeCredentials: input.freezeCredentials },
       ).pipe(withOptionalPermit(input.mutex));
     }
-    // Mirror the iOS path: a non-Expo project never regenerates android/, so an
-    // explicit eas.json version override is materialized into build.gradle / .env
-    // before the Gradle build. Expo writes versions via prebuild.
-    const androidOverride = profile.android.metaOverride;
+    // A non-Expo project never regenerates android/, so an explicit eas.json
+    // version override is materialized into build.gradle / .env before the Gradle
+    // build. Only the overridden fields: the rest already come from those files.
+    // Expo writes versions via prebuild.
     const nativeVersion =
       input.projectType !== "expo" &&
       (androidOverride?.version !== undefined || androidOverride?.versionCode !== undefined)
-        ? compact({ versionName: appMeta.appVersion, versionCode: appMeta.buildNumber })
+        ? compact({
+            versionName: androidOverride.version,
+            versionCode: androidOverride.versionCode,
+          })
         : undefined;
     const build = yield* runAndroidBuild({
       api,

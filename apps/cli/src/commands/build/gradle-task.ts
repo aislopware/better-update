@@ -1,4 +1,4 @@
-import { capitalize } from "../../lib/string-utils";
+import { upperFirst } from "es-toolkit";
 
 import type { AndroidProfile } from "../../lib/build-profile";
 
@@ -22,8 +22,8 @@ export const gradleTaskName = (
 ): string => {
   const verb = format === "aab" ? "bundle" : "assemble";
   return flavor
-    ? `${verb}${capitalize(flavor)}${capitalize(buildType)}`
-    : `${verb}${capitalize(buildType)}`;
+    ? `${verb}${upperFirst(flavor)}${upperFirst(buildType)}`
+    : `${verb}${upperFirst(buildType)}`;
 };
 
 /**

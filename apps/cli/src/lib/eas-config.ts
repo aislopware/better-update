@@ -2,12 +2,14 @@ import path from "node:path";
 
 import { asRecord, asVersionSlot, compact } from "@better-update/type-guards";
 import { FileSystem, Effect } from "effect";
+import { Json5 } from "effect/encoding";
 
 import { formatFromEasBuildType } from "./eas-android-format";
 import { parseDesktopProfile } from "./eas-desktop-config";
 import { parseMacosProfile } from "./eas-macos-config";
 import {
   asBooleanValue,
+  asEnvValue,
   asStringValue,
   resolveExtendsChain,
   shallowMerge,
@@ -130,12 +132,12 @@ const asEnv = (value: unknown): Record<string, string> | undefined => {
   if (!record) {
     return undefined;
   }
-  const env: Record<string, string> = {};
-  for (const [key, raw] of Object.entries(record)) {
-    if (typeof raw === "string") {
-      env[key] = raw;
-    }
-  }
+  const env = Object.fromEntries(
+    Object.entries(record).flatMap(([key, raw]) => {
+      const text = asEnvValue(raw);
+      return text === undefined ? [] : [[key, text] as const];
+    }),
+  );
   return Object.keys(env).length === 0 ? undefined : env;
 };
 
@@ -342,49 +344,50 @@ export const parseBuildProfile = (raw: unknown): EasBuildProfile | undefined => 
   });
 };
 
+/** The usable profiles of a section, or `undefined` when the section is not an object. */
+const parseProfiles = <Profile>(
+  raw: unknown,
+  parseProfile: (value: unknown) => Profile | undefined,
+): Record<string, Profile> | undefined => {
+  const record = asRecord(raw);
+  if (!record) {
+    return undefined;
+  }
+  // Not by assignment: a profile called `__proto__` would replace the map's prototype.
+  return Object.fromEntries(
+    Object.entries(record).flatMap(([name, value]) => {
+      const profile = parseProfile(value);
+      return profile === undefined ? [] : [[name, profile] as const];
+    }),
+  );
+};
+
 /**
  * Parse an already-decoded JSON object into an {@link EasConfig}. Shared by the
  * `eas.json` reader and any legacy build-config reader — both hold
- * the same `build`/`submit`/`cli` shape, only the source file differs.
+ * the same `build`/`submit`/`cli` shape, only the source file differs. Each
+ * section stands alone: a project that only submits has no `build`.
  */
 export const parseConfigFromRecord = (root: Record<string, unknown>): EasConfig => {
-  const buildRecord = asRecord(root["build"]);
-  if (!buildRecord) {
-    return asRecord(root["cli"]) ? { cli: parseCli(root["cli"]) } : {};
-  }
-  const profiles: Record<string, EasBuildProfile> = {};
-  for (const [name, value] of Object.entries(buildRecord)) {
-    const profile = parseBuildProfile(value);
-    if (profile) {
-      profiles[name] = profile;
-    }
-  }
-  const submitRecord = asRecord(root["submit"]);
-  const submit: Record<string, EasSubmitProfile> = {};
-  if (submitRecord) {
-    for (const [name, value] of Object.entries(submitRecord)) {
-      const profile = parseSubmitProfile(value);
-      if (profile !== undefined) {
-        submit[name] = profile;
-      }
-    }
-  }
-  return {
-    ...(asRecord(root["cli"]) ? { cli: parseCli(root["cli"]) } : {}),
-    build: profiles,
-    ...(Object.keys(submit).length === 0 ? {} : { submit }),
-  };
+  const submit = parseProfiles(root["submit"], parseSubmitProfile);
+  return compact({
+    cli: asRecord(root["cli"]) ? parseCli(root["cli"]) : undefined,
+    build: parseProfiles(root["build"], parseBuildProfile),
+    submit: submit === undefined || Object.keys(submit).length === 0 ? undefined : submit,
+  });
 };
 
 export const parseEasConfig = (text: string): Effect.Effect<EasConfig, BuildProfileError> =>
   Effect.gen(function* () {
-    const parsed = yield* Effect.try({
-      try: () => JSON.parse(text) as unknown,
-      catch: (cause) =>
-        new BuildProfileError({
-          message: `eas.json is not valid JSON: ${formatCause(cause)}`,
-        }),
-    });
+    // JSON5, as EAS reads it: comments and trailing commas are allowed.
+    const parsed = yield* Effect.fromResult(Json5.parse(text)).pipe(
+      Effect.mapError(
+        (cause) =>
+          new BuildProfileError({
+            message: `eas.json is not valid JSON: ${formatCause(cause)}`,
+          }),
+      ),
+    );
     const root = asRecord(parsed);
     if (!root) {
       return yield* new BuildProfileError({

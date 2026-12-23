@@ -4,7 +4,7 @@
  * resolve which file is each bundle's main executable — the one its bundle
  * signature covers, so it must not be signed on its own.
  */
-import { open, readdir, readFile, readlink } from "node:fs/promises";
+import { access, open, readdir, readFile, readlink } from "node:fs/promises";
 import path from "node:path";
 
 import { Effect } from "effect";
@@ -12,7 +12,16 @@ import { Effect } from "effect";
 import { parsePlist } from "./plist";
 
 /** Bundle-shaped directories codesign treats as one nested code unit. */
-const NESTED_BUNDLE_EXTENSIONS = [".framework", ".app", ".xpc", ".appex", ".bundle", ".plugin"];
+const NESTED_BUNDLE_EXTENSIONS = [
+  ".framework",
+  ".app",
+  ".xpc",
+  ".appex",
+  ".systemextension",
+  ".dext",
+  ".bundle",
+  ".plugin",
+];
 
 /** Loose files that are always code, regardless of exec bit. */
 const CODE_FILE_EXTENSIONS = [".dylib", ".so", ".node"];
@@ -112,59 +121,7 @@ const readMachOKind = (filePath: string) =>
     }
   });
 
-// ── nested code ───────────────────────────────────────────────────
-
-export interface NestedCodeItem {
-  readonly path: string;
-  /** `bundle` for bundle directories; the Mach-O kind for loose files. */
-  readonly kind: "bundle" | MachOKind;
-}
-
-const listEntries = (dirPath: string) =>
-  Effect.promise(async () => readdir(dirPath, { withFileTypes: true }));
-
-/**
- * Recursively collect nested code inside `dirPath`: bundle directories and
- * loose Mach-O files. Symlinks are never followed (framework `Versions/Current`
- * links would double-visit), and the outer bundle itself is NOT in the result.
- */
-export const collectNestedCode = (dirPath: string): Effect.Effect<readonly NestedCodeItem[]> =>
-  Effect.gen(function* () {
-    const entries = yield* listEntries(dirPath);
-    const collected = yield* Effect.all(
-      entries.map((entry) =>
-        Effect.gen(function* () {
-          if (entry.isSymbolicLink()) {
-            return [] as readonly NestedCodeItem[];
-          }
-          const entryPath = path.join(dirPath, entry.name);
-          if (entry.isDirectory()) {
-            // Descend even into bundle dirs: frameworks carry loose dylibs of
-            // their own that need individual signatures underneath the
-            // framework's.
-            const own: readonly NestedCodeItem[] = hasExtension(
-              entry.name,
-              NESTED_BUNDLE_EXTENSIONS,
-            )
-              ? [{ path: entryPath, kind: "bundle" }]
-              : [];
-            return [...own, ...(yield* collectNestedCode(entryPath))];
-          }
-          if (!entry.isFile()) {
-            return [];
-          }
-          const kind = yield* readMachOKind(entryPath);
-          if (kind !== null) {
-            return [{ path: entryPath, kind }];
-          }
-          return hasExtension(entry.name, CODE_FILE_EXTENSIONS)
-            ? [{ path: entryPath, kind: "dylib" as const }]
-            : [];
-        }),
-      ),
-    );
-    return collected.flat();
-  });
+// ── signing order ─────────────────────────────────────────────────
 
 /**
  * Inside-out signing order: deepest paths first so every nested item is sealed
@@ -186,7 +143,19 @@ export interface BundleInfo {
   readonly bundleId: string | undefined;
   /** Absolute path of the main executable, when the bundle declares one. */
   readonly mainExecutable: string | undefined;
+  /** Where the bundle's embedded provisioning profile is, or would be. */
+  readonly profilePath: string;
 }
+
+const pathExists = (filePath: string) =>
+  Effect.promise(async () => {
+    try {
+      await access(filePath);
+      return true;
+    } catch {
+      return false;
+    }
+  });
 
 const readPlistAt = (plistPath: string) =>
   Effect.promise(async () => {
@@ -200,42 +169,164 @@ const readPlistAt = (plistPath: string) =>
 const stringField = (value: unknown): string | undefined =>
   typeof value === "string" && value.length > 0 ? value : undefined;
 
+interface BundleLayout {
+  readonly infoPlist: string;
+  readonly executableDir: string;
+  readonly profileDir: string;
+}
+
+const frameworkLayout = (bundlePath: string) =>
+  Effect.promise(async (): Promise<BundleLayout> => {
+    const current = await readlink(path.join(bundlePath, "Versions", "Current")).catch(
+      () => undefined,
+    );
+    const versionDir =
+      current === undefined ? bundlePath : path.join(bundlePath, "Versions", current);
+    return {
+      infoPlist: path.join(versionDir, "Resources", "Info.plist"),
+      executableDir: versionDir,
+      profileDir: versionDir,
+    };
+  });
+
+const contentsLayout = (bundlePath: string): BundleLayout => ({
+  infoPlist: path.join(bundlePath, "Contents", "Info.plist"),
+  executableDir: path.join(bundlePath, "Contents", "MacOS"),
+  profileDir: path.join(bundlePath, "Contents"),
+});
+
+/** Everything at the bundle root: a DriverKit driver, or a resource bundle `swift build` wrote. */
+const flatLayouts = (bundlePath: string): readonly BundleLayout[] =>
+  [path.join(bundlePath, "Info.plist"), path.join(bundlePath, "Resources", "Info.plist")].map(
+    (infoPlist) => ({ infoPlist, executableDir: bundlePath, profileDir: bundlePath }),
+  );
+
+/** Bundle kinds codesign also accepts without a `Contents` directory. */
+const FLAT_BUNDLE_EXTENSIONS = [".bundle", ".plugin", ".dext"];
+
+/** The layout whose Info.plist exists, or undefined for a directory without one. */
+const findLayout = (bundlePath: string) =>
+  Effect.gen(function* () {
+    const layouts = hasExtension(bundlePath, [".framework"])
+      ? [yield* frameworkLayout(bundlePath)]
+      : [
+          contentsLayout(bundlePath),
+          ...(hasExtension(bundlePath, FLAT_BUNDLE_EXTENSIONS) ? flatLayouts(bundlePath) : []),
+        ];
+    for (const layout of layouts) {
+      if (yield* pathExists(layout.infoPlist)) {
+        return layout;
+      }
+    }
+    return undefined;
+  });
+
 /**
  * Read a bundle's identifier and main executable. Frameworks keep both under
- * `Versions/<current>/` (`Resources/Info.plist`, binary at the version root);
- * every other bundle kind uses the `Contents/` layout. The returned executable
- * path is built from the literal `Versions/<current>` directory — never a
- * realpath — so it compares equal to what {@link collectNestedCode} reports.
+ * `Versions/<current>/` (`Resources/Info.plist`, binary at the version root),
+ * drivers and flat resource bundles at the bundle root, and every other kind
+ * uses the `Contents/` layout. The returned executable path is built from the
+ * literal `Versions/<current>` directory — never a realpath — so it compares
+ * equal to what {@link collectNestedCode} reports.
  */
 export const readBundleInfo = (bundlePath: string) =>
   Effect.gen(function* () {
-    if (bundlePath.toLowerCase().endsWith(".framework")) {
-      const current = yield* Effect.promise(async () => {
-        try {
-          return await readlink(path.join(bundlePath, "Versions", "Current"));
-        } catch {
-          return undefined;
-        }
-      });
-      const versionDir =
-        current === undefined ? bundlePath : path.join(bundlePath, "Versions", current);
-      const info = yield* readPlistAt(path.join(versionDir, "Resources", "Info.plist"));
-      const executable = stringField(info?.["CFBundleExecutable"]);
-      return {
-        bundleId: stringField(info?.["CFBundleIdentifier"]),
-        mainExecutable: executable === undefined ? undefined : path.join(versionDir, executable),
-      } satisfies BundleInfo;
-    }
-    const info = yield* readPlistAt(path.join(bundlePath, "Contents", "Info.plist"));
+    const layout = (yield* findLayout(bundlePath)) ?? contentsLayout(bundlePath);
+    const info = yield* readPlistAt(layout.infoPlist);
     const executable = stringField(info?.["CFBundleExecutable"]);
     return {
       bundleId: stringField(info?.["CFBundleIdentifier"]),
       mainExecutable:
-        executable === undefined
-          ? undefined
-          : path.join(bundlePath, "Contents", "MacOS", executable),
+        executable === undefined ? undefined : path.join(layout.executableDir, executable),
+      profilePath: path.join(layout.profileDir, "embedded.provisionprofile"),
     } satisfies BundleInfo;
   });
+
+// ── nested code ───────────────────────────────────────────────────
+
+export interface NestedCodeItem {
+  readonly path: string;
+  /** `bundle` for bundle directories; the Mach-O kind for loose files. */
+  readonly kind: "bundle" | MachOKind;
+}
+
+/** Bundle kinds that often hold only resources (SwiftPM and CocoaPods write such `.bundle`s). */
+const RESOURCE_BUNDLE_EXTENSIONS = [".bundle", ".plugin"];
+
+/**
+ * Whether codesign treats the directory as code of its own. A resource bundle
+ * without an Info.plist cannot be signed at all, and one under `Resources`
+ * without an executable is sealed by its parent like any other resource.
+ * Everywhere else (`PlugIns`, `Frameworks`, …) signing the parent requires the
+ * bundle to be signed first, executable or not. A broken bundle of any other
+ * kind is still reported, so signing it says what is wrong.
+ */
+const isCodeBundle = (bundlePath: string, inResources: boolean) =>
+  Effect.gen(function* () {
+    if (!hasExtension(bundlePath, NESTED_BUNDLE_EXTENSIONS)) {
+      return false;
+    }
+    if (!hasExtension(bundlePath, RESOURCE_BUNDLE_EXTENSIONS)) {
+      return true;
+    }
+    if ((yield* findLayout(bundlePath)) === undefined) {
+      return false;
+    }
+    const { mainExecutable } = yield* readBundleInfo(bundlePath);
+    return !inResources || (mainExecutable !== undefined && (yield* pathExists(mainExecutable)));
+  });
+
+const listEntries = (dirPath: string) =>
+  Effect.promise(async () => readdir(dirPath, { withFileTypes: true }));
+
+/** `inResources`: whether `dirPath` is under a `Resources` directory of its nearest code bundle. */
+const walkNestedCode = (
+  dirPath: string,
+  inResources: boolean,
+): Effect.Effect<readonly NestedCodeItem[]> =>
+  Effect.gen(function* () {
+    const entries = yield* listEntries(dirPath);
+    const collected = yield* Effect.all(
+      entries.map((entry) =>
+        Effect.gen(function* () {
+          if (entry.isSymbolicLink()) {
+            return [] as readonly NestedCodeItem[];
+          }
+          const entryPath = path.join(dirPath, entry.name);
+          if (entry.isDirectory()) {
+            // Descend even into bundle dirs: frameworks carry loose dylibs of
+            // their own that need individual signatures underneath the
+            // framework's.
+            const isCode = yield* isCodeBundle(entryPath, inResources);
+            const nested = yield* walkNestedCode(
+              entryPath,
+              !isCode && (inResources || entry.name === "Resources"),
+            );
+            return isCode ? [{ path: entryPath, kind: "bundle" as const }, ...nested] : nested;
+          }
+          if (!entry.isFile()) {
+            return [];
+          }
+          const kind = yield* readMachOKind(entryPath);
+          if (kind !== null) {
+            return [{ path: entryPath, kind }];
+          }
+          return hasExtension(entry.name, CODE_FILE_EXTENSIONS)
+            ? [{ path: entryPath, kind: "dylib" as const }]
+            : [];
+        }),
+      ),
+    );
+    return collected.flat();
+  });
+
+/**
+ * Recursively collect nested code inside `dirPath`: bundle directories and
+ * loose Mach-O files. Symlinks are never followed (framework `Versions/Current`
+ * links would double-visit), and the outer bundle itself is NOT in the result.
+ */
+export const collectNestedCode = (dirPath: string): Effect.Effect<readonly NestedCodeItem[]> =>
+  walkNestedCode(dirPath, false);
 
 /** Reverse-DNS-safe identifier suffix for a loose code file (`-i <id>`). */
 export const looseCodeIdentifier = (ownerBundleId: string, filePath: string): string =>

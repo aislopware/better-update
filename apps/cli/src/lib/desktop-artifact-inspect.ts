@@ -37,7 +37,7 @@ export const desktopFileTarget = (fileName: string): DesktopFileTarget | undefin
 
 /** Arch tokens as electron-builder, Tauri, Debian and RPM spell them, longest first. */
 const NAME_ARCHES: readonly (readonly [RegExp, DesktopArch])[] = [
-  [/(?:^|[^a-z0-9])(?:x86_64|amd64|x64)(?![a-z0-9])/iu, "x64"],
+  [/(?:^|[^a-z0-9])(?:x86[_-]64|amd64|x64)(?![a-z0-9])/iu, "x64"],
   [/(?:^|[^a-z0-9])(?:arm64|aarch64)(?![a-z0-9])/iu, "arm64"],
   [/(?:^|[^a-z0-9])(?:armv7l|armv7hl|armhf|armv7)(?![a-z0-9])/iu, "armv7l"],
   [/(?:^|[^a-z0-9])(?:ia32|i386|i586|i686|x86)(?![a-z0-9_])/iu, "ia32"],
@@ -133,7 +133,8 @@ const tarFile = (tar: Uint8Array, wanted: string): Uint8Array | undefined => {
         .trim(),
       8,
     );
-    if (!Number.isFinite(size)) {
+    // A negative size would lead back to the same entry forever.
+    if (!Number.isFinite(size) || size < 0) {
       return undefined;
     }
     if (name.replace(/^\.\//u, "") === wanted) {
@@ -144,12 +145,22 @@ const tarFile = (tar: Uint8Array, wanted: string): Uint8Array | undefined => {
   return undefined;
 };
 
-const unxz = async (data: Uint8Array): Promise<Uint8Array> =>
-  new Uint8Array(
-    await new Response(
-      new XzReadableStream(new Blob([new Uint8Array(data)]).stream()),
-    ).arrayBuffer(),
-  );
+/** Above any real control archive, which holds a few text files; a small damaged one can inflate to gigabytes. */
+const MAX_CONTROL_TAR = 16 * 1024 * 1024;
+
+const unxz = async (data: Uint8Array): Promise<Uint8Array | undefined> => {
+  const reader = new XzReadableStream(new Blob([new Uint8Array(data)]).stream()).getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  let next = await reader.read();
+  while (!next.done && size <= MAX_CONTROL_TAR) {
+    size += next.value.length;
+    chunks.push(next.value);
+    next = await reader.read();
+  }
+  await reader.cancel();
+  return size > MAX_CONTROL_TAR ? undefined : Buffer.concat(chunks);
+};
 
 /**
  * `control.tar` in any compression dpkg writes: xz (dpkg's and
@@ -166,12 +177,14 @@ const controlTar = async (
     return plain;
   }
   if (gz !== undefined) {
-    return gunzipSync(gz);
+    return gunzipSync(gz, { maxOutputLength: MAX_CONTROL_TAR });
   }
   if (xz !== undefined) {
     return unxz(xz);
   }
-  return zst === undefined ? undefined : zstdDecompressSync(zst);
+  return zst === undefined
+    ? undefined
+    : zstdDecompressSync(zst, { maxOutputLength: MAX_CONTROL_TAR });
 };
 
 const DEBIAN_ARCHES: Readonly<Record<string, DesktopArch>> = {

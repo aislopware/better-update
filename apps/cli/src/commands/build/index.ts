@@ -64,7 +64,7 @@ export const buildCommand = Command.make(
       Flag.withDefault(false),
     ),
     "allow-dirty": Flag.Boolean("allow-dirty").pipe(
-      Flag.withDescription("Proceed even with uncommitted git changes"),
+      Flag.withDescription("Proceed even with uncommitted changes, or when git cannot tell"),
       Flag.withDefault(false),
     ),
     "auto-submit": Flag.Boolean("auto-submit").pipe(

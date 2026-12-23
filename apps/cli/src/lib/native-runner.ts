@@ -1,4 +1,3 @@
-import { Buffer } from "node:buffer";
 import path from "node:path";
 import process from "node:process";
 
@@ -8,8 +7,10 @@ import { ChildProcess } from "effect/process";
 
 import type { ChildProcessSpawner } from "effect/process";
 
-import { runExitCode, runText } from "./child-process";
-import { parsePlist } from "./plist";
+import { runStreaming, runText } from "./child-process";
+import { decodePlist } from "./plist";
+
+import type { OutputMode } from "./output-mode";
 
 export class NativeRunError extends Data.TaggedError("NativeRunError")<{
   readonly message: string;
@@ -29,12 +30,12 @@ export const execCapture = (
     return result;
   });
 
-const runInherit = (
+const runStreamed = (
   step: string,
   bin: string,
   ...args: readonly string[]
-): Effect.Effect<void, NativeRunError, ChildProcessSpawner.ChildProcessSpawner> =>
-  runExitCode(ChildProcess.make(bin, args, { stdout: "inherit", stderr: "inherit" })).pipe(
+): Effect.Effect<void, NativeRunError, ChildProcessSpawner.ChildProcessSpawner | OutputMode> =>
+  runStreaming(bin, args).pipe(
     Effect.mapError(
       (cause) => new NativeRunError({ message: `${step} failed to spawn: ${String(cause)}` }),
     ),
@@ -72,8 +73,8 @@ export const which = (
 export const extractTarGz = (
   archive: string,
   destDir: string,
-): Effect.Effect<void, NativeRunError, ChildProcessSpawner.ChildProcessSpawner> =>
-  runInherit("tar -xzf", "tar", "-xzf", archive, "-C", destDir);
+): Effect.Effect<void, NativeRunError, ChildProcessSpawner.ChildProcessSpawner | OutputMode> =>
+  runStreamed("tar -xzf", "tar", "-xzf", archive, "-C", destDir);
 
 /**
  * Extract a zip-like archive (e.g. .ipa) into destDir.
@@ -81,8 +82,8 @@ export const extractTarGz = (
 export const extractZip = (
   archive: string,
   destDir: string,
-): Effect.Effect<void, NativeRunError, ChildProcessSpawner.ChildProcessSpawner> =>
-  runInherit("unzip", "unzip", "-q", "-o", archive, "-d", destDir);
+): Effect.Effect<void, NativeRunError, ChildProcessSpawner.ChildProcessSpawner | OutputMode> =>
+  runStreamed("unzip", "unzip", "-q", "-o", archive, "-d", destDir);
 
 /**
  * Locate the first `.app` directory under root (recursive, depth ≤ 3).
@@ -123,7 +124,9 @@ export const readBundleIdFromApp = (
           (cause) => new NativeRunError({ message: `Failed to read Info.plist: ${String(cause)}` }),
         ),
       );
-    const parsed = parsePlist(Buffer.from(data));
+    const parsed = yield* decodePlist(data, plistPath).pipe(
+      Effect.mapError(({ message }) => new NativeRunError({ message })),
+    );
     const bundleId = parsed["CFBundleIdentifier"];
     if (typeof bundleId !== "string" || bundleId === "") {
       return yield* new NativeRunError({
@@ -133,9 +136,10 @@ export const readBundleIdFromApp = (
     return bundleId;
   });
 
-export interface BootedSimulator {
+export interface SimulatorTarget {
   readonly udid: string;
   readonly name: string;
+  readonly booted: boolean;
 }
 
 interface SimctlDevice {
@@ -175,13 +179,16 @@ const parseSimctlList = (raw: string): Effect.Effect<readonly SimctlDevice[], Na
       .flatMap((group) => group.filter(isSimctlDevice));
   });
 
+const isBooted = (device: SimctlDevice): boolean => device.state === "Booted";
+
 /**
- * Pick an iOS simulator: --simulator flag wins (matches name or udid), else the
- * first booted simulator, else fail with a list of bootable choices.
+ * Pick an iOS simulator: --simulator flag wins (matches udid, else name), else
+ * the first booted simulator, else fail. Two runtimes can each have a device of
+ * the same name, so a booted one goes first.
  */
 export const pickSimulator = (
   selector: string | undefined,
-): Effect.Effect<BootedSimulator, NativeRunError, ChildProcessSpawner.ChildProcessSpawner> =>
+): Effect.Effect<SimulatorTarget, NativeRunError, ChildProcessSpawner.ChildProcessSpawner> =>
   Effect.gen(function* () {
     const raw = yield* execCapture(
       "xcrun simctl list devices --json",
@@ -195,20 +202,20 @@ export const pickSimulator = (
     const available = devices.filter((device) => device.isAvailable);
 
     if (selector !== undefined) {
-      const match = available.find(
-        (device) => device.udid === selector || device.name === selector,
-      );
+      const named = available.filter((device) => device.name === selector);
+      const match =
+        available.find((device) => device.udid === selector) ?? named.find(isBooted) ?? named[0];
       if (!match) {
         return yield* new NativeRunError({
           message: `Simulator "${selector}" not found. Run \`xcrun simctl list devices\` to inspect available devices.`,
         });
       }
-      return { udid: match.udid, name: match.name };
+      return { udid: match.udid, name: match.name, booted: isBooted(match) };
     }
 
-    const booted = available.find((device) => device.state === "Booted");
+    const booted = available.find(isBooted);
     if (booted) {
-      return { udid: booted.udid, name: booted.name };
+      return { udid: booted.udid, name: booted.name, booted: true };
     }
 
     return yield* new NativeRunError({
@@ -258,13 +265,29 @@ export const pickAndroidDevice = (
     return { serial: first };
   });
 
+/** Boot a simulator, wait until it can take an install, and show its window. */
+export const bootSimulator = (
+  udid: string,
+): Effect.Effect<void, NativeRunError, ChildProcessSpawner.ChildProcessSpawner | OutputMode> =>
+  runStreamed(
+    `xcrun simctl bootstatus ${udid} -b`,
+    "xcrun",
+    "simctl",
+    "bootstatus",
+    udid,
+    "-b",
+  ).pipe(
+    // Only the window is missing when this fails, as on a Mac without a login session.
+    Effect.andThen(Effect.ignore(runStreamed("open", "open", "-a", "Simulator"))),
+  );
+
 export const installAndLaunchIosSimulator = (params: {
   readonly udid: string;
   readonly appDir: string;
   readonly bundleId: string;
-}): Effect.Effect<void, NativeRunError, ChildProcessSpawner.ChildProcessSpawner> =>
+}): Effect.Effect<void, NativeRunError, ChildProcessSpawner.ChildProcessSpawner | OutputMode> =>
   Effect.gen(function* () {
-    yield* runInherit(
+    yield* runStreamed(
       `xcrun simctl install ${params.udid}`,
       "xcrun",
       "simctl",
@@ -272,7 +295,7 @@ export const installAndLaunchIosSimulator = (params: {
       params.udid,
       params.appDir,
     );
-    yield* runInherit(
+    yield* runStreamed(
       `xcrun simctl launch ${params.udid} ${params.bundleId}`,
       "xcrun",
       "simctl",
@@ -286,9 +309,9 @@ export const installAndLaunchIosDevice = (params: {
   readonly udid: string;
   readonly ipaPath: string;
   readonly bundleId: string;
-}): Effect.Effect<void, NativeRunError, ChildProcessSpawner.ChildProcessSpawner> =>
+}): Effect.Effect<void, NativeRunError, ChildProcessSpawner.ChildProcessSpawner | OutputMode> =>
   Effect.gen(function* () {
-    yield* runInherit(
+    yield* runStreamed(
       `xcrun devicectl device install app --device ${params.udid}`,
       "xcrun",
       "devicectl",
@@ -299,7 +322,7 @@ export const installAndLaunchIosDevice = (params: {
       params.udid,
       params.ipaPath,
     );
-    yield* runInherit(
+    yield* runStreamed(
       `xcrun devicectl device process launch --device ${params.udid} ${params.bundleId}`,
       "xcrun",
       "devicectl",
@@ -352,9 +375,9 @@ export const installAndLaunchAndroid = (params: {
   readonly serial: string;
   readonly apkPath: string;
   readonly packageName: string;
-}): Effect.Effect<void, NativeRunError, ChildProcessSpawner.ChildProcessSpawner> =>
+}): Effect.Effect<void, NativeRunError, ChildProcessSpawner.ChildProcessSpawner | OutputMode> =>
   Effect.gen(function* () {
-    yield* runInherit(
+    yield* runStreamed(
       `adb -s ${params.serial} install`,
       "adb",
       "-s",
@@ -363,7 +386,7 @@ export const installAndLaunchAndroid = (params: {
       "-r",
       params.apkPath,
     );
-    yield* runInherit(
+    yield* runStreamed(
       `adb -s ${params.serial} monkey ${params.packageName}`,
       "adb",
       "-s",
@@ -390,12 +413,12 @@ export const extractAppFromDmg = (params: {
 }): Effect.Effect<
   string,
   NativeRunError,
-  ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem
+  ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | OutputMode
 > =>
   Effect.scoped(
     Effect.gen(function* () {
       yield* Effect.acquireRelease(
-        runInherit(
+        runStreamed(
           "hdiutil attach",
           "hdiutil",
           "attach",
@@ -408,13 +431,13 @@ export const extractAppFromDmg = (params: {
           params.dmgPath,
         ),
         () =>
-          runInherit("hdiutil detach", "hdiutil", "detach", "-quiet", params.mountPoint).pipe(
+          runStreamed("hdiutil detach", "hdiutil", "detach", "-quiet", params.mountPoint).pipe(
             Effect.ignore,
           ),
       );
       const mountedApp = yield* findAppBundle(params.mountPoint);
       const appPath = path.join(params.destDir, path.basename(mountedApp));
-      yield* runInherit("ditto", "ditto", mountedApp, appPath);
+      yield* runStreamed("ditto", "ditto", mountedApp, appPath);
       return appPath;
     }),
   );
@@ -423,11 +446,14 @@ export const extractAppFromDmg = (params: {
 export const extractMacosZip = (
   archive: string,
   destDir: string,
-): Effect.Effect<void, NativeRunError, ChildProcessSpawner.ChildProcessSpawner> =>
-  runInherit("ditto -x -k", "ditto", "-x", "-k", archive, destDir);
+): Effect.Effect<void, NativeRunError, ChildProcessSpawner.ChildProcessSpawner | OutputMode> =>
+  runStreamed("ditto -x -k", "ditto", "-x", "-k", archive, destDir);
 
-/** Launch a Mac app (a new instance) or hand a `.pkg` to Installer. */
+/**
+ * Launch a Mac app (a new instance) or hand a `.pkg` to Installer. Returns
+ * before either is done with `target`, which therefore has to outlive the CLI.
+ */
 export const openOnMac = (
   target: string,
-): Effect.Effect<void, NativeRunError, ChildProcessSpawner.ChildProcessSpawner> =>
-  runInherit("open", "open", ...(target.endsWith(".app") ? ["-n"] : []), target);
+): Effect.Effect<void, NativeRunError, ChildProcessSpawner.ChildProcessSpawner | OutputMode> =>
+  runStreamed("open", "open", ...(target.endsWith(".app") ? ["-n"] : []), target);

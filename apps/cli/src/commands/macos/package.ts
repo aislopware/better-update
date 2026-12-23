@@ -42,7 +42,7 @@ export const packageCommand = Command.make(
     ),
     "certificate-id": Flag.String("certificate-id").pipe(
       Flag.withDescription(
-        "Stored Developer ID Application certificate that signs the DMG; picks/auto-detects when omitted",
+        "Stored Developer ID Application certificate that signs the DMG (--format dmg only); picks/auto-detects when omitted",
       ),
       optionalFlag,
     ),
@@ -115,11 +115,16 @@ export const packageCommand = Command.make(
       const result = yield* Effect.scoped(
         Effect.gen(function* () {
           const workDir = yield* acquireMacosWorkDir;
-          const application = yield* acquireDeveloperIdIdentity(api, {
-            kind: "DEVELOPER_ID_APPLICATION",
-            certificateId: args["certificate-id"],
-            workDir,
-          });
+          // Only a DMG is signed with it: the app is signed already, and an
+          // archive cannot be.
+          const application =
+            args.format === "dmg"
+              ? yield* acquireDeveloperIdIdentity(api, {
+                  kind: "DEVELOPER_ID_APPLICATION",
+                  certificateId: args["certificate-id"],
+                  workDir,
+                })
+              : undefined;
           const installer =
             args.format === "pkg"
               ? yield* acquireDeveloperIdIdentity(api, {

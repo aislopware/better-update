@@ -2,7 +2,7 @@ import path from "node:path";
 
 import { FileSystem, Effect } from "effect";
 
-import { parsePlist, parsePlistXml } from "./plist";
+import { decodePlist, parsePlistXml } from "./plist";
 import { profilePlistXml } from "./provisioning-profile-plist";
 import { printWarn } from "./warning-style";
 
@@ -78,9 +78,7 @@ export const validateIosBuild = (params: IosValidationParams) =>
       return { passed: false, warnings };
     }
 
-    const bundleDirs = yield* listSignedBundleDirs(appDir).pipe(
-      Effect.orElseSucceed(() => [appDir]),
-    );
+    const bundleDirs = yield* listSignedBundleDirs(appDir);
     const expectedByBundleId = new Map(
       params.expectedTargets.map((target) => [target.bundleId, target]),
     );
@@ -129,36 +127,45 @@ const findAppDirectory = (
     return path.join(productsDir, appEntry);
   });
 
+/** Where Xcode embeds the signed bundles of an `.app`, and their suffix. */
+const EXTENSION_DIRS = ["PlugIns", "Extensions"];
+const NESTED_APP_DIRS = ["Watch", "AppClips"];
+
+const listBundles = (dir: string, suffix: string) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const entries = yield* fs.readDirectory(dir).pipe(Effect.orElseSucceed(() => []));
+    return entries.filter((entry) => entry.endsWith(suffix)).map((entry) => path.join(dir, entry));
+  });
+
 /**
- * Return the main `.app` plus every `.appex` extension under `<app>/PlugIns/`.
+ * The `.app` with every extension, watch app and App Clip in it, and theirs.
  * Each returned path is a signed bundle that should carry its own embedded
  * provisioning profile + Info.plist with CFBundleIdentifier.
  */
 const listSignedBundleDirs = (
   appDir: string,
-): Effect.Effect<readonly string[], unknown, FileSystem.FileSystem> =>
+): Effect.Effect<readonly string[], never, FileSystem.FileSystem> =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const plugInsDir = path.join(appDir, "PlugIns");
-    const plugInsExists = yield* fs.exists(plugInsDir).pipe(Effect.orElseSucceed(() => false));
-    if (!plugInsExists) {
-      return [appDir];
-    }
-    const entries = yield* fs.readDirectory(plugInsDir);
-    const appexDirs = entries
-      .filter((entry) => entry.endsWith(".appex"))
-      .map((entry) => path.join(plugInsDir, entry));
-    return [appDir, ...appexDirs];
+    const extensions = yield* Effect.all(
+      EXTENSION_DIRS.map((dir) => listBundles(path.join(appDir, dir), ".appex")),
+    );
+    const apps = yield* Effect.all(
+      NESTED_APP_DIRS.map((dir) => listBundles(path.join(appDir, dir), ".app")),
+    );
+    const nested = yield* Effect.all(apps.flat().map(listSignedBundleDirs));
+    return [appDir, ...extensions.flat(), ...nested.flat()];
   });
 
-const readBundleId = (
+/** `CFBundleIdentifier` of a built bundle; undefined when its Info.plist does not say. */
+export const readBundleId = (
   bundleDir: string,
 ): Effect.Effect<string | undefined, unknown, FileSystem.FileSystem> =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const plistPath = path.join(bundleDir, "Info.plist");
     const data = yield* fs.readFile(plistPath);
-    const parsed = parsePlist(Buffer.from(data));
+    const parsed = yield* decodePlist(data, plistPath);
     const bundleId = parsed["CFBundleIdentifier"];
     return typeof bundleId === "string" ? bundleId : undefined;
   });

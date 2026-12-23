@@ -1,3 +1,9 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { Data, Effect } from "effect";
 import { ChildProcessSpawner } from "effect/process";
@@ -7,7 +13,7 @@ import { readGitContext } from "./git-context";
 class GitStubError extends Data.TaggedError("GitStubError")<{ message: string }> {}
 
 // readGitContext runs four independent git invocations through CommandExecutor:
-//   git rev-parse HEAD          → commit SHA
+//   git rev-parse --verify --quiet HEAD → commit SHA
 //   git symbolic-ref --short HEAD → branch name (fails on detached HEAD)
 //   git log -1 --format=%s       → latest commit subject (the update message)
 //   git status --porcelain       → dirty-tree probe (non-empty == dirty)
@@ -105,12 +111,30 @@ describe(readGitContext, () => {
   });
 
   it("treats an empty/whitespace command output as an unset field", async () => {
-    // A command that returns only whitespace (e.g. an empty repo with no commits)
-    // must collapse to undefined, not the empty string.
+    // A command that returns only whitespace must collapse to undefined, not the
+    // empty string.
     const ctx = await run((firstArg) =>
       firstArg === "rev-parse" ? Effect.succeed("   \n") : cleanRepo(firstArg),
     );
     expect(ctx.commit).toBeUndefined();
     expect(ctx.ref).toBe("feature/login");
+  });
+
+  it("has no commit in a repository that has none yet", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "git-context-"));
+    onTestFinished(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+    execFileSync("git", ["init", "-q", "-b", "main", dir]);
+    const ctx = await readGitContext(dir).pipe(
+      Effect.provide(NodeServices.layer),
+      Effect.runPromise,
+    );
+    expect(ctx).toStrictEqual({
+      ref: "main",
+      commit: undefined,
+      commitMessage: undefined,
+      dirty: false,
+    });
   });
 });

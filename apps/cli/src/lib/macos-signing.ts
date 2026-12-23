@@ -12,13 +12,14 @@
  * assigned to code that has no real identity yet (ad-hoc or linker-signed, as
  * cargo/ld emit). A plain `codesign --force` would silently drop both.
  */
-import { copyFile, readFile, writeFile } from "node:fs/promises";
+import { copyFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 
+import { isRecord } from "@better-update/type-guards";
 import { Effect } from "effect";
 
 import { execFailureDetail, runTool } from "./exec-tool";
-import { CodesignError } from "./exit-codes";
+import { CodesignError, PlistError } from "./exit-codes";
 import {
   collectNestedCode,
   looseCodeIdentifier,
@@ -31,9 +32,9 @@ import {
   inspectSignature,
   readEntitlements,
 } from "./macos-code-inspect";
-import { buildPlistXml, parsePlist } from "./plist";
+import { buildPlistXml, readPlistFile } from "./plist";
 
-import type { NestedCodeItem } from "./macos-code-discovery";
+import type { BundleInfo, NestedCodeItem } from "./macos-code-discovery";
 import type { PlistObject } from "./plist";
 
 /** A Developer ID provisioning profile on disk, for the bundle it is issued to. */
@@ -123,11 +124,10 @@ const preservedEntitlementsFile = (
     );
   });
 
-/** Embed `bundleId`'s profile, returning the entitlements it requires (none without one). */
+/** Embed the bundle's profile, returning the entitlements it requires (none without one). */
 const embedProfile = (
   options: SignMacosAppOptions,
-  bundlePath: string,
-  bundleId: string | undefined,
+  { bundleId, profilePath }: Pick<BundleInfo, "bundleId" | "profilePath">,
 ) =>
   Effect.gen(function* () {
     const profile =
@@ -135,10 +135,23 @@ const embedProfile = (
     if (bundleId === undefined || profile === undefined) {
       return undefined;
     }
-    yield* Effect.promise(async () =>
-      copyFile(profile.path, path.join(bundlePath, "Contents", "embedded.provisionprofile")),
-    );
+    yield* Effect.promise(async () => copyFile(profile.path, profilePath));
     return profileIdentityEntitlements(bundleId, profile.teamId);
+  });
+
+/**
+ * The entitlements file a user named. A plist cut short parses as something
+ * other than a dictionary, and would sign the app with no entitlements at all.
+ */
+export const readEntitlementsPlist = (filePath: string) =>
+  Effect.gen(function* () {
+    const entitlements = yield* readPlistFile(filePath);
+    if (!isRecord(entitlements)) {
+      return yield* new PlistError({
+        message: `${filePath} is not an entitlements file: a property list whose top level is a dictionary.`,
+      });
+    }
+    return entitlements;
   });
 
 /** The caller's entitlements for the outer bundle, with what its profile requires. */
@@ -151,7 +164,7 @@ const outerEntitlementsFile = (options: SignMacosAppOptions, extra: PlistObject 
     if (extra === undefined) {
       return entitlementsPath;
     }
-    const given = yield* Effect.promise(async () => parsePlist(await readFile(entitlementsPath)));
+    const given = yield* readEntitlementsPlist(entitlementsPath);
     return yield* writeEntitlementsFile({ ...given, ...extra }, options.workDir, 0);
   });
 
@@ -255,7 +268,7 @@ export const signMacosApp = (options: SignMacosAppOptions) =>
       (item) =>
         readBundleInfo(item.path).pipe(Effect.map((info) => ({ ...info, path: item.path }))),
     );
-    const bundleIds = new Map(bundleInfos.map((info) => [info.path, info.bundleId]));
+    const infoByPath = new Map(bundleInfos.map((info) => [info.path, info]));
     const mainExecutables = new Set(
       [outer, ...bundleInfos]
         .map((info) => info.mainExecutable)
@@ -273,9 +286,8 @@ export const signMacosApp = (options: SignMacosAppOptions) =>
           const carriesEntitlements =
             item.kind === "executable" ||
             (item.kind === "bundle" && !item.path.toLowerCase().endsWith(".framework"));
-          const required = carriesEntitlements
-            ? yield* embedProfile(options, item.path, bundleIds.get(item.path))
-            : undefined;
+          const bundle = carriesEntitlements ? infoByPath.get(item.path) : undefined;
+          const required = bundle === undefined ? undefined : yield* embedProfile(options, bundle);
           const entitlementsPath = carriesEntitlements
             ? yield* preservedEntitlementsFile(item.path, options.workDir, index + 1, required)
             : undefined;
@@ -287,7 +299,7 @@ export const signMacosApp = (options: SignMacosAppOptions) =>
 
     const outerEntitlements = yield* outerEntitlementsFile(
       options,
-      yield* embedProfile(options, options.appPath, outer.bundleId),
+      yield* embedProfile(options, outer),
     );
     yield* signItem(options, {
       target: options.appPath,

@@ -1,4 +1,3 @@
-import { compact } from "@better-update/type-guards";
 import { Effect } from "effect";
 
 import { applyAutoIncrement } from "../lib/auto-increment";
@@ -7,7 +6,7 @@ import { resolveRuntimeVersion } from "../lib/runtime-version";
 import { resolveAppMeta } from "./resolve-app-meta";
 
 import type { Platform } from "../lib/build-profile";
-import type { FingerprintRun } from "../lib/runtime-version";
+import type { FingerprintRun } from "../lib/fingerprint";
 import type { AppMeta, BuildProfile } from "./platform-build";
 
 /** App metadata plus the OTA runtime version recorded on the build. */
@@ -32,7 +31,7 @@ export const resolveExpoBuildMeta = (params: {
   readonly profile: BuildProfile;
   readonly envVars: Record<string, string>;
   /** Memoized fingerprint shared with the build's recorded hash. */
-  readonly fingerprint?: FingerprintRun;
+  readonly fingerprint: FingerprintRun;
 }) =>
   Effect.gen(function* () {
     const { userCwd, platform, profile, envVars } = params;
@@ -41,6 +40,7 @@ export const resolveExpoBuildMeta = (params: {
       projectRoot: userCwd,
       platform,
       config: expoConfig,
+      envVars,
       ...(platform === "ios" && profile.ios?.autoIncrement !== undefined
         ? { iosMode: profile.ios.autoIncrement }
         : {}),
@@ -61,10 +61,9 @@ export const resolveExpoBuildMeta = (params: {
       raw: appMeta.rawRuntimeVersion,
       appVersion: appMeta.appVersion,
       projectRoot: userCwd,
-      platform,
       buildNumber: appMeta.buildNumber,
       sdkVersion: bumpedConfig.sdkVersion,
-      ...compact({ fingerprint: params.fingerprint }),
+      fingerprint: params.fingerprint,
     });
     const rawUpdatesUrl = bumpedConfig.updates?.url;
     return {

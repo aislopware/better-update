@@ -80,6 +80,7 @@ describe(readIosNativeMeta, () => {
       const meta = yield* readIosNativeMeta({
         iosDir: project.iosDir,
         configurationName: "Release",
+        scheme: undefined,
       }).pipe(Effect.ensuring(Effect.sync(project.dispose)));
       expect(meta.bundleId).toBe("com.example.app");
       expect(meta.marketingVersion).toBe("1.4.2");
@@ -98,6 +99,7 @@ describe(readIosNativeMeta, () => {
       const meta = yield* readIosNativeMeta({
         iosDir: project.iosDir,
         configurationName: "Release",
+        scheme: undefined,
       }).pipe(Effect.ensuring(Effect.sync(project.dispose)));
       expect(meta.bundleId).toBe("com.example.app");
       expect(meta.marketingVersion).toBeUndefined();

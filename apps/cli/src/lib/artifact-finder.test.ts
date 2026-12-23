@@ -178,19 +178,30 @@ describe(findAndroidArtifact, () => {
         format: "aab",
         buildType: "release",
       }).pipe(Effect.provide(fs));
-      expect(result).toBe("/project/android/app/build/outputs/bundle/release/app.aab");
+      expect(result.path).toBe("/project/android/app/build/outputs/bundle/release/app.aab");
     }),
   );
 
-  it.effect("finds .apk at expected Gradle output path with flavor", () =>
+  it.effect("finds the variant's own .apk among newer ones of other variants", () =>
     Effect.gen(function* () {
       const fs = makeFakeFs({
-        "/p/android/app/build/outputs": { type: "Directory" },
         "/p/android/app/build/outputs/apk": { type: "Directory" },
-        "/p/android/app/build/outputs/apk/prodRelease": { type: "Directory" },
-        "/p/android/app/build/outputs/apk/prodRelease/app-prod-release.apk": {
+        "/p/android/app/build/outputs/apk/prod": { type: "Directory" },
+        "/p/android/app/build/outputs/apk/prod/release": { type: "Directory" },
+        "/p/android/app/build/outputs/apk/prod/release/app-prod-release.apk": {
           type: "File",
           mtimeMs: 100,
+        },
+        "/p/android/app/build/outputs/apk/free": { type: "Directory" },
+        "/p/android/app/build/outputs/apk/free/release": { type: "Directory" },
+        "/p/android/app/build/outputs/apk/free/release/app-free-release.apk": {
+          type: "File",
+          mtimeMs: 200,
+        },
+        "/p/android/app/build/outputs/apk/androidTest": { type: "Directory" },
+        "/p/android/app/build/outputs/apk/androidTest/app-androidTest.apk": {
+          type: "File",
+          mtimeMs: 300,
         },
       });
       const result = yield* findAndroidArtifact({
@@ -199,7 +210,37 @@ describe(findAndroidArtifact, () => {
         flavor: "prod",
         buildType: "release",
       }).pipe(Effect.provide(fs));
-      expect(result).toBe("/p/android/app/build/outputs/apk/prodRelease/app-prod-release.apk");
+      expect(result).toStrictEqual({
+        path: "/p/android/app/build/outputs/apk/prod/release/app-prod-release.apk",
+        splits: [],
+      });
+    }),
+  );
+
+  it.effect("finds a flavored .aab under <flavor><BuildType>", () =>
+    Effect.gen(function* () {
+      const fs = makeFakeFs({
+        "/p/android/app/build/outputs/bundle": { type: "Directory" },
+        "/p/android/app/build/outputs/bundle/prodRelease": { type: "Directory" },
+        "/p/android/app/build/outputs/bundle/prodRelease/app-prod-release.aab": {
+          type: "File",
+          mtimeMs: 100,
+        },
+        "/p/android/app/build/outputs/bundle/freeRelease": { type: "Directory" },
+        "/p/android/app/build/outputs/bundle/freeRelease/app-free-release.aab": {
+          type: "File",
+          mtimeMs: 200,
+        },
+      });
+      const result = yield* findAndroidArtifact({
+        projectRoot: "/p",
+        format: "aab",
+        flavor: "prod",
+        buildType: "release",
+      }).pipe(Effect.provide(fs));
+      expect(result.path).toBe(
+        "/p/android/app/build/outputs/bundle/prodRelease/app-prod-release.aab",
+      );
     }),
   );
 
@@ -219,7 +260,7 @@ describe(findAndroidArtifact, () => {
         format: "aab",
         buildType: "release",
       }).pipe(Effect.provide(fs));
-      expect(result).toBe("/p/android/app/build/outputs/bundle/somewhere-else/fallback.aab");
+      expect(result.path).toBe("/p/android/app/build/outputs/bundle/somewhere-else/fallback.aab");
     }),
   );
 

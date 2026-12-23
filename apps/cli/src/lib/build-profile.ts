@@ -83,6 +83,8 @@ export interface MacosProfile {
   readonly notarize: boolean;
   readonly notarizeTimeout?: string;
   readonly ascApiKeyId?: string;
+  readonly certificateId?: string;
+  readonly installerCertificateId?: string;
   readonly universal: boolean;
   readonly buildConfiguration?: string;
   readonly scheme?: string;
@@ -352,6 +354,8 @@ const toMacosProfile = (eas: EasBuildProfile): MacosProfile | undefined => {
     notarize: macos.notarize ?? true,
     notarizeTimeout: macos.notarizeTimeout,
     ascApiKeyId: macos.ascApiKeyId,
+    certificateId: macos.certificateId,
+    installerCertificateId: macos.installerCertificateId,
     universal: macos.universal ?? false,
     // EAS parity with the iOS mapping: a dev-client profile builds Debug.
     buildConfiguration:

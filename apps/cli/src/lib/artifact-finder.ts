@@ -1,13 +1,12 @@
 import { glob } from "node:fs/promises";
 import path from "node:path";
 
-import { FileSystem, Effect, Option } from "effect";
-import { maxBy } from "es-toolkit";
+import { FileSystem, Effect, Option, Schema } from "effect";
+import { maxBy, upperFirst } from "es-toolkit";
 
 import type { PlatformError } from "effect/PlatformError";
 
 import { ArtifactNotFoundError } from "./exit-codes";
-import { capitalize } from "./string-utils";
 
 export interface FindIosArtifactOptions {
   readonly exportPath: string;
@@ -46,6 +45,9 @@ const toPredicate = (matcher: FileNameMatcher): ((entryLowerCase: string) => boo
     ? (entryLowerCase) => entryLowerCase === matcher.fileName.toLowerCase()
     : (entryLowerCase) => entryLowerCase.endsWith(matcher.extension.toLowerCase());
 
+const mtimeMsOf = (info: FileSystem.File.Info): number =>
+  Option.match(info.mtime, { onNone: () => 0, onSome: (date) => date.getTime() });
+
 const walkAndFind = (
   root: string,
   matches: (entryLowerCase: string) => boolean,
@@ -66,13 +68,7 @@ const walkAndFind = (
           const nested = yield* walkAndFind(fullPath, matches);
           results.push(...nested);
         } else if (info.type === "File" && matches(entry.toLowerCase())) {
-          results.push({
-            path: fullPath,
-            mtimeMs: Option.match(info.mtime, {
-              onNone: () => 0,
-              onSome: (date) => date.getTime(),
-            }),
-          });
+          results.push({ path: fullPath, mtimeMs: mtimeMsOf(info) });
         }
       }
     }
@@ -121,61 +117,201 @@ export const findNewestFileUnder = (params: {
   });
 
 export interface FindArtifactByGlobOptions {
+  /** Directory a relative pattern is resolved against. */
   readonly baseDir: string;
-  /** A literal relative path, or a simple glob like `app/build/**\/*.aab` / `build/*.ipa`. */
+  /** A literal path, or a glob like `app/build/**\/*.aab` / `dist/*.{exe,msi}`. */
   readonly pattern: string;
   readonly minMtimeMs?: number;
 }
 
-/**
- * Resolve a custom-command build artifact from a user-supplied path. A pattern
- * without wildcards is treated as a literal path (relative to `baseDir`);
- * otherwise the fixed leading directory + file extension are extracted and the
- * newest matching file under that directory is returned.
- */
-export const findArtifactByGlob = ({
+interface FoundEntry extends FoundFile {
+  readonly type: FileSystem.File.Type;
+}
+
+const statEntry = (
+  fullPath: string,
+): Effect.Effect<readonly FoundEntry[], never, FileSystem.FileSystem> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    return yield* fs.stat(fullPath).pipe(
+      Effect.map((info) => [{ path: fullPath, type: info.type, mtimeMs: mtimeMsOf(info) }]),
+      Effect.orElseSucceed(() => []),
+    );
+  });
+
+/** Everything on disk that matches the glob. node_modules is skipped unless the pattern names it. */
+const globEntries = ({
   baseDir,
   pattern,
-  minMtimeMs,
 }: FindArtifactByGlobOptions): Effect.Effect<
-  string,
-  ArtifactNotFoundError | PlatformError,
+  readonly FoundEntry[],
+  ArtifactNotFoundError,
   FileSystem.FileSystem
 > =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    if (!/[*?[]/u.test(pattern)) {
-      const full = path.isAbsolute(pattern) ? pattern : path.join(baseDir, pattern);
-      const exists = yield* fs.exists(full).pipe(Effect.orElseSucceed(() => false));
-      if (exists) {
-        return full;
-      }
-      return yield* new ArtifactNotFoundError({ message: `No artifact found at "${full}".` });
-    }
-
-    const extension = path.extname(pattern).toLowerCase();
-    if (extension === "") {
-      return yield* new ArtifactNotFoundError({
-        message: `artifactPath "${pattern}" must end in a file extension (e.g. **/*.aab).`,
-      });
-    }
-    const wildcardIndex = pattern.search(/[*?[]/u);
-    const fixedPrefix = pattern.slice(0, wildcardIndex);
-    const prefixDir = fixedPrefix.includes("/")
-      ? fixedPrefix.slice(0, fixedPrefix.lastIndexOf("/"))
-      : "";
-    const searchRoot = prefixDir === "" ? baseDir : path.join(baseDir, prefixDir);
-
-    const files = yield* walkAndFind(searchRoot, toPredicate({ extension }));
-    const picked = newest(files, minMtimeMs);
-    if (!picked) {
-      return yield* new ArtifactNotFoundError({
-        message: `No file matching "${pattern}" found under "${searchRoot}".`,
-      });
-    }
-    return picked.path;
+    const exclude = pattern.includes("node_modules") ? [] : ["**/node_modules/**"];
+    const matches = yield* Effect.tryPromise({
+      try: async () => Array.fromAsync(glob(pattern, { cwd: baseDir, exclude })),
+      catch: (cause) =>
+        new ArtifactNotFoundError({
+          message: `Invalid artifactPath "${pattern}": ${String(cause)}`,
+        }),
+    });
+    const found = yield* Effect.all(
+      matches.map((match) => statEntry(path.resolve(baseDir, match))),
+    );
+    return found.flat();
   });
 
+const isLiteral = (pattern: string): boolean => !/[*?[{]/u.test(pattern);
+
+const findCandidates = (options: FindArtifactByGlobOptions) =>
+  isLiteral(options.pattern)
+    ? statEntry(path.resolve(options.baseDir, options.pattern))
+    : globEntries(options);
+
+/** The newest candidate, or the error that says why none can be this build's artifact. */
+const pickArtifact = (
+  candidates: readonly FoundFile[],
+  { baseDir, pattern, minMtimeMs }: FindArtifactByGlobOptions,
+): Effect.Effect<string, ArtifactNotFoundError> => {
+  const picked = newest(candidates, minMtimeMs);
+  if (picked) {
+    return Effect.succeed(picked.path);
+  }
+  const stale = newest(candidates);
+  if (stale) {
+    return Effect.fail(
+      new ArtifactNotFoundError({
+        message:
+          `"${stale.path}" exists but was not written by this build. ` +
+          "If the build command copies it with its old timestamp, touch it afterwards.",
+      }),
+    );
+  }
+  return Effect.fail(
+    new ArtifactNotFoundError({
+      message: isLiteral(pattern)
+        ? `No artifact found at "${path.resolve(baseDir, pattern)}".`
+        : `Nothing under "${baseDir}" matches "${pattern}". Use ** to match nested directories.`,
+    }),
+  );
+};
+
+/**
+ * Resolve a custom-command build artifact from a user-supplied path: the newest
+ * matching file, written at or after `minMtimeMs`.
+ */
+export const findArtifactByGlob = (
+  options: FindArtifactByGlobOptions,
+): Effect.Effect<string, ArtifactNotFoundError, FileSystem.FileSystem> =>
+  Effect.gen(function* () {
+    const candidates = yield* findCandidates(options);
+    return yield* pickArtifact(
+      candidates.filter((entry) => entry.type === "File"),
+      options,
+    );
+  });
+
+/**
+ * {@link findArtifactByGlob} for a directory bundle (`dist/mac/*.app`). A bundle is
+ * matched whole: one nested in another match (a helper app) is part of it.
+ */
+export const findBundleByGlob = (
+  options: FindArtifactByGlobOptions,
+): Effect.Effect<string, ArtifactNotFoundError | PlatformError, FileSystem.FileSystem> =>
+  Effect.gen(function* () {
+    const candidates = yield* findCandidates(options);
+    const directories = candidates.filter((entry) => entry.type === "Directory");
+    const bundles = directories.filter(
+      (entry) => !directories.some((other) => entry.path.startsWith(`${other.path}${path.sep}`)),
+    );
+    const dated = yield* Effect.all(
+      bundles.map((bundle) =>
+        // Rebuilding in place changes files inside, not the bundle directory's own mtime.
+        Effect.map(
+          walkAndFind(bundle.path, () => true),
+          (files) => ({
+            path: bundle.path,
+            mtimeMs: Math.max(bundle.mtimeMs, newest(files)?.mtimeMs ?? 0),
+          }),
+        ),
+      ),
+    );
+    return yield* pickArtifact(dated, options);
+  });
+
+/**
+ * Every file a custom command produced that matches `pattern`, written at or
+ * after `minMtimeMs`, sorted by path. A desktop build may ship several
+ * installers at once, each its own build.
+ */
+export const findArtifactsByGlob = (
+  options: FindArtifactByGlobOptions,
+): Effect.Effect<readonly string[], ArtifactNotFoundError, FileSystem.FileSystem> =>
+  Effect.gen(function* () {
+    const { baseDir, pattern, minMtimeMs = 0 } = options;
+    const entries = yield* globEntries(options);
+    const found = entries
+      .filter((entry) => entry.type === "File" && entry.mtimeMs >= minMtimeMs)
+      .map((entry) => entry.path)
+      .toSorted();
+    if (found.length === 0) {
+      return yield* new ArtifactNotFoundError({
+        message: `No file matching "${pattern}" was written under "${baseDir}" by this build.`,
+      });
+    }
+    return found;
+  });
+
+export interface AndroidArtifact {
+  readonly path: string;
+  /** Every APK when Gradle wrote only per-ABI or per-density ones; `path` is one of them. */
+  readonly splits: readonly string[];
+}
+
+/** The part of AGP's `output-metadata.json` that tells a split APK from a universal one. */
+const ApkOutputMetadata = Schema.fromJsonString(
+  Schema.Struct({
+    elements: Schema.Array(
+      Schema.Struct({
+        outputFile: Schema.String,
+        filters: Schema.Array(Schema.Struct({ filterType: Schema.String, value: Schema.String })),
+      }),
+    ),
+  }),
+);
+
+/**
+ * With `splits` enabled Gradle packages several APKs in one task, so the newest is
+ * an arbitrary one. The metadata beside them names the APK without filters, which
+ * runs on every device. Without readable metadata the newest is the best guess.
+ */
+const selectApk = (
+  newestApk: FoundFile,
+  eligible: readonly FoundFile[],
+): Effect.Effect<AndroidArtifact, never, FileSystem.FileSystem> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = path.dirname(newestApk.path);
+    const elements = yield* fs.readFileString(path.join(dir, "output-metadata.json")).pipe(
+      Effect.flatMap(Schema.decodeEffect(ApkOutputMetadata)),
+      Effect.map((metadata) => metadata.elements),
+      Effect.orElseSucceed(() => []),
+    );
+    const apks = elements
+      .map((element) => ({ path: path.join(dir, element.outputFile), filters: element.filters }))
+      .filter((apk) => eligible.some((file) => file.path === apk.path));
+    const universal = apks.find((apk) => apk.filters.length === 0);
+    const [firstSplit] = apks;
+    if (universal !== undefined || firstSplit === undefined) {
+      return { path: universal?.path ?? newestApk.path, splits: [] };
+    }
+    const arm64 = apks.find((apk) => apk.filters.some((filter) => filter.value === "arm64-v8a"));
+    return { path: (arm64 ?? firstSplit).path, splits: apks.map((apk) => apk.path) };
+  });
+
+/** Newest `.${format}` under the variant's output directory, else anywhere under `outputs`. */
 export const findAndroidArtifact = ({
   projectRoot,
   format,
@@ -184,143 +320,29 @@ export const findAndroidArtifact = ({
   minMtimeMs,
   module: gradleModule = "app",
 }: FindAndroidArtifactOptions): Effect.Effect<
-  string,
+  AndroidArtifact,
   ArtifactNotFoundError | PlatformError,
   FileSystem.FileSystem
 > =>
   Effect.gen(function* () {
     const outputsRoot = path.join(projectRoot, "android", gradleModule, "build", "outputs");
-    const subdir = format === "aab" ? "bundle" : "apk";
-    const variantDir = flavor ? `${flavor}${capitalize(buildType)}` : buildType;
-    const expectedDir = path.join(outputsRoot, subdir, variantDir);
+    // Bundles go to `bundle/<flavor><BuildType>`, APKs to `apk/<flavor>/<buildType>`.
+    const expectedDir =
+      format === "aab"
+        ? path.join(outputsRoot, "bundle", flavor ? `${flavor}${upperFirst(buildType)}` : buildType)
+        : path.join(outputsRoot, "apk", ...(flavor ? [flavor] : []), buildType);
 
-    const direct = yield* walkAndFind(expectedDir, toPredicate({ extension: `.${format}` }));
-    const pickedDirect = newest(direct, minMtimeMs);
-    if (pickedDirect) {
-      return pickedDirect.path;
+    for (const root of [expectedDir, outputsRoot]) {
+      const files = yield* walkAndFind(root, toPredicate({ extension: `.${format}` }));
+      const eligible = files.filter((file) => file.mtimeMs >= (minMtimeMs ?? 0));
+      const picked = newest(eligible);
+      if (picked) {
+        return format === "apk"
+          ? yield* selectApk(picked, eligible)
+          : { path: picked.path, splits: [] };
+      }
     }
-
-    const fallback = yield* walkAndFind(outputsRoot, toPredicate({ extension: `.${format}` }));
-    const pickedFallback = newest(fallback, minMtimeMs);
-    if (!pickedFallback) {
-      return yield* new ArtifactNotFoundError({
-        message: `No .${format} artifact found under "${outputsRoot}"${minMtimeMs === undefined ? "" : " (newer than build start)"}.`,
-      });
-    }
-    return pickedFallback.path;
-  });
-
-const walkForBundles = (
-  root: string,
-  extension: string,
-): Effect.Effect<readonly FoundFile[], PlatformError, FileSystem.FileSystem> =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const entries = yield* fs.readDirectory(root).pipe(Effect.orElseSucceed(() => []));
-    // eslint-disable-next-line unicorn/no-array-method-this-argument -- false positive: Effect.forEach(array, callback) is not Array.prototype.forEach
-    const found = yield* Effect.forEach(entries, (entry) =>
-      Effect.gen(function* () {
-        const fullPath = path.join(root, entry);
-        const stat = yield* fs.stat(fullPath).pipe(Effect.option);
-        if (Option.isNone(stat) || stat.value.type !== "Directory" || entry === "node_modules") {
-          return [];
-        }
-        // A bundle is the match itself; its insides are never a second match.
-        if (entry.toLowerCase().endsWith(extension)) {
-          return [
-            {
-              path: fullPath,
-              mtimeMs: Option.match(stat.value.mtime, {
-                onNone: () => 0,
-                onSome: (date) => date.getTime(),
-              }),
-            },
-          ];
-        }
-        return yield* walkForBundles(fullPath, extension);
-      }),
-    );
-    return found.flat();
-  });
-
-/**
- * {@link findArtifactByGlob} for a directory bundle (`dist/mac/*.app`): the
- * newest `<ext>` directory under the pattern's fixed prefix. Bundle dirs are
- * matched whole and never searched inside.
- */
-export const findBundleByGlob = ({
-  baseDir,
-  pattern,
-  minMtimeMs,
-}: FindArtifactByGlobOptions): Effect.Effect<
-  string,
-  ArtifactNotFoundError | PlatformError,
-  FileSystem.FileSystem
-> =>
-  Effect.gen(function* () {
-    if (!/[*?[]/u.test(pattern)) {
-      return yield* findArtifactByGlob({ baseDir, pattern });
-    }
-    const wildcardIndex = pattern.search(/[*?[]/u);
-    const fixedPrefix = pattern.slice(0, wildcardIndex);
-    const prefixDir = fixedPrefix.includes("/")
-      ? fixedPrefix.slice(0, fixedPrefix.lastIndexOf("/"))
-      : "";
-    const searchRoot = prefixDir === "" ? baseDir : path.join(baseDir, prefixDir);
-    const bundles = yield* walkForBundles(searchRoot, path.extname(pattern).toLowerCase());
-    const picked = newest(bundles, minMtimeMs);
-    if (!picked) {
-      return yield* new ArtifactNotFoundError({
-        message: `No bundle matching "${pattern}" found under "${searchRoot}".`,
-      });
-    }
-    return picked.path;
-  });
-
-/**
- * Every file a custom command produced that matches `pattern` (a real glob:
- * `dist/*.{exe,msi}`, `src-tauri/target/release/bundle/**\/*.deb`) under
- * `baseDir`, written at or after `minMtimeMs`, sorted by path. A desktop
- * build may ship several installers at once, each its own build.
- */
-export const findArtifactsByGlob = ({
-  baseDir,
-  pattern,
-  minMtimeMs,
-}: FindArtifactByGlobOptions): Effect.Effect<
-  readonly string[],
-  ArtifactNotFoundError,
-  FileSystem.FileSystem
-> =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const matches = yield* Effect.tryPromise({
-      try: async () => Array.fromAsync(glob(pattern, { cwd: baseDir })),
-      catch: (cause) =>
-        new ArtifactNotFoundError({
-          message: `Invalid artifactPath "${pattern}": ${String(cause)}`,
-        }),
+    return yield* new ArtifactNotFoundError({
+      message: `No .${format} artifact found under "${outputsRoot}"${minMtimeMs === undefined ? "" : " (newer than build start)"}.`,
     });
-    const files = yield* Effect.all(
-      matches.map((match) => {
-        const full = path.isAbsolute(match) ? match : path.join(baseDir, match);
-        return fs.stat(full).pipe(
-          Effect.map((info) =>
-            info.type === "File" &&
-            (minMtimeMs === undefined ||
-              Option.getOrElse(info.mtime, () => new Date(0)).getTime() >= minMtimeMs)
-              ? [full]
-              : [],
-          ),
-          Effect.orElseSucceed((): string[] => []),
-        );
-      }),
-    );
-    const found = files.flat().toSorted();
-    if (found.length === 0) {
-      return yield* new ArtifactNotFoundError({
-        message: `No file matching "${pattern}" was written under "${baseDir}" by this build.`,
-      });
-    }
-    return found;
   });

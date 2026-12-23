@@ -4,6 +4,7 @@ import {
   constants as fsConstants,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
@@ -14,10 +15,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setTimeout as delay, setImmediate as nextTurn } from "node:timers/promises";
 
 import { NodeFileSystem } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Effect } from "effect";
+import { Effect, Fiber } from "effect";
 
 import { buildIgnoreInstance } from "./project-staging";
 import { copyProjectTree } from "./staging-copy";
@@ -47,6 +49,33 @@ describe(copyProjectTree, () => {
       expect(readlinkSync(path.join(dest, "Vendor.framework", "Versions", "Current"))).toBe("A");
       dispose(source);
       dispose(path.dirname(dest));
+    }),
+  );
+
+  // The build's scope removes the directory next; a late write would bring it back.
+  it.effect("writes nothing more once an interruption has returned", () =>
+    Effect.gen(function* () {
+      const source = makeDir("bu-staging-interrupt-");
+      const dest = path.join(makeDir("bu-staging-interrupt-dest-"), "project");
+      try {
+        for (let index = 0; index < 3000; index += 1) {
+          writeFileSync(path.join(source, `file-${String(index)}.txt`), "x");
+        }
+        const ig = yield* buildIgnoreInstance(source).pipe(Effect.provide(NodeFileSystem.layer));
+        const copy = yield* Effect.forkChild(copyProjectTree({ source, dest, ig }));
+        const copied = () => (existsSync(dest) ? readdirSync(dest).length : 0);
+        while (copied() === 0) {
+          yield* Effect.promise(async () => nextTurn());
+        }
+        yield* Fiber.interrupt(copy);
+        const left = copied();
+        expect(left).toBeLessThan(3000);
+        yield* Effect.promise(async () => delay(50));
+        expect(copied()).toBe(left);
+      } finally {
+        dispose(source);
+        dispose(path.dirname(dest));
+      }
     }),
   );
 

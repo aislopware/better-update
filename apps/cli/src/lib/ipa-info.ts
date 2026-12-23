@@ -13,6 +13,7 @@ import { promisify } from "node:util";
 
 import { Data, Effect } from "effect";
 
+import { execFailureDetail, runTool } from "./exec-tool";
 import { parsePlist } from "./plist";
 
 const execFileAsync = promisify(execFile);
@@ -40,14 +41,34 @@ const fail = (message: string) => new IpaReadError({ message });
 export const pickAppInfoPlistEntry = (entries: readonly string[]): string | undefined =>
   entries.map((line) => line.trim()).find((line) => APP_INFO_PLIST.test(line));
 
-/** List archive entries (`unzip -Z1`) and return the main app Info.plist path. */
+/**
+ * `unzip` prints a byte its locale cannot show as `?`: some of a non-ASCII app name
+ * in a UTF-8 locale, all of them in this one, and nothing else then stands for them.
+ */
+const UNZIP_ENV = { LC_ALL: "C" };
+
+/**
+ * A listed entry as the pattern `unzip -p` takes it for: `App [Beta].app` has to be
+ * escaped, while a `?` stays, because it matches the one byte it was printed for.
+ */
+const entryPattern = (entry: string): string => entry.replaceAll(/[\\[\]*]/gu, String.raw`\$&`);
+
+/** `unzip`'s exit code when no entry matches the pattern. */
+const UNZIP_NO_MATCH = 11;
+
+/**
+ * List the archive's app Info.plists (`unzip -Z1`) and return the main app's.
+ * `unzip` filters: a big app has more entries than a listing buffer holds.
+ */
 const findAppInfoPlistEntry = (ipaPath: string) =>
-  Effect.tryPromise({
-    try: async () => execFileAsync("unzip", ["-Z1", ipaPath], { encoding: "utf8" }),
-    catch: (cause) => fail(`Could not read the IPA at ${ipaPath}: ${String(cause)}`),
-  }).pipe(
-    Effect.flatMap(({ stdout }) => {
-      const entry = pickAppInfoPlistEntry(stdout.split("\n"));
+  runTool("unzip", ["-Z1", ipaPath, "Payload/*.app/Info.plist"], UNZIP_ENV).pipe(
+    Effect.flatMap((result) => {
+      if (result.exitCode !== 0 && result.exitCode !== UNZIP_NO_MATCH) {
+        return Effect.fail(
+          fail(`Could not read the IPA at ${ipaPath}: ${execFailureDetail(result)}`),
+        );
+      }
+      const entry = pickAppInfoPlistEntry(result.stdout.split("\n"));
       return entry === undefined
         ? Effect.fail(fail(`No app Info.plist (Payload/*.app/Info.plist) found in ${ipaPath}.`))
         : Effect.succeed(entry);
@@ -58,7 +79,8 @@ const findAppInfoPlistEntry = (ipaPath: string) =>
 const readEntryBytes = (ipaPath: string, entry: string) =>
   Effect.tryPromise({
     try: async () => {
-      const { stdout } = await execFileAsync("unzip", ["-p", ipaPath, entry], {
+      const { stdout } = await execFileAsync("unzip", ["-p", ipaPath, entryPattern(entry)], {
+        env: { ...process.env, ...UNZIP_ENV },
         encoding: "buffer",
         // Info.plist is tiny; lift the default 1 MB cap only as headroom.
         maxBuffer: 16 * 1024 * 1024,

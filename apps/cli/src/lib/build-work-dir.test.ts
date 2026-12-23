@@ -81,6 +81,20 @@ describe(acquireBuildWorkDir, () => {
     ),
   );
 
+  // Root may write to a read-only dir.
+  it.live.skipIf(process.getuid?.() === 0)(
+    "names the real failure when the lock cannot be made and nobody holds it",
+    () =>
+      withRoot((root) =>
+        Effect.gen(function* () {
+          const readOnly = path.join(root, "read-only");
+          mkdirSync(readOnly, { mode: 0o500 });
+          const error = yield* Effect.flip(Effect.scoped(acquire(readOnly)));
+          expect(error.message).toMatch(/^Could not prepare build dir .*EACCES/u);
+        }).pipe(Effect.provide(NodeFileSystem.layer)),
+      ),
+  );
+
   it.live("refuses a dir inside or around the project", () =>
     withRoot((root) =>
       Effect.gen(function* () {

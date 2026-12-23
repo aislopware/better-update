@@ -5,10 +5,17 @@ import path from "node:path";
 import { Effect } from "effect";
 
 import { readTauriUpdaterPubkey } from "./tauri-config";
+import { tauriPublicKeyText } from "./tauri-signature";
 
 // The throwaway fixture key's public half (fixtures/tauri-app/updater-test.key.pub).
 const PUBKEY =
   "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE1NzMxMjNDMDkwMzBDMTcKUldRWERBTUpQQkp6cFMvaVVlR1VIbjFzcEx1TjVjcFdValhVWURWVHJFclpsMk9qV1RKT0VzVlIK";
+
+const OTHER_PUBKEY = tauriPublicKeyText({
+  keyId: new Uint8Array(8).fill(1),
+  seed: new Uint8Array(32),
+  publicKey: new Uint8Array(32).fill(2),
+});
 
 const updaterConfig = (pubkey: string) =>
   JSON.stringify({ plugins: { updater: { pubkey, endpoints: [] } } });
@@ -34,8 +41,17 @@ describe(readTauriUpdaterPubkey, () => {
   });
 
   it("prefers the macOS platform config, which overrides the base one", async () => {
-    writeFileSync(path.join(root, "src-tauri", "tauri.conf.json"), updaterConfig("not a key"));
+    writeFileSync(path.join(root, "src-tauri", "tauri.conf.json"), updaterConfig(OTHER_PUBKEY));
     writeFileSync(path.join(root, "src-tauri", "tauri.macos.conf.json"), updaterConfig(PUBKEY));
+    await expect(read([root])).resolves.toBe(PUBKEY);
+  });
+
+  it("skips a pubkey that is not a key", async () => {
+    writeFileSync(
+      path.join(root, "src-tauri", "tauri.macos.conf.json"),
+      updaterConfig("not a key"),
+    );
+    writeFileSync(path.join(root, "src-tauri", "tauri.conf.json"), updaterConfig(PUBKEY));
     await expect(read([root])).resolves.toBe(PUBKEY);
   });
 

@@ -1,10 +1,10 @@
 import path from "node:path";
 
-import { FileSystem, Effect } from "effect";
+import { Effect } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 
 import { UploadFailedError } from "../../lib/exit-codes";
-import { fetchBytes } from "../../lib/fetch-bytes";
+import { downloadToFile } from "../../lib/fetch-bytes";
 import { printKeyValue } from "../../lib/output";
 import { optionalFlag } from "../../lib/params";
 import { runCommand } from "../../lib/run-command";
@@ -28,7 +28,6 @@ export const downloadCommand = Command.make(
   },
   Effect.fn(function* (args) {
     const api = yield* apiClient;
-    const fs = yield* FileSystem.FileSystem;
     const runtime = yield* CliRuntime;
     const cwd = yield* runtime.cwd;
 
@@ -53,16 +52,16 @@ export const downloadCommand = Command.make(
     const ext = wantsApk ? "universal.apk" : artifact.format;
     const outputPath = args.output ?? path.join(cwd, `${args.id}.${ext}`);
 
-    const bytes = yield* fetchBytes(
-      wantsApk ? (link.installUrl ?? link.artifactUrl) : link.artifactUrl,
-      "artifact",
-    );
-    yield* fs.writeFile(outputPath, bytes);
+    const byteSize = yield* downloadToFile({
+      url: wantsApk ? (link.installUrl ?? link.artifactUrl) : link.artifactUrl,
+      outputPath,
+      label: "artifact",
+    });
 
     yield* printKeyValue([
       ["Path", outputPath],
       ["Format", ext],
-      ["Size", `${String(bytes.byteLength)} bytes`],
+      ["Size", `${String(byteSize)} bytes`],
     ]);
   }, runCommand()),
 ).pipe(

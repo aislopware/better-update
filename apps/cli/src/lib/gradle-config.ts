@@ -15,7 +15,7 @@ export interface GradleConfig {
 }
 
 /**
- * Parse Groovy `build.gradle` to extract key Android config values.
+ * Parse the Groovy `build.gradle` of `gradleModule` to extract key Android config values.
  * Returns `undefined` if:
  * - Only `build.gradle.kts` exists (Kotlin DSL not supported by gradle-to-js)
  * - No build.gradle found at all
@@ -25,11 +25,12 @@ export interface GradleConfig {
  */
 export const readGradleConfig = (
   androidDir: string,
+  gradleModule = "app",
 ): Effect.Effect<GradleConfig | undefined, never, FileSystem.FileSystem> =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
-    const gradlePath = path.join(androidDir, "app", "build.gradle");
-    const ktsPath = path.join(androidDir, "app", "build.gradle.kts");
+    const gradlePath = path.join(androidDir, gradleModule, "build.gradle");
+    const ktsPath = path.join(androidDir, gradleModule, "build.gradle.kts");
 
     const hasGroovy = yield* fs.exists(gradlePath).pipe(Effect.orElseSucceed(() => false));
     const hasKts = yield* fs.exists(ktsPath).pipe(Effect.orElseSucceed(() => false));
@@ -57,7 +58,7 @@ export const readGradleConfig = (
           require("gradle-to-js") as {
             parseText: (text: string) => Promise<Record<string, unknown>>;
           };
-        return gradle.parseText(stripGroovyComments(content));
+        return gradle.parseText(content);
       },
       catch: () => undefined,
     }).pipe(
@@ -67,59 +68,54 @@ export const readGradleConfig = (
   });
 
 /**
- * Log a warning if Gradle applicationId differs from app.json package name.
+ * The id an Android artifact carries, which selects its keystore and is recorded on
+ * the build. An explicit eas.json `applicationId` wins: Gradle's value is read from
+ * `defaultConfig`, so it is not the id of a flavor that sets its own id or suffix.
  */
-export const warnOnGradleMismatch = (
-  gradleConfig: GradleConfig | undefined,
-  expectedPackage: string,
-) => {
-  if (!gradleConfig?.applicationId) {
-    return Effect.void;
-  }
-  if (gradleConfig.applicationId === expectedPackage) {
-    return Effect.void;
-  }
-  return printWarn(
-    `Gradle applicationId "${gradleConfig.applicationId}" differs from app.json package "${expectedPackage}". ` +
-      `The Gradle value will be used in the built APK/AAB.`,
-  );
-};
+export const resolveApplicationId = (params: {
+  readonly override: string | undefined;
+  readonly gradleConfig: GradleConfig | undefined;
+  readonly androidPackage: string;
+}) =>
+  Effect.gen(function* () {
+    if (params.override !== undefined) {
+      return params.override;
+    }
+    const gradleId = params.gradleConfig?.applicationId;
+    if (gradleId === undefined || gradleId === params.androidPackage) {
+      return params.androidPackage;
+    }
+    yield* printWarn(
+      `Gradle applicationId "${gradleId}" differs from app.json package "${params.androidPackage}". ` +
+        `The Gradle value will be used in the built APK/AAB.`,
+    );
+    return gradleId;
+  });
 
 // ── helpers ──────────────────────────────────────────────────────
 
-/**
- * Strip Groovy single-line and block comments.
- * gradle-to-js chokes on comments — EAS CLI does this same pre-processing.
- */
-const stripGroovyComments = (text: string): string =>
-  text.replaceAll(/\/\/.*$/gmu, "").replaceAll(/\/\*[\s\S]*?\*\//gu, "");
-
-const parseVersionCode = (raw: unknown): number | undefined => {
-  if (typeof raw === "number") {
-    return raw;
-  }
-  if (typeof raw === "string") {
-    return Number.parseInt(raw, 10) || undefined;
-  }
-  return undefined;
-};
+/** A literal `versionCode`; an expression such as `100 * major + minor` is unresolved. */
+const extractVersionCode = (raw: unknown): number | undefined =>
+  typeof raw === "string" && /^\d+$/u.test(raw) ? Number(raw) : undefined;
 
 const extractGradleConfig = (parsed: Record<string, unknown>): GradleConfig => {
   const android = asRecord(parsed["android"]);
   const defaultConfig = asRecord(android?.["defaultConfig"]);
 
   const applicationId = extractApplicationId(defaultConfig?.["applicationId"]);
-  const versionCode = parseVersionCode(defaultConfig?.["versionCode"]);
-  const versionName =
-    typeof defaultConfig?.["versionName"] === "string"
-      ? unquote(defaultConfig["versionName"])
-      : undefined;
+  const versionCode = extractVersionCode(defaultConfig?.["versionCode"]);
+  const versionName = extractVersionName(defaultConfig?.["versionName"]);
 
   return compact({ applicationId, versionCode, versionName });
 };
 
-const unquote = (input: string): string =>
-  input.startsWith('"') && input.endsWith('"') ? input.slice(1, -1) : input;
+/**
+ * Extract a literal `versionName`. The parser drops quotes, so an expression such as
+ * `rootProject.ext.appVersion` looks like a plain string; a Groovy name cannot start
+ * with a digit, and `$` marks interpolation.
+ */
+const extractVersionName = (raw: unknown): string | undefined =>
+  typeof raw === "string" && /^v?\d[^$]*$/u.test(raw) ? raw : undefined;
 
 /**
  * Extract a usable Android `applicationId` from the parsed Gradle value.
@@ -131,10 +127,5 @@ const unquote = (input: string): string =>
  * valid reverse-domain package as unresolved so callers fall back to the
  * Expo/eas config value instead of building with — or validating — junk.
  */
-const extractApplicationId = (raw: unknown): string | undefined => {
-  if (typeof raw !== "string") {
-    return undefined;
-  }
-  const value = unquote(raw);
-  return isValidAndroidPackageName(value) ? value : undefined;
-};
+const extractApplicationId = (raw: unknown): string | undefined =>
+  isValidAndroidPackageName(raw) ? raw : undefined;

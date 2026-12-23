@@ -1,7 +1,7 @@
 /**
  * Thin wrappers around the macOS notarization toolchain: `xcrun notarytool`
  * (submit/log/info), `xcrun stapler` (staple/validate), and `ditto` (zip an
- * `.app` for submission). Follows the altool.ts contract — tools never fail
+ * `.app` for submission). Follows the exec-tool.ts contract — tools never fail
  * the Effect; failures come back as an {@link ExecResult} with a non-zero exit
  * and the real reason is parsed out of notarytool's `--output-format json`
  * stdout.
@@ -11,7 +11,7 @@ import { Schema } from "effect";
 
 import { execFailureDetail, runTool } from "./exec-tool";
 
-import type { ExecResult } from "./altool";
+import type { ExecResult } from "./exec-tool";
 
 export const runNotarytool = (args: readonly string[], extraEnv?: Record<string, string>) =>
   runTool("xcrun", ["notarytool", ...args], extraEnv);

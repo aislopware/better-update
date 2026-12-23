@@ -1,9 +1,9 @@
-import { Console, Effect } from "effect";
+import { Console, Effect, Predicate } from "effect";
 import { ChildProcess } from "effect/process";
 
 import type { ChildProcessSpawner } from "effect/process";
 
-import { runText } from "./child-process";
+import { runTextOrFail } from "./child-process";
 import { DirtyRepoError } from "./exit-codes";
 import { InteractiveMode } from "./interactive-mode";
 import { promptConfirm } from "./prompts";
@@ -13,19 +13,38 @@ import type { PromptServices } from "./prompts";
 
 const MAX_FILES_SHOWN = 10;
 
+/**
+ * What `git status` lists. Nothing without git or outside a repository; any other
+ * failure of git (a checkout of another user, a damaged index) says nothing about
+ * the tree, so it must not pass for a clean one.
+ */
 const readPorcelain = (
   projectRoot: string,
-): Effect.Effect<readonly string[], never, ChildProcessSpawner.ChildProcessSpawner> =>
-  ChildProcess.make("git", ["status", "--porcelain"]).pipe(
-    ChildProcess.setCwd(projectRoot),
-    runText,
+  label: string,
+): Effect.Effect<readonly string[], DirtyRepoError, ChildProcessSpawner.ChildProcessSpawner> =>
+  ChildProcess.make("git", ["status", "--porcelain"], {
+    cwd: projectRoot,
+    // git translates its messages, and one is read below.
+    env: { LC_ALL: "C" },
+    extendEnv: true,
+  }).pipe(
+    runTextOrFail,
     Effect.map((output) =>
       output
         .split(/\r?\n/u)
         .map((line) => line.trim())
         .filter((line) => line.length > 0),
     ),
-    Effect.orElseSucceed((): readonly string[] => []),
+    Effect.catch((error) =>
+      Predicate.isTagged(error, "CommandExitError") &&
+      !error.message.includes("not a git repository")
+        ? Effect.fail(
+            new DirtyRepoError({
+              message: `Refusing to ${label}: git could not tell whether the working tree is clean (${error.message}). Fix that or pass --allow-dirty.`,
+            }),
+          )
+        : Effect.succeed<readonly string[]>([]),
+    ),
   );
 
 export interface EnsureRepoCleanOptions {
@@ -53,7 +72,7 @@ export const ensureRepoClean = ({
     if (allowDirty) {
       return;
     }
-    const dirty = yield* readPorcelain(projectRoot);
+    const dirty = yield* readPorcelain(projectRoot, label);
     if (dirty.length === 0) {
       return;
     }

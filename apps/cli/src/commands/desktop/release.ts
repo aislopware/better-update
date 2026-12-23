@@ -58,6 +58,9 @@ const MaximumDeltasInput = Schema.NumberFromString.check(
 
 const DEFAULT_MAXIMUM_DELTAS = 3;
 
+const ROLLOUT_HELP =
+  "Percentage of installs offered the release; electron-updater offers a version by the lowest percentage among its architectures and formats";
+
 const PHASING_HELP =
   "Sparkle phased rollout: 1 of 7 client groups more every this many hours (critical updates and manual checks skip it; electron-updater ignores it)";
 
@@ -146,7 +149,7 @@ const createCommand = (platform: DesktopPlatform) =>
     {
       buildIds: Argument.String("buildId").pipe(
         Argument.withDescription(
-          "Builds to release (default: every build of the newest version not yet on the channel)",
+          "Builds to release (default: the newest version's builds not yet on the channel, the newest of each format and architecture)",
         ),
         Argument.variadic(),
       ),
@@ -166,12 +169,12 @@ const createCommand = (platform: DesktopPlatform) =>
       ),
       critical: Flag.Boolean("critical").pipe(
         Flag.withDescription(
-          "Mark as a critical update (Sparkle sparkle:criticalUpdate; electron-updater feeds name its version as minimumSupportedVersion)",
+          "Mark as a critical update (Sparkle sparkle:criticalUpdate; electron-updater feeds name its version as minimumSupportedVersion once it is fully rolled out)",
         ),
         Flag.withDefault(false),
       ),
       rollout: Flag.String("rollout").pipe(
-        Flag.withDescription("Percentage of installs offered the release (1-100, default 100)"),
+        Flag.withDescription(`${ROLLOUT_HELP} (1-100, default 100)`),
         optionalFlag,
       ),
       "phased-rollout-hours": phasedRolloutFlag(`${PHASING_HELP} (default: off)`),
@@ -272,7 +275,7 @@ const listCommand = (platform: DesktopPlatform) =>
     "list",
     {
       channel: channelFlag.pipe(Flag.withDescription("Only this channel"), optionalFlag),
-      limit: positiveIntFlag("limit", { description: "Max rows", defaultValue: 20 }),
+      limit: positiveIntFlag("limit", { description: "Max rows, at most 100", defaultValue: 20 }),
     },
     Effect.fn(function* (args) {
       const projectId = yield* readProjectId;
@@ -357,7 +360,10 @@ const criticalCommand = (platform: DesktopPlatform) =>
     "critical",
     {
       releaseId: releaseIdArgument(platform),
-      off: Flag.Boolean("off").pipe(Flag.withDescription("Make the release an ordinary one again")),
+      off: Flag.Boolean("off").pipe(
+        Flag.withDescription("Make the release an ordinary one again"),
+        Flag.withDefault(false),
+      ),
     },
     Effect.fn(
       function* (args) {
@@ -371,6 +377,11 @@ const criticalCommand = (platform: DesktopPlatform) =>
             ? `Release ${release.id} is critical: installs older than ${release.appVersion ?? "it"} are asked to update.`
             : `Release ${release.id} is no longer critical.`,
         );
+        if (release.critical && (release.halted || release.rolloutPercentage < 100)) {
+          yield* printHuman(
+            `It is ${releaseState(release)} now: electron-updater feeds name its version as minimumSupportedVersion only once it is fully rolled out.`,
+          );
+        }
         return release;
       },
       runCommand({ json: "value" }),
@@ -387,7 +398,7 @@ const rolloutCommand = (platform: DesktopPlatform) =>
     {
       releaseId: releaseIdArgument(platform),
       percentage: Flag.String("percentage").pipe(
-        Flag.withDescription("Percentage of installs offered the release (1-100)"),
+        Flag.withDescription(`${ROLLOUT_HELP} (1-100)`),
         optionalFlag,
       ),
       "phased-rollout-hours": phasedRolloutFlag(`${PHASING_HELP}; 0 turns it off`),

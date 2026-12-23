@@ -55,7 +55,7 @@ export const listCommand = Command.make(
       Flag.withDescription("Sort column; prefix with `-` for descending (e.g. -createdAt)"),
       optionalFlag,
     ),
-    limit: positiveIntFlag("limit", { description: "Max rows", defaultValue: 10 }),
+    limit: positiveIntFlag("limit", { description: "Max rows, at most 100", defaultValue: 10 }),
   },
   Effect.fn(function* (args) {
     const { limit } = args;

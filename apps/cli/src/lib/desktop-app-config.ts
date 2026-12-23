@@ -40,7 +40,7 @@ const TAURI_OS = { windows: "windows", linux: "linux" } as const;
 /** Tauri's `version` may name a package.json to take the version from. */
 const tauriVersion = async (configDir: string, value: unknown) => {
   const version = text(value);
-  if (version === undefined || !version.endsWith(".json")) {
+  if (!version?.endsWith(".json")) {
     return version;
   }
   const manifest = await readJson(path.resolve(configDir, version));

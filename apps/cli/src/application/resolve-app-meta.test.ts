@@ -1,3 +1,5 @@
+import path from "node:path";
+
 import { NodeFileSystem } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { Effect, Layer } from "effect";
@@ -7,6 +9,8 @@ import type { FileSystem } from "effect";
 import { fromGenericProfile } from "../lib/build-profile";
 import { BuildProfileError } from "../lib/exit-codes";
 import { OutputModeLive } from "../lib/output-mode";
+import { scopedTempDir } from "../lib/test-fake-tools";
+import { writeXcodeProject } from "../lib/test-pbxproj";
 import { resolveAppMeta } from "./resolve-app-meta";
 
 import type { AppMeta } from "../lib/build-profile";
@@ -84,6 +88,35 @@ describe(resolveAppMeta, () => {
         expect(meta.bundleId).toBe("com.acme.app");
         expect(meta.buildNumber).toBe("9");
       }),
+    ),
+  );
+
+  it.effect("reads the project the profile names, not an unrelated ios directory", () =>
+    run(
+      Effect.gen(function* () {
+        const projectRoot = yield* scopedTempDir;
+        const app = (bundleId: string) => [
+          {
+            name: "App",
+            type: "application",
+            settings: { PRODUCT_BUNDLE_IDENTIFIER: bundleId, MARKETING_VERSION: "2.0" },
+          },
+        ];
+        yield* Effect.promise(async () => {
+          await writeXcodeProject(path.join(projectRoot, "ios"), "App", app("com.example.old"));
+          await writeXcodeProject(path.join(projectRoot, "iosApp"), "App", app("com.example.app"));
+        });
+        const meta = yield* resolveAppMeta({
+          projectType: "kmp",
+          platform: "ios",
+          projectRoot,
+          profile: fromGenericProfile(
+            { ios: { distribution: "app-store", project: "iosApp/App.xcodeproj" } },
+            "p",
+          ),
+        });
+        expect(meta).toMatchObject({ bundleId: "com.example.app", appVersion: "2.0" });
+      }).pipe(Effect.scoped),
     ),
   );
 

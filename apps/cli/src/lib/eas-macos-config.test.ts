@@ -19,6 +19,17 @@ describe(parseMacosProfile, () => {
     ).toStrictEqual({ artifact: "pkg", notarize: false, notarizeTimeout: "45m", buildNumber: "7" });
   });
 
+  it("carries the signing certificate ids into the build profile", () => {
+    const macos = parseMacosProfile({
+      certificateId: "app-cert",
+      installerCertificateId: "pkg-cert",
+    });
+    expect(fromGenericProfile({ macos: macos ?? {} }, "desktop").macos).toMatchObject({
+      certificateId: "app-cert",
+      installerCertificateId: "pkg-cert",
+    });
+  });
+
   it("takes the Tauri updater's .app.tar.gz and ignores an unknown container", () => {
     expect(parseMacosProfile({ artifact: "tar.gz" })).toStrictEqual({ artifact: "tar.gz" });
     expect(parseMacosProfile({ artifact: "tgz" })).toStrictEqual({});

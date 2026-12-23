@@ -6,8 +6,15 @@ export const asStringValue = (value: unknown): string | undefined =>
 export const asBooleanValue = (value: unknown): boolean | undefined =>
   typeof value === "boolean" ? value : undefined;
 
-export const asNumberValue = (raw: unknown): number | undefined =>
-  typeof raw === "number" && Number.isFinite(raw) ? raw : undefined;
+/**
+ * An `env` value as the build gets it. `FLAG: true` and `COUNT: 5` are the
+ * strings they look like; an integer too large to be read exactly is not.
+ */
+export const asEnvValue = (value: unknown): string | undefined =>
+  typeof value === "boolean" ||
+  (typeof value === "number" && (Number.isSafeInteger(value) || !Number.isInteger(value)))
+    ? String(value)
+    : asStringValue(value);
 
 export const shallowMerge = <T extends object>(
   base: T | undefined,
@@ -61,7 +68,9 @@ export const resolveExtendsChain = <
         );
       }
       visited.add(current);
-      const profile: Profile | undefined = profiles[current];
+      const profile: Profile | undefined = Object.hasOwn(profiles, current)
+        ? profiles[current]
+        : undefined;
       if (!profile) {
         return yield* Effect.fail(
           makeError(

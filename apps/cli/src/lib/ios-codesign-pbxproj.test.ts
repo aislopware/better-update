@@ -7,6 +7,7 @@ import { it } from "@effect/vitest";
 import { Effect } from "effect";
 
 import { applyTargetSigning } from "./ios-codesign-pbxproj";
+import { renderPbxproj } from "./test-pbxproj";
 
 const setupProject = (
   pbxproj: string,
@@ -213,6 +214,100 @@ describe(applyTargetSigning, () => {
         const second = readFileSync(project.pbxprojPath, "utf8");
 
         expect(second).toBe(first);
+      } finally {
+        project.dispose();
+      }
+    }).pipe(Effect.provide(NodeFileSystem.layer)),
+  );
+
+  it.effect("keeps numbers that a JS number cannot hold, and keys that end in _comment", () =>
+    Effect.gen(function* () {
+      const script = String.raw`shellScript = "a = 1;\nb = 007;\nc_comment = 1;\n\"c\" = 008;";`;
+      const project = setupProject(
+        pbxprojWithExtension.replace(
+          'PRODUCT_BUNDLE_IDENTIFIER = "com.example.app";',
+          `PRODUCT_BUNDLE_IDENTIFIER = "com.example.app";
+SOCIAL_APP_ID = 7123456789012345678;
+SUPPORT_PHONE = 0800123456;
+RELEASE_comment = keep;
+SDK_IDS = (0042, 7, 9007199254740993);
+TARGETED_DEVICE_FAMILY = 1;
+SWIFT_VERSION = 5.0;
+${script}`,
+        ),
+      );
+      try {
+        yield* applyTargetSigning({
+          iosDir: project.iosDir,
+          entries: [
+            {
+              targetName: "MyApp",
+              buildConfigurationUuids: ["D002"],
+              settings: { teamId: "ABC1234567", signingIdentity: "Id", profileSpecifier: "New" },
+            },
+          ],
+        });
+        const written = readFileSync(project.pbxprojPath, "utf8");
+        for (const line of [
+          'SOCIAL_APP_ID = "7123456789012345678";',
+          'SUPPORT_PHONE = "0800123456";',
+          '"RELEASE_comment" = keep;',
+          '"0042",',
+          '"9007199254740993",',
+          "TARGETED_DEVICE_FAMILY = 1;",
+          "SWIFT_VERSION = 5.0;",
+          script,
+        ]) {
+          expect(written).toContain(line);
+        }
+      } finally {
+        project.dispose();
+      }
+    }).pipe(Effect.provide(NodeFileSystem.layer)),
+  );
+
+  it.effect("clears conditional settings that would win over the written ones", () =>
+    Effect.gen(function* () {
+      const settings = {
+        PRODUCT_BUNDLE_IDENTIFIER: "com.example.app",
+        "CODE_SIGN_IDENTITY[sdk=macosx*]": "Mac Developer",
+        "CODE_SIGN_STYLE[sdk=iphoneos*]": "Automatic",
+        "DEVELOPMENT_TEAM[sdk=iphoneos*]": "OLDTEAM123",
+        "PROVISIONING_PROFILE[sdk=iphoneos*]": "00000000-0000-0000-0000-000000000000",
+        "PROVISIONING_PROFILE_SPECIFIER[sdk=iphoneos*]": "match AppStore com.example.app",
+        "MARKETING_VERSION[sdk=iphoneos*]": "0.9",
+        "CURRENT_PROJECT_VERSION[sdk=iphoneos*]": "9",
+        "OTHER_LDFLAGS[sdk=iphoneos*]": "-ObjC",
+      };
+      const project = setupProject(renderPbxproj([{ name: "App", type: "application", settings }]));
+      const sign = (versions: { readonly marketingVersion?: string }) =>
+        applyTargetSigning({
+          iosDir: project.iosDir,
+          entries: [
+            {
+              targetName: "App",
+              buildConfigurationUuids: ["RELEASE_App"],
+              settings: { teamId: "ABCDE12345", signingIdentity: "Id", profileSpecifier: "New" },
+              versions,
+            },
+          ],
+        }).pipe(
+          Effect.map(() =>
+            [...readFileSync(project.pbxprojPath, "utf8").matchAll(/"(?<key>\w+\[.*?\])"/gu)].map(
+              (match) => match.groups?.["key"],
+            ),
+          ),
+        );
+      try {
+        expect(yield* sign({})).toStrictEqual([
+          "MARKETING_VERSION[sdk=iphoneos*]",
+          "CURRENT_PROJECT_VERSION[sdk=iphoneos*]",
+          "OTHER_LDFLAGS[sdk=iphoneos*]",
+        ]);
+        expect(yield* sign({ marketingVersion: "1.0" })).toStrictEqual([
+          "CURRENT_PROJECT_VERSION[sdk=iphoneos*]",
+          "OTHER_LDFLAGS[sdk=iphoneos*]",
+        ]);
       } finally {
         project.dispose();
       }

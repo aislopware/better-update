@@ -1,7 +1,8 @@
 import { compact } from "@better-update/type-guards";
-import { Console, Effect } from "effect";
+import { Effect } from "effect";
 
 import { MissingCredentialsError } from "./exit-codes";
+import { printHuman } from "./output";
 
 import type { ApiClient } from "../services/api-client";
 
@@ -47,7 +48,7 @@ export const upsertIosBundleConfiguration = (api: ApiClient, input: UpsertIosBun
           ...compact({ ascApiKeyId: input.ascApiKeyId }),
         },
       });
-      yield* Console.log("iOS bundle configuration saved.");
+      yield* printHuman("iOS bundle configuration saved.");
       return { action: "created" as const };
     }
 
@@ -66,6 +67,6 @@ export const upsertIosBundleConfiguration = (api: ApiClient, input: UpsertIosBun
         ...compact({ ascApiKeyId: input.ascApiKeyId }),
       },
     });
-    yield* Console.log("iOS bundle configuration rebound.");
+    yield* printHuman("iOS bundle configuration rebound.");
     return { action: "updated" as const, id: existing.id };
   });

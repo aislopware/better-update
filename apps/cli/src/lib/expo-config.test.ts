@@ -1,23 +1,31 @@
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { it } from "@effect/vitest";
 import { Effect, Exit } from "effect";
 
-import { ProjectNotLinkedError } from "./exit-codes";
+import { ProjectNotLinkedError, UpdatePublishError } from "./exit-codes";
 import {
   expoSdkVersionFromPackageVersion,
   extractAppVersion,
   extractBuildNumber,
+  extractCodeSigningConfig,
   extractProjectId,
   extractRawRuntimeVersion,
   extractSlug,
   getConfigFilePaths,
   readAppMeta,
   readExpoConfig,
-  writeProjectId,
 } from "./expo-config";
+import { writeExpoConfigPatch, writeProjectId } from "./expo-config-write";
 import { failureError } from "./test-utils";
 
 import type { ExpoConfig } from "./expo-config";
@@ -148,6 +156,60 @@ describe(readExpoConfig, () => {
     }),
   );
 
+  it.effect("re-evaluates what the config imports, in a symlinked project too", () =>
+    Effect.gen(function* () {
+      const project = setupDynamicProject(
+        `const { variant } = require("./env");
+module.exports = { name: "App", slug: "app-" + variant };
+`,
+      );
+      writeFileSync(
+        path.join(project.dir, "env.js"),
+        `exports.variant = process.env.EXPO_CONFIG_TEST_VARIANT ?? "unset";\n`,
+      );
+      const link = `${project.dir}-link`;
+      symlinkSync(project.dir, link);
+      const slugs = yield* Effect.forEach([project.dir, link], (root) =>
+        Effect.all([
+          readExpoConfig(root),
+          readExpoConfig(root, { EXPO_CONFIG_TEST_VARIANT: "staging" }),
+        ]),
+      ).pipe(
+        Effect.map((pairs) => pairs.flat().map((config) => config.slug)),
+        Effect.ensuring(
+          Effect.sync(() => {
+            rmSync(link, { force: true });
+            project.dispose();
+          }),
+        ),
+      );
+      expect(slugs).toStrictEqual(["app-unset", "app-staging", "app-unset", "app-staging"]);
+    }),
+  );
+
+  it.effect("reads an app.json the config requires again after it was changed", () =>
+    Effect.gen(function* () {
+      const project = setupDynamicProject(
+        `const { expo } = require("./app.json");
+module.exports = ({ config }) => ({ ...config, extra: { fromRequire: expo.version } });
+`,
+      );
+      writeFileSync(
+        path.join(project.dir, "app.json"),
+        JSON.stringify({ expo: { name: "App", slug: "app", version: "1.0.0" } }),
+      );
+      const read = readExpoConfig(project.dir).pipe(
+        Effect.map((config) => config.extra?.["fromRequire"]),
+      );
+      const versions = yield* Effect.gen(function* () {
+        const before = yield* read;
+        yield* writeExpoConfigPatch(project.dir, { version: "1.0.1" });
+        return [before, yield* read];
+      }).pipe(Effect.ensuring(Effect.sync(() => project.dispose())));
+      expect(versions).toStrictEqual(["1.0.0", "1.0.1"]);
+    }),
+  );
+
   it.effect("applies env-var overlay so dynamic configs can read process.env", () =>
     Effect.gen(function* () {
       const project = setupDynamicProject(
@@ -248,6 +310,44 @@ describe(writeProjectId, () => {
       );
       expect(result.type).toBe("success");
       expect(result.configPath).toMatch(/app\.json$/);
+    }),
+  );
+
+  it.effect.each<readonly [string, string]>([
+    ["comments", '{\n  // keep\n  "expo": { "name": "App", "slug": "app" }\n}\n'],
+    [
+      "a number a JS number cannot hold",
+      '{ "expo": { "name": "App", "slug": "app", "extra": { "id": 7123456789012345678 } } }',
+    ],
+  ])("leaves an app.json with %s alone and says what to add", ([, content]) =>
+    Effect.gen(function* () {
+      const project = setupStaticProject({});
+      const file = path.join(project.dir, "app.json");
+      writeFileSync(file, content);
+      const [error, after] = yield* writeProjectId(project.dir, "proj_new").pipe(
+        Effect.flip,
+        Effect.map((failure) => [failure, readFileSync(file, "utf8")] as const),
+        Effect.ensuring(Effect.sync(() => project.dispose())),
+      );
+      expect(error).toBeInstanceOf(ProjectNotLinkedError);
+      expect(error.message).toContain("app.json was not changed");
+      expect(error.message).toContain('extra: { betterUpdate: { projectId: "proj_new" } }');
+      expect(after).toBe(content);
+    }),
+  );
+
+  it.effect("accepts an app.json with comments that already holds the project id", () =>
+    Effect.gen(function* () {
+      const project = setupStaticProject({});
+      const content =
+        '{ "expo": { "extra": { "betterUpdate": { "projectId": "proj_1" } } } } // linked by hand\n';
+      const file = path.join(project.dir, "app.json");
+      writeFileSync(file, content);
+      const after = yield* writeProjectId(project.dir, "proj_1").pipe(
+        Effect.map((result) => ({ result, content: readFileSync(file, "utf8") })),
+        Effect.ensuring(Effect.sync(() => project.dispose())),
+      );
+      expect(after).toStrictEqual({ result: { type: "success", configPath: file }, content });
     }),
   );
 
@@ -385,6 +485,34 @@ describe(extractAppVersion, () => {
   it("returns undefined when neither is set", () => {
     expect(extractAppVersion({}, "ios")).toBeUndefined();
   });
+});
+
+describe(extractCodeSigningConfig, () => {
+  const extract = (keyid: string) =>
+    extractCodeSigningConfig({
+      name: "App",
+      slug: "app",
+      updates: {
+        codeSigningCertificate: "./cert.pem",
+        codeSigningMetadata: { keyid, alg: "rsa-v1_5-sha256" },
+      },
+    });
+
+  it.effect("keeps a keyid that the signature header can carry", () =>
+    Effect.gen(function* () {
+      expect(yield* extract(String.raw`release "key" \ 2026~`)).toMatchObject({
+        keyid: String.raw`release "key" \ 2026~`,
+      });
+    }),
+  );
+
+  it.effect.each(["khóa", "main\nroot", "main\u007F"])("refuses the keyid %j", (keyid) =>
+    Effect.gen(function* () {
+      const error = yield* Effect.flip(extract(keyid));
+      expect(error).toBeInstanceOf(UpdatePublishError);
+      expect(error.message).toContain("updates.codeSigningMetadata.keyid");
+    }),
+  );
 });
 
 describe(expoSdkVersionFromPackageVersion, () => {

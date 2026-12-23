@@ -30,7 +30,11 @@ export const readGitContext = (
   Effect.gen(function* () {
     const [commit, ref, commitMessage, status] = yield* Effect.all(
       [
-        runString(ChildProcess.make("git", ["rev-parse", "HEAD"]), projectRoot).pipe(
+        // Without `--verify`, a repository that has no commit yet prints "HEAD".
+        runString(
+          ChildProcess.make("git", ["rev-parse", "--verify", "--quiet", "HEAD"]),
+          projectRoot,
+        ).pipe(
           Effect.map((output) => output.trim()),
           Effect.orElseSucceed(() => ""),
         ),

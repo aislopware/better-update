@@ -27,11 +27,13 @@ import { readProjectId } from "../lib/project-link";
 import { prepareStagingProject } from "../lib/project-staging";
 import { ensureRepoClean } from "../lib/repo-clean";
 import { resolveProfileName } from "../lib/resolve-profile-name";
+import { stagedEnvironment } from "../lib/staged-environment";
 import { acquireBuildTempDir } from "../lib/temp-dir";
 import { printWarn } from "../lib/warning-style";
 import { apiClient } from "../services/api-client";
 import { CliRuntime } from "../services/cli-runtime";
 import { exportArtifact } from "./build-artifact-output";
+import { withoutRebuildAfterLogin } from "./build-not-uploaded";
 import { runBuildLifecycleHooks } from "./build-workflow";
 import { describeDesktopArtifact, uploadDesktopArtifacts } from "./desktop-upload";
 
@@ -61,7 +63,7 @@ const runDesktopCustomBuild = (params: {
     const { custom } = params;
     const cwd =
       custom.cwd === undefined ? params.projectRoot : path.join(params.projectRoot, custom.cwd);
-    const commandEnv = yield* (yield* CliRuntime).commandEnvironment(params.env);
+    const commandEnv = yield* stagedEnvironment(params.env);
     const startedMs = Date.now();
     yield* runStep(
       { ...shellInvocation(custom.command), cwd, env: { ...commandEnv, ...custom.env } },
@@ -78,19 +80,45 @@ const runDesktopCustomBuild = (params: {
     return { files, cwd };
   });
 
+/** The deepest directory every file is under. */
+const commonDirectory = (files: readonly string[]): string => {
+  const [first = [], ...others] = files.map((file) => path.dirname(file).split(path.sep));
+  const differs = first.findIndex((part, index) => others.some((parts) => parts[index] !== part));
+  return (differs === -1 ? first : first.slice(0, differs)).join(path.sep);
+};
+
+/**
+ * Where each file goes inside the `--output` directory: by name, or for files
+ * that share one (`x64/Setup.msi`, `arm64/Setup.msi`) by their path below the
+ * directory they have in common. Names are compared as Windows and macOS
+ * compare them, ignoring case.
+ */
+export const outputNames = (files: readonly string[]): readonly string[] => {
+  const names = files.map((file) => path.basename(file));
+  if (new Set(names.map((name) => name.toLowerCase())).size === names.length) {
+    return names;
+  }
+  const root = commonDirectory(files) || path.sep;
+  return files.map((file) => path.relative(root, file));
+};
+
 /** `--output`: the file itself for one artifact, a directory of them for several. */
-const exportOutputs = (files: readonly string[], userCwd: string, output: string | undefined) =>
-  output === undefined
-    ? Effect.succeed([])
-    : Effect.all(
-        files.map((file) =>
-          exportArtifact({
-            artifactPath: file,
-            userCwd,
-            output: files.length === 1 ? output : path.join(output, path.basename(file)),
-          }),
-        ),
-      );
+const exportOutputs = (files: readonly string[], userCwd: string, output: string | undefined) => {
+  if (output === undefined) {
+    return Effect.succeed([]);
+  }
+  const names = outputNames(files);
+  return Effect.all(
+    files.map((file, index) =>
+      exportArtifact({
+        artifactPath: file,
+        userCwd,
+        output:
+          files.length === 1 ? output : path.join(output, names[index] ?? path.basename(file)),
+      }),
+    ),
+  );
+};
 
 export const runDesktopBuildWorkflow = (options: RunDesktopBuildWorkflowOptions) =>
   Effect.scoped(
@@ -168,7 +196,7 @@ export const runDesktopBuildWorkflow = (options: RunDesktopBuildWorkflowOptions)
         succeeded: Result.isSuccess(outcome),
         projectRoot: staging.projectRoot,
         packageManager: staging.packageManager,
-        env: yield* runtime.commandEnvironment({
+        env: yield* stagedEnvironment({
           ...buildEnv,
           BETTER_UPDATE_BUILD_STATUS: lifecycleStatus,
           EAS_BUILD_STATUS: lifecycleStatus,
@@ -198,6 +226,7 @@ export const runDesktopBuildWorkflow = (options: RunDesktopBuildWorkflowOptions)
       yield* uploadDesktopArtifacts(api, {
         platform,
         artifactPaths: files,
+        keptPaths: exported,
         profile: desktop,
         profileName: profile.name,
         configDirs,
@@ -208,6 +237,13 @@ export const runDesktopBuildWorkflow = (options: RunDesktopBuildWorkflowOptions)
           dirty: rawGitContext.dirty,
         }),
         message: options.message,
-      });
+      }).pipe(
+        withoutRebuildAfterLogin({
+          platform,
+          profileName: profile.name,
+          exported,
+          uploadable: true,
+        }),
+      );
     }),
   );

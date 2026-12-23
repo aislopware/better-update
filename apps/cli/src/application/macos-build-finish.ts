@@ -3,7 +3,7 @@
  * produced the app: pre-flight audit (and repair, when the CLI can), package,
  * notarize, and the facts the uploaded build records under `metadata.macos`.
  */
-import { mkdir, readdir, readFile } from "node:fs/promises";
+import { mkdir, readdir } from "node:fs/promises";
 import path from "node:path";
 
 import { compact } from "@better-update/type-guards";
@@ -16,13 +16,12 @@ import { CodesignError, NotarizationError } from "../lib/exit-codes";
 import { readMacosAppInfo } from "../lib/macos-app-info";
 import { auditDeveloperIdApp, formatAuditIssues } from "../lib/macos-code-inspect";
 import { hasStapledTicket, openAppInContainer } from "../lib/macos-container";
-import { signMacosApp } from "../lib/macos-signing";
+import { readEntitlementsPlist, signMacosApp } from "../lib/macos-signing";
 import { printHuman } from "../lib/output";
-import { parsePlist } from "../lib/plist";
 import { printWarn } from "../lib/warning-style";
 import { pickOrCreateAscApiKey } from "./asc-key-resolve";
 import { distributeMacosApp } from "./macos-distribute";
-import { notarizeMacosArtifact } from "./macos-notarize";
+import { NOTARY_ACCEPTED, notarizeMacosArtifact } from "./macos-notarize";
 import { appProfileNeeds, resolveDeveloperIdProfiles } from "./macos-provisioning";
 
 import type { MacosBuildProduct } from "../commands/build/macos";
@@ -90,12 +89,13 @@ export interface FinishedMacosBuild {
   readonly notarization: MacosNotarization;
 }
 
-const notarizationState = (result: NotarizeMacosResult | null): MacosNotarization => {
+/** The verdict a build records: anything Apple has not accepted yet is still pending. */
+export const notarizationState = (result: NotarizeMacosResult | null): MacosNotarization => {
   if (result === null) {
     return { status: "skipped", stapled: false };
   }
   return {
-    status: result.timedOut ? "pending" : "accepted",
+    status: result.status === NOTARY_ACCEPTED ? "accepted" : "pending",
     submissionId: result.submissionId,
     stapled: result.stapled,
   };
@@ -109,9 +109,6 @@ const profileAscKeyId = (api: ApiClient, options: FinishMacosBuildOptions) =>
         profileKeyId: options.profile.ascApiKeyId,
         teamId: options.application.teamId,
       }).pipe(Effect.map((auth) => auth.ascApiKeyId));
-
-const readPlistFile = (filePath: string) =>
-  Effect.promise(async () => parsePlist(await readFile(filePath)));
 
 /**
  * Audit, and when the app fails it, re-sign it with the CLI signer and audit
@@ -136,7 +133,14 @@ const auditOrRepair = (api: ApiClient, options: FinishMacosBuildOptions, appPath
         : path.resolve(options.projectRoot, options.profile.entitlements);
     const needs = yield* appProfileNeeds(
       appPath,
-      entitlementsPath === undefined ? undefined : yield* readPlistFile(entitlementsPath),
+      entitlementsPath === undefined
+        ? undefined
+        : yield* readEntitlementsPlist(entitlementsPath).pipe(
+            Effect.mapError(
+              ({ message }) =>
+                new CodesignError({ message: `"macos.entitlements" in eas.json: ${message}` }),
+            ),
+          ),
     );
     const provisioningProfiles =
       needs.length === 0
@@ -193,7 +197,11 @@ const finishApp = (
       notarize:
         options.notaryAuth === undefined
           ? undefined
-          : { auth: options.notaryAuth, timeout: options.profile.notarizeTimeout },
+          : {
+              auth: options.notaryAuth,
+              timeout: options.profile.notarizeTimeout,
+              pendingWhenUnreachable: true,
+            },
     });
     return {
       artifactPath: result.artifactPath,
@@ -297,6 +305,7 @@ const finishContainer = (
             wait: true,
             staple: true,
             timeout: options.profile.notarizeTimeout,
+            pendingWhenUnreachable: true,
           });
     return {
       artifactPath: product.path,

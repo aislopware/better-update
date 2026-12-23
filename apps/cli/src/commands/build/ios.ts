@@ -2,23 +2,24 @@ import path from "node:path";
 
 import { FileSystem, Effect } from "effect";
 
-import { findArtifactByGlob, findIosArtifact } from "../../lib/artifact-finder";
+import { findIosArtifact } from "../../lib/artifact-finder";
 import { BuildFailedError, MissingCredentialsError, ProvisioningError } from "../../lib/exit-codes";
 import { applyTargetSigning } from "../../lib/ios-codesign-pbxproj";
 import { renderExportOptionsPlist } from "../../lib/ios-export-options";
 import { acquireKeychain } from "../../lib/ios-keychain";
-import { installProvisioningProfile } from "../../lib/ios-provisioning";
+import { installProvisioningProfile, requireProfileCertificate } from "../../lib/ios-provisioning";
+import { discoverSchemeTargets } from "../../lib/ios-scheme-targets";
 import { buildSigningEntries } from "../../lib/ios-signing-entries";
 import { validateIosBuild } from "../../lib/post-build-validation";
 import { sha256File } from "../../lib/sha256";
-import { setIosUpdateChannel } from "../../lib/update-channel-native";
+import { stagedEnvironment } from "../../lib/staged-environment";
 import { xcodeCompileSettings } from "../../lib/xcode-build-settings";
-import { discoverSignedTargets, pickMainTarget } from "../../lib/xcode-targets";
+import { APP_CLIP_PRODUCT_TYPE } from "../../lib/xcode-targets";
 import { createXcodebuildFormatter } from "../../lib/xcpretty-formatter";
-import { CliRuntime } from "../../services/cli-runtime";
 import { ensurePerTargetCredentials, fetchAllCredentials } from "./ios-build-credentials";
+import { runIosCustom } from "./ios-custom";
 import { collectIosDebugArtifacts } from "./ios-debug-artifacts";
-import { findAppDirectory, prepareIosNative, resolveXcodeContainer } from "./ios-prepare";
+import { findSimulatorApp, prepareIosNative, resolveXcodeContainer } from "./ios-prepare";
 import { runStep, runStepFormatted } from "./run-step";
 
 import type { CredentialsSource } from "../../lib/build-profile";
@@ -33,14 +34,11 @@ export type { RunIosBuildInput } from "./ios-build-credentials";
 const runIosSimulatorBuild = (input: RunIosBuildInput) =>
   Effect.gen(function* () {
     const { projectRoot, iosProfile, envVars, tempDir } = input;
-    const runtime = yield* CliRuntime;
-    const iosDir = path.join(projectRoot, "ios");
-    const commandEnv = yield* runtime.commandEnvironment(envVars);
+    const commandEnv = yield* stagedEnvironment(envVars);
 
-    yield* prepareIosNative({
+    const { iosDir } = yield* prepareIosNative({
       strategy: input.strategy,
       projectRoot,
-      iosDir,
       iosProfile,
       commandEnv,
       packageManager: input.packageManager,
@@ -88,7 +86,7 @@ const runIosSimulatorBuild = (input: RunIosBuildInput) =>
       "Products",
       `${configuration}-iphonesimulator`,
     );
-    const appDir = yield* findAppDirectory(productsRoot);
+    const appDir = yield* findSimulatorApp(productsRoot, input.bundleId);
     const archiveName = `${path.basename(appDir, ".app")}-simulator.tar.gz`;
     const archivePath = path.join(tempDir, archiveName);
     yield* runStep(
@@ -112,10 +110,6 @@ const runIosSimulatorBuild = (input: RunIosBuildInput) =>
 
 // ── multi-target credentials + signing helpers ────────────────────
 
-// Sequential so interactive Apple ID / ASC prompts don't race when multiple
-// bundles (main + extensions) need setup in the same session; one setup session
-// so the shared answers (setup path, cert, ASC key) are asked once, not per
-// target.
 const installPerTarget = (
   signedTargets: readonly DiscoveredTarget[],
   credentials: IosCredentials,
@@ -168,17 +162,14 @@ const runIosDeviceBuild = (input: RunIosBuildInput) =>
   // eslint-disable-next-line eslint/max-statements -- ios device build orchestration is inherently sequential (prepare → discover targets → credentials → keychain → install profiles → mutate pbxproj → archive → exportArchive → validate → artifact)
   Effect.gen(function* () {
     const { api, tempDir, projectRoot, iosProfile, envVars } = input;
-    const runtime = yield* CliRuntime;
     const fs = yield* FileSystem.FileSystem;
 
-    const iosDir = path.join(projectRoot, "ios");
     const { distribution } = iosProfile;
-    const commandEnv = yield* runtime.commandEnvironment(envVars);
+    const commandEnv = yield* stagedEnvironment(envVars);
 
-    yield* prepareIosNative({
+    const { iosDir, projectPath } = yield* prepareIosNative({
       strategy: input.strategy,
       projectRoot,
-      iosDir,
       iosProfile,
       commandEnv,
       packageManager: input.packageManager,
@@ -189,12 +180,14 @@ const runIosDeviceBuild = (input: RunIosBuildInput) =>
     const scheme = iosProfile.scheme ?? container.schemeBase;
     const configuration = iosProfile.buildConfiguration ?? "Release";
 
-    const signedTargets = yield* discoverSignedTargets({
+    const { signedTargets, mainTarget } = yield* discoverSchemeTargets({
       iosDir,
+      projectPath,
       configurationName: configuration,
+      scheme: { name: scheme, containerPath: container.containerPath },
+      bundleId: input.bundleId,
+      env: commandEnv,
     });
-
-    const mainTarget = pickMainTarget(signedTargets);
     if (!mainTarget) {
       return yield* new BuildFailedError({
         step: "discover signed targets",
@@ -209,6 +202,9 @@ const runIosDeviceBuild = (input: RunIosBuildInput) =>
         projectId: input.projectId,
         distribution: iosProfile.distribution,
         signedTargets,
+        mainBundleIdentifier: mainTarget.bundleId,
+        ensuredBundleIdentifier: input.bundleId,
+        setupSession: input.setupSession,
         freezeCredentials: input.freezeCredentials ?? false,
       });
     }
@@ -218,6 +214,9 @@ const runIosDeviceBuild = (input: RunIosBuildInput) =>
       input,
       mainBundleIdentifier: mainTarget.bundleId,
       allBundleIdentifiers: signedTargets.map((target) => target.bundleId),
+      appClipBundleIdentifiers: signedTargets.flatMap((target) =>
+        target.productType === APP_CLIP_PRODUCT_TYPE ? [target.bundleId] : [],
+      ),
     });
 
     const keychain = yield* acquireKeychain({
@@ -232,13 +231,18 @@ const runIosDeviceBuild = (input: RunIosBuildInput) =>
       input.credentialsSource,
     );
 
+    yield* requireProfileCertificate(installedTargets, keychain, {
+      credentialsSource: input.credentialsSource,
+      distribution,
+    });
+
     const signingEntries = buildSigningEntries({
       installedTargets,
       signingIdentity: keychain.signingIdentity,
       nativeVersion: input.nativeVersion,
     });
 
-    yield* applyTargetSigning({ iosDir, entries: signingEntries });
+    yield* applyTargetSigning({ iosDir, projectPath, entries: signingEntries });
 
     const archivePath = path.join(tempDir, "build.xcarchive");
     // The RN/Expo "Bundle React Native code and images" build phase honours
@@ -342,122 +346,6 @@ const runIosDeviceBuild = (input: RunIosBuildInput) =>
     });
 
     return { artifactPath, byteSize, sha256, debugArtifacts };
-  });
-
-/**
- * Best guess at the directory holding the custom build's Xcode targets.
- *
- * An explicit `workspace`/`project` in the profile is authoritative — it names
- * the container that ships, wherever it lives (`iosApp/`, a monorepo package).
- * Otherwise fall back to the custom block's `cwd`, accepting a `cwd` that is
- * already the ios dir. Guessing wrong is not fatal: `setIosUpdateChannel` warns
- * rather than failing when it finds no Expo.plist.
- *
- * Takes the three values it reads rather than the whole build input: the rest
- * of `runIosCustom` needs credentials, a command executor and a real artifact
- * on disk, so this is the only part of the injection a test can pin down.
- */
-export const resolveCustomIosDir = (params: {
-  readonly projectRoot: string;
-  /** Profile `workspace` ?? `project`, relative to the project root. */
-  readonly container: string | undefined;
-  /** Directory the custom command runs in. */
-  readonly cwd: string;
-}): string => {
-  if (params.container !== undefined) {
-    return path.dirname(path.resolve(params.projectRoot, params.container));
-  }
-  return path.basename(params.cwd) === "ios" ? params.cwd : path.join(params.cwd, "ios");
-};
-
-/**
- * Custom-command iOS build. The resolved p12 + provisioning profiles are written
- * to `tempDir` and their paths exposed via `BETTER_UPDATE_IOS_*` env vars; the
- * user's command performs the actual signing/archive. The artifact is located
- * via the profile's `artifactPath` glob.
- *
- * This path bypasses `prepareIosNative` entirely (no prebuild, no pod install),
- * so the OTA channel has to be injected here as well — otherwise a custom iOS
- * build is the one strategy left shipping an empty `EXUpdatesRequestHeaders`,
- * which is exactly the silent default-channel fallback this whole change fixes.
- */
-const runIosCustom = (input: RunIosBuildInput) =>
-  Effect.gen(function* () {
-    const runtime = yield* CliRuntime;
-    const commandEnv = yield* runtime.commandEnvironment(input.envVars);
-    const custom = input.customCommand;
-    if (custom === undefined) {
-      return yield* new BuildFailedError({
-        step: "custom ios build",
-        exitCode: 1,
-        message: "Internal: custom iOS strategy selected without a custom command.",
-      });
-    }
-    if (custom.artifactPath === undefined) {
-      return yield* new BuildFailedError({
-        step: "custom ios build",
-        exitCode: 1,
-        message: 'Custom iOS build requires "artifactPath" (e.g. "build/*.ipa") in eas.json.',
-      });
-    }
-
-    const credentials = yield* fetchAllCredentials({
-      api: input.api,
-      input,
-      mainBundleIdentifier: input.bundleId,
-      allBundleIdentifiers: [input.bundleId],
-    });
-    const credEnv = {
-      BETTER_UPDATE_IOS_P12_PATH: credentials.p12Path,
-      BETTER_UPDATE_IOS_P12_PASSWORD: credentials.p12Password,
-      BETTER_UPDATE_IOS_PROVISIONING_PROFILES: credentials.profiles
-        .map((profile) => profile.profilePath)
-        .join(":"),
-    };
-    const cwd =
-      custom.cwd === undefined ? input.projectRoot : path.join(input.projectRoot, custom.cwd);
-
-    // Bake the OTA channel BEFORE handing control to the user's command — it
-    // reads the same Expo.plist an xcodebuild archive would. A custom build may
-    // have no `ios/` at all (detectPlatformGeneric permits it), so the dir is
-    // derived from the profile's workspace/project when set, then the custom
-    // block's `cwd`, and a `cwd` that already IS the ios dir is accepted.
-    // Nothing found only warns — see `setIosUpdateChannel`.
-    if (input.updateChannel !== undefined) {
-      yield* setIosUpdateChannel({
-        iosDir: resolveCustomIosDir({
-          projectRoot: input.projectRoot,
-          container: input.iosProfile.workspace ?? input.iosProfile.project,
-          cwd,
-        }),
-        channel: input.updateChannel,
-      });
-    }
-
-    const buildStartMs = Date.now();
-
-    yield* runStep(
-      {
-        command: "sh",
-        args: ["-c", custom.command],
-        cwd,
-        env: { ...commandEnv, ...credEnv, ...custom.env },
-      },
-      "custom ios build",
-    );
-
-    const artifactPath = yield* findArtifactByGlob({
-      baseDir: cwd,
-      pattern: custom.artifactPath,
-      minMtimeMs: buildStartMs,
-    });
-    const { sha256, byteSize } = yield* sha256File(artifactPath);
-    return {
-      artifactPath,
-      byteSize,
-      sha256,
-      debugArtifacts: [] as readonly CapturedDebugArtifact[],
-    };
   });
 
 export const runIosBuild = (input: RunIosBuildInput) => {

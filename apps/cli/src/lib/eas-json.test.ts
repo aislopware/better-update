@@ -1,22 +1,25 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import nodePath from "node:path";
 
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Effect } from "effect";
+import { Effect, FileSystem, PlatformError } from "effect";
 
 import { readBuildProfile } from "./build-profile";
 import {
+  ensureDefaultBuildProfiles,
   listBuildProfileNames,
   readEasJsonRaw,
   readEasLinkedProjectId,
   readEasProjectType,
   readSubmitProfile,
+  requireUsableEasJson,
   setSubmitProfileAscApiKeyId,
   setSubmitProfileAscAppId,
   writeEasJsonPatch,
 } from "./eas-json";
+import { ProjectNotLinkedError } from "./exit-codes";
 
 const makeDir = (): { readonly dir: string; readonly dispose: () => void } => {
   const dir = mkdtempSync(nodePath.join(tmpdir(), "bu-eas-json-"));
@@ -27,7 +30,31 @@ const writeEas = (dir: string, value: unknown): void => {
   writeFileSync(nodePath.join(dir, "eas.json"), JSON.stringify(value));
 };
 
+const COMMENTED_EAS_JSON = `{
+  // linked by hand
+  "projectId": "proj_1",
+  "submit": { "production": {} },
+}
+`;
+
+/** Contents `writeEasJsonPatch` cannot write back without losing something. */
+const UNFAITHFUL_CONTENTS: [string, string][] = [
+  ["comments and a trailing comma", COMMENTED_EAS_JSON],
+  ["a syntax error", "{not json"],
+  ["a non-object", "[1]"],
+  ["a number a JS number cannot hold", '{ "submit": { "appId": 7123456789012345678 } }'],
+];
+
 describe(readEasJsonRaw, () => {
+  it.effect("accepts comments and trailing commas, as EAS does", () =>
+    Effect.gen(function* () {
+      const { dir, dispose } = makeDir();
+      writeFileSync(nodePath.join(dir, "eas.json"), COMMENTED_EAS_JSON);
+      const raw = yield* readEasJsonRaw(dir).pipe(Effect.ensuring(Effect.sync(dispose)));
+      expect(raw).toStrictEqual({ projectId: "proj_1", submit: { production: {} } });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("returns undefined when eas.json is absent or invalid", () =>
     Effect.gen(function* () {
       const { dir, dispose } = makeDir();
@@ -53,6 +80,195 @@ describe(writeEasJsonPatch, () => {
         build: { production: {} },
         custom: "kept",
       });
+    }).pipe(Effect.ensuring(Effect.sync(dispose)), Effect.provide(NodeServices.layer));
+  });
+});
+
+describe("eas.json on a full disk", () => {
+  it.effect("keeps the old content and says why", () => {
+    const { dir, dispose } = makeDir();
+    writeEas(dir, { projectId: "proj_1" });
+    const filePath = nodePath.join(dir, "eas.json");
+    const before = readFileSync(filePath, "utf8");
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const full = Object.assign(new Error("ENOSPC: no space left on device, write"), {
+        code: "ENOSPC",
+      });
+      // Part of the content reaches the file before the disk is full.
+      const writePart = (target: string) =>
+        Effect.suspend(() => {
+          writeFileSync(target, "{");
+          return Effect.fail(
+            PlatformError.systemError({
+              _tag: "Unknown",
+              module: "FileSystem",
+              method: "writeFile",
+              cause: full,
+            }),
+          );
+        });
+      const error = yield* writeEasJsonPatch(dir, { projectId: "proj_2" }).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          writeFile: writePart,
+          writeFileString: writePart,
+        }),
+        Effect.flip,
+      );
+      expect(error.message).toContain("no space left on device");
+      expect(readFileSync(filePath, "utf8")).toBe(before);
+      expect(readdirSync(dir)).toStrictEqual(["eas.json"]);
+    }).pipe(Effect.ensuring(Effect.sync(dispose)), Effect.provide(NodeServices.layer));
+  });
+});
+
+describe("eas.json that another program writes at the same time", () => {
+  /** Has another program write `eas.json` right after each of our reads, up to `times`. */
+  const withOtherWriter = (dir: string, times: number) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const filePath = nodePath.join(dir, "eas.json");
+      let writes = 0;
+      return {
+        ...fs,
+        writeFile: (...args: Parameters<typeof fs.writeFile>) =>
+          Effect.suspend(() => {
+            if (writes < times) {
+              writes += 1;
+              const current = JSON.parse(readFileSync(filePath, "utf8")) as object;
+              writeEas(dir, { ...current, submit: { production: { ios: { writes } } } });
+            }
+            return fs.writeFile(...args);
+          }),
+      };
+    });
+
+  it.effect.each([
+    ["writeEasJsonPatch", (dir: string) => writeEasJsonPatch(dir, { projectId: "proj_1" })],
+    ["ensureDefaultBuildProfiles", (dir: string) => ensureDefaultBuildProfiles(dir)],
+    [
+      "setSubmitProfileAscApiKeyId",
+      (dir: string) => setSubmitProfileAscApiKeyId(dir, "production", "KEY123"),
+    ],
+  ] as const)("%s keeps both changes", ([, change]) => {
+    const { dir, dispose } = makeDir();
+    writeEas(dir, { custom: "kept" });
+    return Effect.gen(function* () {
+      const fs = yield* withOtherWriter(dir, 1);
+      const write: Effect.Effect<unknown, ProjectNotLinkedError, FileSystem.FileSystem> =
+        change(dir);
+      yield* write.pipe(Effect.provideService(FileSystem.FileSystem, fs));
+      const written = yield* readEasJsonRaw(dir);
+      expect(written).toMatchObject({
+        custom: "kept",
+        submit: { production: { ios: { writes: 1 } } },
+      });
+      // What this command itself added.
+      expect(JSON.stringify(written)).toMatch(/proj_1|development|KEY123/u);
+      expect(readdirSync(dir)).toStrictEqual(["eas.json"]);
+    }).pipe(Effect.ensuring(Effect.sync(dispose)), Effect.provide(NodeServices.layer));
+  });
+
+  it.effect("gives up without a change when the other one never stops", () => {
+    const { dir, dispose } = makeDir();
+    writeEas(dir, { custom: "kept" });
+    return Effect.gen(function* () {
+      const fs = yield* withOtherWriter(dir, Infinity);
+      const error = yield* writeEasJsonPatch(dir, { projectId: "proj_1" }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.flip,
+      );
+      expect(error).toBeInstanceOf(ProjectNotLinkedError);
+      expect(error.message).toContain("another program keeps writing it");
+      expect(yield* readEasJsonRaw(dir)).not.toHaveProperty("projectId");
+      expect(readdirSync(dir)).toStrictEqual(["eas.json"]);
+    }).pipe(Effect.ensuring(Effect.sync(dispose)), Effect.provide(NodeServices.layer));
+  });
+});
+
+describe("eas.json that cannot be rewritten faithfully", () => {
+  it.effect.each(UNFAITHFUL_CONTENTS)("writeEasJsonPatch refuses %s", ([, content]) => {
+    const { dir, dispose } = makeDir();
+    const filePath = nodePath.join(dir, "eas.json");
+    writeFileSync(filePath, content);
+    return Effect.gen(function* () {
+      const error = yield* Effect.flip(writeEasJsonPatch(dir, { projectId: "proj_2" }));
+      expect(error).toBeInstanceOf(ProjectNotLinkedError);
+      expect(error.message).toContain('{"projectId":"proj_2"}');
+      expect(readFileSync(filePath, "utf8")).toBe(content);
+    }).pipe(Effect.ensuring(Effect.sync(dispose)), Effect.provide(NodeServices.layer));
+  });
+
+  it.effect.each(UNFAITHFUL_CONTENTS)("ensureDefaultBuildProfiles refuses %s", ([, content]) => {
+    const { dir, dispose } = makeDir();
+    const filePath = nodePath.join(dir, "eas.json");
+    writeFileSync(filePath, content);
+    return Effect.gen(function* () {
+      const error = yield* Effect.flip(ensureDefaultBuildProfiles(dir));
+      expect(error).toBeInstanceOf(ProjectNotLinkedError);
+      expect(readFileSync(filePath, "utf8")).toBe(content);
+    }).pipe(Effect.ensuring(Effect.sync(dispose)), Effect.provide(NodeServices.layer));
+  });
+
+  it.effect.each(UNFAITHFUL_CONTENTS)("setSubmitProfileAscApiKeyId refuses %s", ([, content]) => {
+    const { dir, dispose } = makeDir();
+    const filePath = nodePath.join(dir, "eas.json");
+    writeFileSync(filePath, content);
+    return Effect.gen(function* () {
+      const error = yield* Effect.flip(setSubmitProfileAscApiKeyId(dir, "production", "key-1"));
+      expect(error).toBeInstanceOf(ProjectNotLinkedError);
+      expect(readFileSync(filePath, "utf8")).toBe(content);
+    }).pipe(Effect.ensuring(Effect.sync(dispose)), Effect.provide(NodeServices.layer));
+  });
+
+  it.effect("writeEasJsonPatch refuses an eas.json it cannot read", () => {
+    const { dir, dispose } = makeDir();
+    mkdirSync(nodePath.join(dir, "eas.json"));
+    return Effect.gen(function* () {
+      const error = yield* Effect.flip(writeEasJsonPatch(dir, { projectId: "proj_2" }));
+      expect(error).toBeInstanceOf(ProjectNotLinkedError);
+      expect(error.message).toContain("Failed to read eas.json");
+    }).pipe(Effect.ensuring(Effect.sync(dispose)), Effect.provide(NodeServices.layer));
+  });
+
+  it.effect("writeEasJsonPatch treats a blank file as empty", () => {
+    const { dir, dispose } = makeDir();
+    const filePath = nodePath.join(dir, "eas.json");
+    writeFileSync(filePath, " \n");
+    return Effect.gen(function* () {
+      yield* writeEasJsonPatch(dir, { projectId: "proj_2" });
+      expect(JSON.parse(readFileSync(filePath, "utf8"))).toStrictEqual({ projectId: "proj_2" });
+    }).pipe(Effect.ensuring(Effect.sync(dispose)), Effect.provide(NodeServices.layer));
+  });
+});
+
+describe(requireUsableEasJson, () => {
+  it.effect.each([
+    ["comments and a trailing comma", COMMENTED_EAS_JSON],
+    ["a blank file", " \n"],
+    ["no file", undefined],
+  ] as const)("accepts %s", ([, content]) => {
+    const { dir, dispose } = makeDir();
+    if (content !== undefined) {
+      writeFileSync(nodePath.join(dir, "eas.json"), content);
+    }
+    return requireUsableEasJson(dir).pipe(
+      Effect.ensuring(Effect.sync(dispose)),
+      Effect.provide(NodeServices.layer),
+    );
+  });
+
+  it.effect.each([
+    ["a syntax error", "{not json", "eas.json is not valid JSON"],
+    ["a non-object", "[1]", "eas.json must be a JSON object"],
+  ] as const)("refuses %s", ([, content, message]) => {
+    const { dir, dispose } = makeDir();
+    writeFileSync(nodePath.join(dir, "eas.json"), content);
+    return Effect.gen(function* () {
+      const error = yield* Effect.flip(requireUsableEasJson(dir));
+      expect(error).toBeInstanceOf(ProjectNotLinkedError);
+      expect(error.message).toContain(message);
     }).pipe(Effect.ensuring(Effect.sync(dispose)), Effect.provide(NodeServices.layer));
   });
 });
@@ -232,6 +448,9 @@ describe(setSubmitProfileAscAppId, () => {
         },
       });
       yield* setSubmitProfileAscAppId(dir, "production", "6700000001");
+      // The next run reads it back, although this file has no `build` section.
+      const profile = yield* readSubmitProfile(dir, "production");
+      expect(profile.ios?.ascAppId).toBe("6700000001");
       const raw = JSON.parse(readFileSync(nodePath.join(dir, "eas.json"), "utf8")) as {
         projectId?: string;
         submit?: {

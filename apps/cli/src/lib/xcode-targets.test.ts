@@ -303,6 +303,7 @@ describe(pickMainTarget, () => {
     targetName: "T",
     bundleId: "com.example.t",
     productType: "com.apple.product-type.app-extension",
+    isWatch: false,
     buildConfigurationUuids: [],
     ...overrides,
   });

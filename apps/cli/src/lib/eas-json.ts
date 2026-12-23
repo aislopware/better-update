@@ -1,12 +1,18 @@
 import { isRecord } from "@better-update/type-guards";
-import { FileSystem, Effect } from "effect";
+import { FileSystem, Effect, Result } from "effect";
+import { Json5 } from "effect/encoding";
+
+import type { PlatformError } from "effect/PlatformError";
 
 import { easJsonPath, readEasJson, resolveEasSubmitProfile } from "./eas-config";
 import { ProjectNotLinkedError } from "./exit-codes";
 import { formatCause } from "./format-error";
+import { writeProjectFile } from "./private-file";
+import { parseRewritableJson } from "./rewritable-json";
 
 import type { EasSubmitProfile } from "./eas-config";
 import type { BuildProfileError } from "./exit-codes";
+import type { FileChangedError } from "./private-file";
 
 /**
  * `eas.json` is better-update's single project config file — for every build
@@ -28,9 +34,14 @@ import type { BuildProfileError } from "./exit-codes";
  */
 export const BETTER_UPDATE_PROJECT_ID_ENV = "BETTER_UPDATE_PROJECT_ID";
 
+const parseEasJsonRaw = (content: string): Record<string, unknown> | undefined => {
+  const parsed = Result.getOrUndefined(Json5.parse(content));
+  return isRecord(parsed) ? parsed : undefined;
+};
+
 /**
- * Read `eas.json` as a raw record if present. Returns `undefined` when the
- * file is missing or holds invalid JSON — an unlinked project is a normal
+ * Read `eas.json` (JSON5, as EAS reads it) as a raw record if present. Returns
+ * `undefined` when the file is missing or does not parse — an unlinked project is a normal
  * state, not an error (profile readers surface parse errors separately).
  */
 export const readEasJsonRaw = (
@@ -41,39 +52,137 @@ export const readEasJsonRaw = (
     const content = yield* fs
       .readFileString(easJsonPath(projectRoot))
       .pipe(Effect.orElseSucceed(() => ""));
-    if (content.length === 0) {
-      return undefined;
-    }
-    return yield* Effect.try((): unknown => JSON.parse(content)).pipe(
-      Effect.map((parsed) => (isRecord(parsed) ? parsed : undefined)),
-      Effect.orElseSucceed(() => undefined),
+    return parseEasJsonRaw(content);
+  });
+
+/** The text of `eas.json`, blank when it is missing; any other read error fails. */
+const readEasJsonText = (
+  filePath: string,
+): Effect.Effect<string, ProjectNotLinkedError, FileSystem.FileSystem> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    return yield* fs.readFileString(filePath).pipe(
+      Effect.catch((error) =>
+        error.reason._tag === "NotFound"
+          ? Effect.succeed("")
+          : Effect.fail(
+              new ProjectNotLinkedError({
+                message: `Failed to read eas.json: ${formatCause(error)}`,
+              }),
+            ),
+      ),
     );
   });
 
 /**
- * Merge `patch` into the existing `eas.json` (creating it if absent) and write
- * it back, returning the absolute file path. Shallow merge: patched keys win,
- * all other keys are preserved verbatim.
+ * Fail when `eas.json` exists but holds no readable JSON5 object. For a command
+ * that ends in writing the file: it stops here, before it creates anything else.
  */
+export const requireUsableEasJson = (
+  projectRoot: string,
+): Effect.Effect<void, ProjectNotLinkedError, FileSystem.FileSystem> =>
+  Effect.gen(function* () {
+    const content = yield* readEasJsonText(easJsonPath(projectRoot));
+    if (content.trim().length === 0) {
+      return;
+    }
+    const parsed = yield* Effect.fromResult(Json5.parse(content)).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ProjectNotLinkedError({
+            message: `eas.json is not valid JSON: ${formatCause(cause)}. Fix it and run the command again; nothing was changed.`,
+          }),
+      ),
+    );
+    if (!isRecord(parsed)) {
+      yield* new ProjectNotLinkedError({
+        message:
+          "eas.json must be a JSON object at the top level. Fix it and run the command again; nothing was changed.",
+      });
+    }
+  });
+
+/**
+ * `content` of `eas.json` as an object to change, `{}` when it is blank. Fails when
+ * writing `JSON.stringify` output back would lose what the file holds: comments,
+ * JSON5 syntax, a number too large to be read exactly, or content that does not parse.
+ */
+const parseRewritableEasJson = (
+  content: string,
+  patch: Record<string, unknown>,
+): Effect.Effect<Record<string, unknown>, ProjectNotLinkedError> => {
+  if (content.trim().length === 0) {
+    return Effect.succeed({});
+  }
+  const parsed = parseRewritableJson(content);
+  return isRecord(parsed)
+    ? Effect.succeed(parsed)
+    : Effect.fail(
+        new ProjectNotLinkedError({
+          message: `eas.json was not changed: it has comments, JSON5 syntax, a number too large to be read exactly or a syntax error, and rewriting it would lose content. Set these top-level keys by hand: ${JSON.stringify(patch)}`,
+        }),
+      );
+};
+
+/** The system's own reason (`ENOSPC: no space left on device`), which the message leaves out. */
+const describeWriteError = (error: PlatformError): string => {
+  const { cause } = error.reason;
+  return cause instanceof Error ? `${error.message}: ${cause.message}` : error.message;
+};
+
+const writeFailed = (error: PlatformError) =>
+  new ProjectNotLinkedError({ message: `Failed to write eas.json: ${describeWriteError(error)}` });
+
+/** Write `value` as the whole `eas.json`; the old file stays when the write fails. */
+export const writeEasJson = (
+  filePath: string,
+  value: unknown,
+  expected?: string,
+): Effect.Effect<void, FileChangedError | ProjectNotLinkedError, FileSystem.FileSystem> =>
+  writeProjectFile(filePath, `${JSON.stringify(value, null, 2)}\n`, expected).pipe(
+    Effect.catchTag("PlatformError", (error) => Effect.fail(writeFailed(error))),
+  );
+
+/**
+ * Merge what `makePatch` returns into the existing `eas.json` (creating it if absent)
+ * and write it back, returning the absolute file path. Shallow merge: patched keys win,
+ * all other keys are preserved verbatim; `undefined` writes nothing. Fails, and writes
+ * nothing, when the file cannot be rewritten without losing content.
+ *
+ * `makePatch` gets what {@link readEasJsonRaw} returns, and gets it again when another
+ * process has written the file in the meantime, so that neither change is lost.
+ */
+const updateEasJson = (
+  projectRoot: string,
+  makePatch: (existing: Record<string, unknown> | undefined) => Record<string, unknown> | undefined,
+): Effect.Effect<string, ProjectNotLinkedError, FileSystem.FileSystem> =>
+  Effect.gen(function* () {
+    const filePath = easJsonPath(projectRoot);
+    const content = yield* readEasJsonText(filePath);
+    const patch = makePatch(parseEasJsonRaw(content));
+    if (patch !== undefined) {
+      const existing = yield* parseRewritableEasJson(content, patch);
+      yield* writeEasJson(filePath, { ...existing, ...patch }, content);
+    }
+    return filePath;
+  }).pipe(
+    Effect.retry({ while: (error) => error._tag === "FileChangedError", times: 4 }),
+    Effect.catchTag("FileChangedError", () =>
+      Effect.fail(
+        new ProjectNotLinkedError({
+          message:
+            "eas.json was not changed: another program keeps writing it. Run the command again when that is done.",
+        }),
+      ),
+    ),
+  );
+
+/** Set the top-level keys of `patch` in `eas.json`; all other keys stay as they are. */
 export const writeEasJsonPatch = (
   projectRoot: string,
   patch: Record<string, unknown>,
 ): Effect.Effect<string, ProjectNotLinkedError, FileSystem.FileSystem> =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const filePath = easJsonPath(projectRoot);
-    const existing = yield* readEasJsonRaw(projectRoot);
-    const merged = { ...existing, ...patch };
-    yield* fs.writeFileString(filePath, `${JSON.stringify(merged, null, 2)}\n`).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ProjectNotLinkedError({
-            message: `Failed to write eas.json: ${formatCause(cause)}`,
-          }),
-      ),
-    );
-    return filePath;
-  });
+  updateEasJson(projectRoot, () => patch);
 
 /**
  * Set `submit.<profileName>.ios.ascApiKeyId` in `eas.json`, preserving every
@@ -86,16 +195,11 @@ const setSubmitProfileIosField = (
   key: "ascApiKeyId" | "ascAppId",
   value: string,
 ): Effect.Effect<string, ProjectNotLinkedError, FileSystem.FileSystem> =>
-  Effect.gen(function* () {
-    const existing = (yield* readEasJsonRaw(projectRoot)) ?? {};
-    const submit = isRecord(existing["submit"]) ? existing["submit"] : {};
+  updateEasJson(projectRoot, (existing) => {
+    const submit = isRecord(existing?.["submit"]) ? existing["submit"] : {};
     const profile = isRecord(submit[profileName]) ? submit[profileName] : {};
     const ios = isRecord(profile["ios"]) ? profile["ios"] : {};
-    const nextSubmit = {
-      ...submit,
-      [profileName]: { ...profile, ios: { ...ios, [key]: value } },
-    };
-    return yield* writeEasJsonPatch(projectRoot, { submit: nextSubmit });
+    return { submit: { ...submit, [profileName]: { ...profile, ios: { ...ios, [key]: value } } } };
   });
 
 export const setSubmitProfileAscApiKeyId = (
@@ -170,25 +274,28 @@ export const ensureDefaultBuildProfiles = (
   projectRoot: string,
 ): Effect.Effect<ScaffoldEasJsonResult, ProjectNotLinkedError, FileSystem.FileSystem> =>
   Effect.gen(function* () {
-    const existing = yield* readEasJsonRaw(projectRoot);
-    if (existing === undefined) {
-      const filePath = yield* writeEasJsonPatch(projectRoot, DEFAULT_EAS_JSON);
-      return { path: filePath, action: "created", added: [...DEFAULT_PROFILE_NAMES] };
-    }
-    const existingBuild = isRecord(existing["build"]) ? existing["build"] : {};
-    const missing = DEFAULT_PROFILE_NAMES.filter((name) => !(name in existingBuild));
-    if (missing.length === 0) {
-      return { path: easJsonPath(projectRoot), action: "noop", added: [] };
-    }
-    const additions = Object.fromEntries(
-      missing.map((name) => [name, DEFAULT_BUILD_PROFILES[name]]),
-    );
-    const patch =
-      existing["cli"] === undefined
-        ? { cli: DEFAULT_EAS_JSON.cli, build: { ...existingBuild, ...additions } }
-        : { build: { ...existingBuild, ...additions } };
-    const filePath = yield* writeEasJsonPatch(projectRoot, patch);
-    return { path: filePath, action: "topped-up", added: missing };
+    // Set by the call that makes the patch, which a concurrent writer causes to be repeated.
+    let result: Omit<ScaffoldEasJsonResult, "path"> = { action: "noop", added: [] };
+    const path = yield* updateEasJson(projectRoot, (existing) => {
+      if (existing === undefined) {
+        result = { action: "created", added: [...DEFAULT_PROFILE_NAMES] };
+        return DEFAULT_EAS_JSON;
+      }
+      const build = isRecord(existing["build"]) ? existing["build"] : {};
+      const missing = DEFAULT_PROFILE_NAMES.filter((name) => !(name in build));
+      result = { action: missing.length === 0 ? "noop" : "topped-up", added: missing };
+      if (missing.length === 0) {
+        return undefined;
+      }
+      const additions = Object.fromEntries(
+        missing.map((name) => [name, DEFAULT_BUILD_PROFILES[name]]),
+      );
+      return {
+        ...(existing["cli"] === undefined ? { cli: DEFAULT_EAS_JSON.cli } : {}),
+        build: { ...build, ...additions },
+      };
+    });
+    return { path, ...result };
   });
 
 /**

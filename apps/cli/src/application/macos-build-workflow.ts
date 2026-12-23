@@ -33,11 +33,13 @@ import { prepareStagingProject } from "../lib/project-staging";
 import { ensureRepoClean } from "../lib/repo-clean";
 import { resolveProfileName } from "../lib/resolve-profile-name";
 import { sha256File } from "../lib/sha256";
+import { stagedEnvironment } from "../lib/staged-environment";
 import { readTauriUpdaterPubkey } from "../lib/tauri-config";
 import { printWarn } from "../lib/warning-style";
 import { apiClient } from "../services/api-client";
 import { CliRuntime } from "../services/cli-runtime";
 import { attachBuildCompanions, exportBuildOutputs } from "./build-companions";
+import { withoutRebuildAfterLogin } from "./build-not-uploaded";
 import { runBuildLifecycleHooks } from "./build-workflow";
 import { finishMacosBuild, resolveBuildNotaryAuth } from "./macos-build-finish";
 import { resolveDeveloperIdProfiles } from "./macos-provisioning";
@@ -81,13 +83,32 @@ const tauriConfigDirs = (
   return cwd === undefined ? [projectRoot] : [path.join(projectRoot, cwd), projectRoot];
 };
 
-/** What to run once Apple finishes a submission that outlived the wait. */
-const resumeHint = (finished: FinishedMacosBuild, exportedPath: string | undefined) =>
-  finished.notarization.status === "pending" && finished.notarization.submissionId !== undefined
-    ? printWarn(
-        `Apple is still processing the notarization. The uploaded ${finished.format} opens once it is accepted, but carries no stapled ticket for offline first launch. To staple a local copy:\n  better-update macos notarize "${exportedPath ?? "<path>"}" --submission-id ${finished.notarization.submissionId}`,
-      )
-    : Effect.void;
+/**
+ * What to run once Apple finishes a submission that outlived the wait, or
+ * undefined for a build that is not pending. A dmg or pkg takes the ticket
+ * itself; an archive cannot, so there it goes on the app inside.
+ */
+export const pendingNotarizationHint = (
+  finished: Pick<FinishedMacosBuild, "format" | "appInfo" | "notarization">,
+  exportedPath: string | undefined,
+): string | undefined => {
+  const { format, notarization } = finished;
+  if (notarization.status !== "pending" || notarization.submissionId === undefined) {
+    return undefined;
+  }
+  const isArchive = format === "zip" || format === "tar.gz";
+  const target = isArchive ? `${finished.appInfo.name}.app` : (exportedPath ?? "<path>");
+  const notarize = `better-update macos notarize "${target}" --submission-id ${notarization.submissionId}`;
+  const intro = `Apple is still processing the notarization. The uploaded ${format} opens once it is accepted, but carries no stapled ticket for offline first launch.`;
+  return isArchive
+    ? `${intro} A .${format} cannot carry one either: unpack it and staple the app inside.\n  ${notarize}\nPack the app again only to hand that copy out: its bytes differ, so it needs its own upload and updater signature.`
+    : `${intro} To staple a local copy:\n  ${notarize}`;
+};
+
+const printPendingHint = (finished: FinishedMacosBuild, exportedPath: string | undefined) => {
+  const hint = pendingNotarizationHint(finished, exportedPath);
+  return hint === undefined ? Effect.void : printWarn(hint);
+};
 
 /** Signing identities and notary credentials, settled before any compiling. */
 const acquireMacosCredentials = (
@@ -98,14 +119,14 @@ const acquireMacosCredentials = (
   Effect.gen(function* () {
     const application = yield* acquireDeveloperIdIdentity(api, {
       kind: "DEVELOPER_ID_APPLICATION",
-      certificateId: undefined,
+      certificateId: macos.certificateId,
       workDir,
     });
     const installer =
       macos.artifact === "pkg"
         ? yield* acquireDeveloperIdIdentity(api, {
             kind: "DEVELOPER_ID_INSTALLER",
-            certificateId: undefined,
+            certificateId: macos.installerCertificateId,
             workDir,
           })
         : undefined;
@@ -193,6 +214,12 @@ export const runMacosBuildWorkflow = (options: RunMacosBuildWorkflowOptions) =>
         `Building macos ${macos.artifact} for profile "${profile.name}" (Developer ID, ${strategy})`,
       );
 
+      // `builds upload` takes no macOS app.
+      const finishedBuild = {
+        platform: "macos",
+        profileName: profile.name,
+        uploadable: false,
+      } as const;
       const outcome = yield* Effect.result(
         Effect.gen(function* () {
           const product = yield* runMacosBuild({
@@ -224,7 +251,7 @@ export const runMacosBuildWorkflow = (options: RunMacosBuildWorkflowOptions) =>
             application,
             installer,
             notaryAuth,
-          });
+          }).pipe(withoutRebuildAfterLogin({ ...finishedBuild, exported: [] }));
           return { product, finished };
         }),
       );
@@ -233,7 +260,7 @@ export const runMacosBuildWorkflow = (options: RunMacosBuildWorkflowOptions) =>
         succeeded: Result.isSuccess(outcome),
         projectRoot: staging.projectRoot,
         packageManager: staging.packageManager,
-        env: yield* runtime.commandEnvironment({
+        env: yield* stagedEnvironment({
           ...buildEnv,
           BETTER_UPDATE_BUILD_STATUS: lifecycleStatus,
           EAS_BUILD_STATUS: lifecycleStatus,
@@ -271,7 +298,7 @@ export const runMacosBuildWorkflow = (options: RunMacosBuildWorkflowOptions) =>
           ...summary,
           ["Upload", "skipped (--no-upload)"],
         ]);
-        yield* resumeHint(finished, exportedArtifactPath);
+        yield* printPendingHint(finished, exportedArtifactPath);
         return;
       }
 
@@ -309,7 +336,12 @@ export const runMacosBuildWorkflow = (options: RunMacosBuildWorkflowOptions) =>
           buildNumber: finished.appInfo.buildNumber ?? macos.metaOverride?.buildNumber,
           message: options.message,
         }),
-      });
+      }).pipe(
+        withoutRebuildAfterLogin({
+          ...finishedBuild,
+          exported: [exportedArtifactPath],
+        }),
+      );
       const companions = yield* attachBuildCompanions(api, { buildId: result.id, build });
 
       yield* printHuman("");
@@ -325,6 +357,6 @@ export const runMacosBuildWorkflow = (options: RunMacosBuildWorkflowOptions) =>
           companions.debugArtifacts.length === 0 ? "none" : companions.debugArtifacts.join(", "),
         ],
       ]);
-      yield* resumeHint(finished, exportedArtifactPath);
+      yield* printPendingHint(finished, exportedArtifactPath);
     }),
   );

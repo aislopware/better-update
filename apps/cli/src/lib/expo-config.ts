@@ -2,12 +2,13 @@ import nodePath from "node:path";
 import process from "node:process";
 
 import { CODE_SIGNING_ALG } from "@better-update/expo-codesign";
-import { asRecord, asVersionSlot, compact } from "@better-update/type-guards";
+import { asRecord, asVersionSlot } from "@better-update/type-guards";
 import { FileSystem, Effect, Option } from "effect";
 
 import { BETTER_UPDATE_PROJECT_ID_ENV } from "./eas-json";
 import { BuildProfileError, ProjectNotLinkedError, UpdatePublishError } from "./exit-codes";
 import { formatCause } from "./format-error";
+import { evictModulesLoadedSince, loadedModules } from "./module-cache";
 import { installStripTypeScriptTypes } from "./strip-typescript-types-shim";
 
 import type { AppMeta, Platform, RawRuntimeVersion } from "./build-profile";
@@ -84,7 +85,7 @@ interface ExpoConfigModule {
   readonly getConfigFilePaths: (projectRoot: string) => ConfigFilePaths;
 }
 
-const loadExpoConfigModule = (): ExpoConfigModule => {
+export const loadExpoConfigModule = (): ExpoConfigModule => {
   // The entrypoint installs this before anything else loads; repeating it here
   // (idempotent) covers direct consumers such as unit tests under Bun.
   installStripTypeScriptTypes();
@@ -117,21 +118,9 @@ export const PROJECT_NOT_LINKED_MESSAGE =
   `${BETTER_UPDATE_PROJECT_ID_ENV} environment variable, add a top-level "projectId" to eas.json, ` +
   "or set extra.betterUpdate.projectId in your Expo config.";
 
-// `@expo/config` resolves dynamic configs via Node's `require`, which caches the
-// Evaluated module by absolute path. For static-form `module.exports = {...}`
-// Files, top-level `process.env` reads are captured at first load and frozen,
-// So a subsequent `readExpoConfig` call with a different env overlay would
-// Silently return the stale cached object. Evicting the cached entry forces
-// Re-evaluation on every call so env overlays always take effect.
-const clearDynamicConfigCache = (projectRoot: string): void => {
-  const { dynamicConfigPath } = loadExpoConfigModule().getConfigFilePaths(projectRoot);
-  if (dynamicConfigPath) {
-    // eslint-disable-next-line typescript/no-dynamic-delete -- evict @expo/config-cached module so each readExpoConfig sees fresh process.env
-    delete require.cache[dynamicConfigPath];
-  }
-};
-
-const applyEnvOverlay = (envVars: Record<string, string>): Record<string, string | undefined> => {
+export const applyEnvOverlay = (
+  envVars: Record<string, string>,
+): Record<string, string | undefined> => {
   const previous: Record<string, string | undefined> = {};
   for (const [key, value] of Object.entries(envVars)) {
     previous[key] = process.env[key];
@@ -140,7 +129,7 @@ const applyEnvOverlay = (envVars: Record<string, string>): Record<string, string
   return previous;
 };
 
-const restoreEnv = (previous: Record<string, string | undefined>): void => {
+export const restoreEnv = (previous: Record<string, string | undefined>): void => {
   for (const [key, value] of Object.entries(previous)) {
     if (value === undefined) {
       // eslint-disable-next-line typescript/no-dynamic-delete -- restoring snapshot of arbitrary process.env keys captured at overlay time
@@ -167,8 +156,8 @@ export const readExpoConfig = (
 ): Effect.Effect<ExpoConfig, ProjectNotLinkedError> =>
   Effect.acquireUseRelease(
     Effect.sync(() => {
-      clearDynamicConfigCache(projectRoot);
-      return applyEnvOverlay(envVars);
+      const loaded = loadedModules();
+      return { loaded, previousEnv: applyEnvOverlay(envVars) };
     }),
     () =>
       Effect.try({
@@ -179,9 +168,10 @@ export const readExpoConfig = (
             message: `Failed to load Expo config from ${projectRoot}: ${formatCause(cause)}`,
           }),
       }),
-    (previous) =>
+    ({ loaded, previousEnv }) =>
       Effect.sync(() => {
-        restoreEnv(previous);
+        restoreEnv(previousEnv);
+        evictModulesLoadedSince(loaded);
       }),
   );
 
@@ -230,7 +220,8 @@ export interface CodeSigningConfig {
  * `updates.codeSigningCertificate` is a relative path to the PEM certificate;
  * `updates.codeSigningMetadata.keyid` defaults to `main` (Expo CLI writes `main`;
  * the device default is `root`) and `alg` defaults to {@link CODE_SIGNING_ALG}.
- * Any non-`rsa-v1_5-sha256` alg is REJECTED here — ECDSA is gated off the wire.
+ * Any non-`rsa-v1_5-sha256` alg is REJECTED here — ECDSA is gated off the wire —
+ * and so is a `keyid` that the signature header (RFC 8941) cannot carry.
  *
  * Returns `undefined` when no `codeSigningCertificate` is configured (the project
  * is not set up for code signing).
@@ -251,94 +242,12 @@ export const extractCodeSigningConfig = (
         message: `Unsupported code-signing alg "${alg}" in updates.codeSigningMetadata; only ${CODE_SIGNING_ALG} is supported.`,
       });
     }
+    if (!/^[ -~]*$/u.test(keyid)) {
+      return yield* new UpdatePublishError({
+        message: `updates.codeSigningMetadata.keyid ${JSON.stringify(keyid)} cannot be sent in the signature header; use printable ASCII characters only.`,
+      });
+    }
     return { certificatePath, keyid, alg };
-  });
-
-export interface WriteProjectIdResult {
-  readonly type: "success" | "warn";
-  readonly configPath: string | null;
-  readonly message?: string;
-}
-
-const buildManualPasteHint = (id: string, message?: string): string => {
-  const reason = message ? ` (${message})` : "";
-  return [
-    `Cannot write projectId to a dynamic Expo config${reason}.`,
-    "Add this to your config manually:",
-    "",
-    `  extra: { betterUpdate: { projectId: "${id}" } }`,
-  ].join("\n");
-};
-
-export const writeProjectId = (
-  projectRoot: string,
-  id: string,
-): Effect.Effect<WriteProjectIdResult, ProjectNotLinkedError> =>
-  Effect.gen(function* () {
-    const result = yield* Effect.tryPromise({
-      try: async () =>
-        loadExpoConfigModule().modifyConfigAsync(
-          projectRoot,
-          { extra: { betterUpdate: { projectId: id } } },
-          { skipSDKVersionRequirement: true },
-        ),
-      catch: (cause) =>
-        new ProjectNotLinkedError({
-          message: `Failed to write projectId to Expo config: ${formatCause(cause)}`,
-        }),
-    });
-
-    // `modifyConfigAsync` returns 'warn' with config: null when only a dynamic
-    // Config exists (it can't write to .js/.ts) and 'fail' for hard errors.
-    // Both indicate the projectId did NOT get persisted — surface a manual-paste hint.
-    if (result.type === "fail" || (result.type === "warn" && result.config === null)) {
-      return yield* new ProjectNotLinkedError({
-        message: buildManualPasteHint(id, result.message),
-      });
-    }
-
-    const paths = yield* getConfigFilePaths(projectRoot);
-    return {
-      type: result.type,
-      configPath: paths.staticConfigPath,
-      ...compact({ message: result.message }),
-    } satisfies WriteProjectIdResult;
-  });
-
-export interface WriteExpoConfigPatchResult {
-  readonly type: "success" | "warn";
-  readonly configPath: string | null;
-  readonly message?: string;
-}
-
-export const writeExpoConfigPatch = (
-  projectRoot: string,
-  patch: Record<string, unknown>,
-): Effect.Effect<WriteExpoConfigPatchResult, ProjectNotLinkedError> =>
-  Effect.gen(function* () {
-    const result = yield* Effect.tryPromise({
-      try: async () =>
-        loadExpoConfigModule().modifyConfigAsync(projectRoot, patch, {
-          skipSDKVersionRequirement: true,
-        }),
-      catch: (cause) =>
-        new ProjectNotLinkedError({
-          message: `Failed to write Expo config: ${formatCause(cause)}`,
-        }),
-    });
-
-    if (result.type === "fail") {
-      return yield* new ProjectNotLinkedError({
-        message: result.message ?? "Failed to write Expo config.",
-      });
-    }
-
-    const paths = yield* getConfigFilePaths(projectRoot);
-    return {
-      type: result.type,
-      configPath: result.config === null ? null : paths.staticConfigPath,
-      ...compact({ message: result.message }),
-    } satisfies WriteExpoConfigPatchResult;
   });
 
 const asString = (value: unknown): string | undefined =>

@@ -32,13 +32,18 @@ export interface DistributeMacosAppOptions {
   readonly workDir: string;
   /** CFBundleIdentifier — the DMG's signing identifier derives from it. */
   readonly bundleId: string;
-  /** Signs the DMG (and already signed the app). */
-  readonly application: DeveloperIdIdentity;
+  /** Signs the DMG; required for `dmg` only (the app is signed already). */
+  readonly application: DeveloperIdIdentity | undefined;
   /** Required for `pkg`. */
   readonly installer: DeveloperIdIdentity | undefined;
   /** `undefined` skips notarization (the artifact is signed only). */
   readonly notarize:
-    | { readonly auth: MacosNotaryAuth; readonly timeout: string | undefined }
+    | {
+        readonly auth: MacosNotaryAuth;
+        readonly timeout: string | undefined;
+        /** See `NotarizeMacosOptions.pendingWhenUnreachable`. */
+        readonly pendingWhenUnreachable?: boolean;
+      }
     | undefined;
 }
 
@@ -59,11 +64,17 @@ const notarize = (
     wait: true,
     staple: true,
     timeout: settings.timeout,
+    pendingWhenUnreachable: settings.pendingWhenUnreachable,
   });
 
 const packageContainer = (options: DistributeMacosAppOptions) =>
   Effect.gen(function* () {
     if (options.format === "dmg") {
+      if (options.application === undefined) {
+        return yield* new CodesignError({
+          message: "A .dmg needs a Developer ID Application certificate to sign it.",
+        });
+      }
       yield* printHuman(`Creating ${path.basename(options.outputPath)}...`);
       yield* createSignedDmg({
         appPath: options.appPath,
@@ -74,7 +85,7 @@ const packageContainer = (options: DistributeMacosAppOptions) =>
         keychainPath: options.application.keychainPath,
         identifier: `${options.bundleId}.dmg`,
       });
-      return;
+      return undefined;
     }
     if (options.installer === undefined) {
       return yield* new CodesignError({
@@ -88,6 +99,7 @@ const packageContainer = (options: DistributeMacosAppOptions) =>
       installerIdentity: options.installer.hash,
       keychainPath: options.installer.keychainPath,
     });
+    return undefined;
   });
 
 export const distributeMacosApp = (api: ApiClient, options: DistributeMacosAppOptions) =>

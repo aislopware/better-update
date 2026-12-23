@@ -15,7 +15,7 @@ import { runTool } from "./exec-tool";
 import { collectNestedCode, readBundleInfo } from "./macos-code-discovery";
 import { parsePlistXml } from "./plist";
 
-import type { NestedCodeItem } from "./macos-code-discovery";
+import type { BundleInfo, NestedCodeItem } from "./macos-code-discovery";
 import type { PlistObject } from "./plist";
 
 // ── signature ─────────────────────────────────────────────────────
@@ -173,15 +173,15 @@ const exists = (filePath: string) =>
     }
   });
 
-const toTarget = (item: NestedCodeItem): AuditTarget => {
+const toTarget = (
+  item: NestedCodeItem,
+  bundleInfos: ReadonlyMap<string, BundleInfo>,
+): AuditTarget => {
   const isLibraryBundle = item.kind === "bundle" && item.path.toLowerCase().endsWith(".framework");
   return {
     path: item.path,
     needsRuntime: item.kind === "executable" || (item.kind === "bundle" && !isLibraryBundle),
-    profilePath:
-      item.kind === "bundle" && !isLibraryBundle
-        ? path.join(item.path, "Contents", "embedded.provisionprofile")
-        : undefined,
+    profilePath: isLibraryBundle ? undefined : bundleInfos.get(item.path)?.profilePath,
   };
 };
 
@@ -242,17 +242,20 @@ export const auditDeveloperIdApp = (
   Effect.gen(function* () {
     const nested = yield* collectNestedCode(appPath);
     const bundles = nested.filter((item) => item.kind === "bundle");
+    const bundleInfos = new Map(
+      yield* Effect.forEach([appPath, ...bundles.map((item) => item.path)], (bundlePath) =>
+        readBundleInfo(bundlePath).pipe(Effect.map((info) => [bundlePath, info] as const)),
+      ),
+    );
     const mainExecutables = new Set(
-      (yield* Effect.forEach([appPath, ...bundles.map((item) => item.path)], (bundlePath) =>
-        readBundleInfo(bundlePath),
-      ))
+      [...bundleInfos.values()]
         .map((info) => info.mainExecutable)
         .filter((value): value is string => value !== undefined),
     );
-    const targets: readonly AuditTarget[] = [
-      toTarget({ path: appPath, kind: "bundle" }),
-      ...nested.filter((item) => !mainExecutables.has(item.path)).map(toTarget),
-    ];
+    const targets = [
+      { path: appPath, kind: "bundle" as const },
+      ...nested.filter((item) => !mainExecutables.has(item.path)),
+    ].map((item) => toTarget(item, bundleInfos));
     const relative = (target: string) => path.relative(path.dirname(appPath), target);
     const perTarget = yield* Effect.all(
       targets.map((target) =>
@@ -264,6 +267,8 @@ export const auditDeveloperIdApp = (
           ),
         ),
       ),
+      // Read-only codesign processes; an Electron app has dozens of items.
+      { concurrency: 8 },
     );
     return perTarget.flat();
   });

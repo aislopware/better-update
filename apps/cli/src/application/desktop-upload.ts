@@ -22,7 +22,8 @@ import { readBuildProfile } from "../lib/build-profile";
 import { readDesktopAppConfig } from "../lib/desktop-app-config";
 import { desktopFileTarget, inspectDesktopArtifact } from "../lib/desktop-artifact-inspect";
 import { easJsonPath } from "../lib/eas-config";
-import { BuildProfileError, InvalidArgumentError } from "../lib/exit-codes";
+import { BuildProfileError, InvalidArgumentError, PartialCompletionError } from "../lib/exit-codes";
+import { formatCause } from "../lib/format-error";
 import { readGitContext } from "../lib/git-context";
 import { printHuman, printTable } from "../lib/output";
 import { readProjectId } from "../lib/project-link";
@@ -30,6 +31,7 @@ import { sha256File } from "../lib/sha256";
 import { printWarn } from "../lib/warning-style";
 import { apiClient } from "../services/api-client";
 import { CliRuntime } from "../services/cli-runtime";
+import { uploadCommandLine } from "./build-not-uploaded";
 
 import type { BuildTarget } from "../commands/build/reserve-and-upload";
 import type { DesktopProfile } from "../lib/build-profile";
@@ -189,12 +191,44 @@ export interface UploadedDesktopBuild {
   readonly appVersion: string;
 }
 
+/**
+ * An upload that failed after others were stored. Partial, so that nothing runs
+ * the command again: the files already stored would become builds a second time.
+ */
+const afterStoredBuilds = (params: {
+  readonly failure: unknown;
+  readonly stored: readonly UploadedDesktopBuild[];
+  readonly artifactPaths: readonly string[];
+  readonly keptPaths: readonly string[];
+  readonly platform: DesktopUploadPlatform;
+  readonly profileName: string;
+}) => {
+  const { failure, stored } = params;
+  const missing = params.artifactPaths.slice(stored.length).map((file) => path.basename(file));
+  const kept = params.keptPaths.slice(stored.length);
+  const detail = [
+    `Already uploaded: ${stored.map((build) => `${path.basename(build.artifactPath)} (${build.id})`).join(", ")}.`,
+    `Not uploaded: ${missing.join(", ")}.`,
+    kept.length === 0
+      ? "The files are removed with the build directory. Building again stores the uploaded ones a second time, unless you delete those builds first with `better-update builds delete <id>`; `--output` keeps a copy of every file."
+      : `Upload only what is missing; the others would be stored twice: ${uploadCommandLine(params, kept)}`,
+  ].join("\n");
+  return new PartialCompletionError({
+    message: `${formatCause(failure)}\n${detail}`,
+    failure,
+    data: { uploaded: stored, notUploaded: missing },
+    detail,
+  });
+};
+
 /** Describe every file first — one bad file uploads none — then upload each as its own build. */
 export const uploadDesktopArtifacts = (
   api: ApiClient,
   params: {
     readonly platform: DesktopUploadPlatform;
     readonly artifactPaths: readonly string[];
+    /** Where each of them is after the command ends, in the same order; empty when they are gone. */
+    readonly keptPaths: readonly string[];
     readonly profile: DesktopProfile | undefined;
     readonly profileName: string;
     readonly configDirs: readonly string[];
@@ -218,7 +252,8 @@ export const uploadDesktopArtifacts = (
         }),
       ),
     );
-    const uploaded = yield* Effect.all(
+    const uploaded: UploadedDesktopBuild[] = [];
+    yield* Effect.all(
       described.map((artifact) =>
         Effect.gen(function* () {
           yield* printHuman(`Uploading ${path.basename(artifact.artifactPath)}...`);
@@ -243,8 +278,21 @@ export const uploadDesktopArtifacts = (
             architectures: artifact.metadata.architectures ?? [],
             appVersion: artifact.appVersion,
           };
-          return build;
+          uploaded.push(build);
         }),
+      ),
+    ).pipe(
+      Effect.mapError((failure) =>
+        uploaded.length === 0
+          ? failure
+          : afterStoredBuilds({
+              failure,
+              stored: uploaded,
+              artifactPaths: params.artifactPaths,
+              keptPaths: params.keptPaths,
+              platform: params.platform,
+              profileName: params.profileName,
+            }),
       ),
     );
     yield* printHuman("");
@@ -303,9 +351,11 @@ export const runDesktopUploadWorkflow = (options: {
       options.platform,
     );
     const git = yield* readGitContext(projectRoot);
+    const artifactPaths = options.artifactPaths.map((file) => path.resolve(projectRoot, file));
     return yield* uploadDesktopArtifacts(api, {
       platform: options.platform,
-      artifactPaths: options.artifactPaths.map((file) => path.resolve(projectRoot, file)),
+      artifactPaths,
+      keptPaths: artifactPaths,
       profile,
       profileName: options.profileName,
       configDirs:

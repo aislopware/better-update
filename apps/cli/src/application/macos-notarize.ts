@@ -10,7 +10,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { Effect } from "effect";
+import { Clock, Effect } from "effect";
 
 import { messageOf } from "../lib/apple-asc-connect";
 import { fetchAscCredentials } from "../lib/asc-credentials";
@@ -29,9 +29,11 @@ import {
   runStapler,
 } from "../lib/macos-notary";
 import { printHuman } from "../lib/output";
+import { printWarn } from "../lib/warning-style";
 import { pickOrCreateAscApiKey } from "./asc-key-resolve";
 import { APPLE_APP_SPECIFIC_PASSWORD_ENV } from "./submit-ios-altool";
 
+import type { ExecResult } from "../lib/exec-tool";
 import type { MacosArtifactKind, NotaryIssue } from "../lib/macos-notary";
 import type { ApiClient } from "../services/api-client";
 
@@ -150,7 +152,16 @@ export interface NotarizeMacosOptions {
   readonly timeout?: string | undefined;
   /** Resume an earlier submission instead of uploading again. */
   readonly submissionId?: string | undefined;
+  /**
+   * Settle for `In Progress` when Apple cannot be reached for the verdict,
+   * instead of failing: for a build, which would lose its signed artifact over
+   * a submission that is still being processed.
+   */
+  readonly pendingWhenUnreachable?: boolean | undefined;
 }
+
+/** Apple's status for a submission it notarized. */
+export const NOTARY_ACCEPTED = "Accepted";
 
 const requireArtifactKind = (artifactPath: string) => {
   const kind = classifyMacosArtifact(artifactPath);
@@ -282,6 +293,109 @@ const submitArtifact = (
     return id;
   });
 
+const UNIT_SECONDS = new Map([
+  ["s", 1],
+  ["m", 60],
+  ["h", 3600],
+]);
+
+/** Milliseconds in a notarytool `--timeout` value (`<n>[s|m|h]`, seconds without a unit). */
+const timeoutMillis = (timeout: string): number | undefined => {
+  const groups = /^(?<amount>\d+)(?<unit>[smh]?)$/u.exec(timeout.trim())?.groups;
+  return groups === undefined
+    ? undefined
+    : Number(groups["amount"]) * (UNIT_SECONDS.get(groups["unit"] || "s") ?? 1) * 1000;
+};
+
+/** Pauses before asking again after a dropped connection; one more attempt than entries. */
+const WAIT_RETRY_DELAYS = ["5 seconds", "30 seconds"] as const;
+
+/** Apple answered, and asking again changes nothing: a wrong submission id or credentials. */
+const isRefusal = (result: ExecResult): boolean =>
+  /HTTP status code: 4(?!08|29)\d{2}/u.test(notaryFailureDetail(result));
+
+const waitOnce = (submissionId: string, authArgs: readonly string[], timeout: string | undefined) =>
+  runNotarytool([
+    "wait",
+    submissionId,
+    ...authArgs,
+    "--output-format",
+    "json",
+    ...(timeout === undefined ? [] : ["--timeout", timeout]),
+  ]).pipe(Effect.map((result) => ({ result, timedOut: isNotaryTimeout(result) })));
+
+/**
+ * `notarytool wait`, repeated when it ends with neither a verdict nor its own
+ * timeout: the network dropped, or the laptop slept, during a wait that can
+ * take hours. Waiting changes nothing at Apple, so repeating it is safe. All
+ * attempts together stay within `timeout`.
+ */
+const waitForVerdict = (
+  submissionId: string,
+  authArgs: readonly string[],
+  timeout: string | undefined,
+) =>
+  Effect.gen(function* () {
+    const limit = timeout === undefined ? undefined : timeoutMillis(timeout);
+    const deadline = limit === undefined ? undefined : (yield* Clock.currentTimeMillis) + limit;
+    let waited = yield* waitOnce(submissionId, authArgs, timeout);
+    for (const delay of WAIT_RETRY_DELAYS) {
+      const { result, timedOut } = waited;
+      if (timedOut || parseNotaryResult(result).status !== undefined || isRefusal(result)) {
+        return waited;
+      }
+      yield* printHuman(
+        `Lost contact with the Apple notary service (${notaryFailureDetail(result)}). Asking again in ${delay}...`,
+      );
+      yield* Effect.sleep(delay);
+      const remaining =
+        deadline === undefined
+          ? undefined
+          : Math.ceil((deadline - (yield* Clock.currentTimeMillis)) / 1000);
+      if (remaining !== undefined && remaining <= 0) {
+        return { result, timedOut: true };
+      }
+      waited = yield* waitOnce(
+        submissionId,
+        authArgs,
+        remaining === undefined ? timeout : `${String(remaining)}s`,
+      );
+    }
+    return waited;
+  });
+
+/** How the wait ended short of a rejection, which fails with Apple's reasons. */
+const awaitAcceptance = (
+  options: NotarizeMacosOptions,
+  submissionId: string,
+  authArgs: readonly string[],
+) =>
+  Effect.gen(function* () {
+    const { result, timedOut } = yield* waitForVerdict(submissionId, authArgs, options.timeout);
+    if (timedOut) {
+      return "timed out" as const;
+    }
+    const { status } = parseNotaryResult(result);
+    if (status === NOTARY_ACCEPTED) {
+      return "accepted" as const;
+    }
+    if (status !== undefined) {
+      const detail = yield* describeRejection(submissionId, authArgs);
+      return yield* new NotarizationError({
+        message: `Notarization ${status.toLowerCase()} (submission ${submissionId}):\n${detail}`,
+      });
+    }
+    if (options.pendingWhenUnreachable !== true) {
+      return yield* new NotarizationError({
+        message: `notarytool wait failed (submission ${submissionId}): ${notaryFailureDetail(result)}`,
+      });
+    }
+    yield* printWarn(
+      `Could not get Apple's verdict on submission ${submissionId}: ${notaryFailureDetail(result)}`,
+    );
+    return "unreachable" as const;
+  });
+
 const runNotarization = (
   api: ApiClient,
   options: NotarizeMacosOptions,
@@ -308,29 +422,10 @@ const runNotarization = (
     yield* printHuman(
       "Waiting for Apple's verdict (usually minutes; a new certificate's first submissions can take hours)...",
     );
-    const waited = yield* runNotarytool([
-      "wait",
-      submissionId,
-      ...authArgs,
-      "--output-format",
-      "json",
-      ...(options.timeout === undefined ? [] : ["--timeout", options.timeout]),
-    ]);
-    if (isNotaryTimeout(waited)) {
+    const outcome = yield* awaitAcceptance(options, submissionId, authArgs);
+    if (outcome !== "accepted") {
       yield* printHuman(`Still processing at Apple. Resume with: ${resumeHint}`);
-      return inProgress(true);
-    }
-    const { status } = parseNotaryResult(waited);
-    if (status === undefined) {
-      return yield* new NotarizationError({
-        message: `notarytool wait failed (submission ${submissionId}): ${notaryFailureDetail(waited)}`,
-      });
-    }
-    if (status !== "Accepted") {
-      const detail = yield* describeRejection(submissionId, authArgs);
-      return yield* new NotarizationError({
-        message: `Notarization ${status.toLowerCase()} (submission ${submissionId}):\n${detail}`,
-      });
+      return inProgress(outcome === "timed out");
     }
     yield* printHuman("Notarization accepted.");
 
@@ -345,7 +440,7 @@ const runNotarization = (
     }
     return {
       submissionId,
-      status,
+      status: NOTARY_ACCEPTED,
       stapled: shouldStaple,
       timedOut: false,
       artifactPath: options.artifactPath,
