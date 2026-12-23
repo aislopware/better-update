@@ -9,7 +9,7 @@ import {
   normalizeReleaseType,
   openAscSession,
 } from "../../../application/app-store-connect";
-import { resolveBuildId, setVersion } from "../../../application/app-store-versions";
+import { setVersion } from "../../../application/app-store-versions";
 import { InvalidArgumentError } from "../../../lib/exit-codes";
 import { printHuman, printHumanKeyValue } from "../../../lib/output";
 import { optionalFlag } from "../../../lib/params";
@@ -25,7 +25,9 @@ export const versionSetCommand = Command.make(
       optionalFlag,
     ),
     "build-version": Flag.String("build-version").pipe(
-      Flag.withDescription("Attach the uploaded build with this CFBundleVersion (build number)"),
+      Flag.withDescription(
+        "Attach the build uploaded for this platform and version with this CFBundleVersion (build number)",
+      ),
       optionalFlag,
     ),
     version: Flag.String("version").pipe(
@@ -44,9 +46,9 @@ export const versionSetCommand = Command.make(
   Effect.fn(
     function* (args) {
       const releaseType = yield* normalizeReleaseType(args["release-type"]);
-      const hasBuild = args.build !== undefined || args["build-version"] !== undefined;
       if (
-        !hasBuild &&
+        args.build === undefined &&
+        args["build-version"] === undefined &&
         args.version === undefined &&
         releaseType === undefined &&
         args["earliest-release-date"] === undefined
@@ -58,15 +60,10 @@ export const versionSetCommand = Command.make(
       }
       const platform = yield* normalizePlatform(args.platform);
       const session = yield* openAscSession(args);
-      const buildId = hasBuild
-        ? yield* resolveBuildId(session.ctx, session.appId, {
-            buildId: args.build,
-            buildVersion: args["build-version"],
-          })
-        : undefined;
       const version = yield* setVersion(session.ctx, session.appId, platform, {
         ...compact({
-          buildId,
+          buildId: args.build,
+          buildVersion: args["build-version"],
           versionString: args.version,
           releaseType,
           earliestReleaseDate: args["earliest-release-date"],

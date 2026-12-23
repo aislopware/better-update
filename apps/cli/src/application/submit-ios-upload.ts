@@ -29,6 +29,11 @@ import {
 import { CliSubmitError, resolveLocalArchivePath } from "./submit-flow";
 import { uploadIpaViaAltool } from "./submit-ios-altool";
 
+import type {
+  AscBuildUploadError,
+  AscBuildUploadOutcome,
+  AscBuildUploadUnavailableError,
+} from "../lib/asc-build-upload";
 import type { AscCredentials } from "../lib/asc-credentials";
 import type { IpaVersionInfo } from "../lib/ipa-info";
 import type { ArchiveRef } from "./submit-flow";
@@ -116,11 +121,48 @@ interface IosSubmitInputs {
 }
 
 /**
+ * Run the Build Upload API upload, with `altool` in its place when the API is
+ * unavailable. A just-created app that ASC has not propagated yet refuses both,
+ * so the wait ({@link retryWhileAppNotReady}) covers the pair with one budget.
+ */
+export const uploadWithAltoolFallback = <UploadReq, AltoolReq>(params: {
+  readonly appId: string;
+  readonly budgetMillis: number;
+  readonly upload: Effect.Effect<
+    AscBuildUploadOutcome,
+    AscBuildUploadError | AscBuildUploadUnavailableError,
+    UploadReq
+  >;
+  readonly altool: Effect.Effect<void, CliSubmitError, AltoolReq>;
+}) =>
+  retryWhileAppNotReady(
+    params.upload.pipe(
+      Effect.catchTag("AscBuildUploadUnavailableError", (error) =>
+        printHuman(
+          `Build Upload API unavailable (${error.message}) — falling back to xcrun altool.`,
+        ).pipe(Effect.andThen(params.altool), Effect.as({ alreadyUploaded: false })),
+      ),
+    ),
+    { appId: params.appId, budgetMillis: params.budgetMillis },
+  ).pipe(
+    Effect.catchTag("AscBuildUploadError", (error) =>
+      Effect.fail(
+        new CliSubmitError({
+          code:
+            error.code === APP_NOT_READY_CODE
+              ? APP_NOT_READY_CODE
+              : "SUBMISSION_SERVICE_IOS_UPLOAD_FAILED",
+          message: error.message,
+        }),
+      ),
+    ),
+  );
+
+/**
  * Upload the `.ipa` through the native Build Upload API with progress. A
  * reserve-phase failure (endpoint unavailable / unauthorized, before any bytes
  * moved) transparently falls back to `altool`; a duplicate build is the same
- * benign skip the altool path reports; a just-created app that ASC has not
- * propagated yet is waited out ({@link retryWhileAppNotReady}).
+ * benign skip the altool path reports.
  */
 const uploadIpaViaAscApi = (params: {
   readonly auth: IosUploadAuth;
@@ -133,8 +175,10 @@ const uploadIpaViaAscApi = (params: {
   Effect.gen(function* () {
     yield* printHuman("Uploading the IPA via the App Store Connect Build Upload API...");
     const reporter = yield* makeUploadProgressReporter("Uploading to App Store Connect");
-    const outcome = yield* retryWhileAppNotReady(
-      uploadIpaViaBuildUploadApi({
+    const outcome = yield* uploadWithAltoolFallback({
+      appId: params.appId,
+      budgetMillis: appNotReadyBudgetMillis(process.env),
+      upload: uploadIpaViaBuildUploadApi({
         credentials: params.ascCredentials,
         appId: params.appId,
         ipaPath: params.ipaPath,
@@ -142,34 +186,12 @@ const uploadIpaViaAscApi = (params: {
         buildVersion: params.buildVersion,
         reporter,
       }),
-      { appId: params.appId, budgetMillis: appNotReadyBudgetMillis(process.env) },
-    ).pipe(
-      Effect.catchTag("AscBuildUploadUnavailableError", (error) =>
-        printHuman(
-          `Build Upload API unavailable (${error.message}) — falling back to xcrun altool.`,
-        ).pipe(
-          Effect.andThen(
-            uploadIpaViaAltool({
-              auth: params.auth,
-              ascCredentials: params.ascCredentials,
-              ipaPath: params.ipaPath,
-            }),
-          ),
-          Effect.as({ alreadyUploaded: false }),
-        ),
-      ),
-      Effect.catchTag("AscBuildUploadError", (error) =>
-        Effect.fail(
-          new CliSubmitError({
-            code:
-              error.code === APP_NOT_READY_CODE
-                ? APP_NOT_READY_CODE
-                : "SUBMISSION_SERVICE_IOS_UPLOAD_FAILED",
-            message: error.message,
-          }),
-        ),
-      ),
-    );
+      altool: uploadIpaViaAltool({
+        auth: params.auth,
+        ascCredentials: params.ascCredentials,
+        ipaPath: params.ipaPath,
+      }),
+    });
     if (outcome.alreadyUploaded) {
       yield* printHuman(
         `Build ${params.buildVersion} is already on App Store Connect — skipping upload.`,
@@ -321,6 +343,10 @@ const resolveIosUploadTarget = (params: {
     } satisfies IosUploadTarget;
   });
 
+/**
+ * Upload the IPA and configure TestFlight. A downloaded archive lives as long
+ * as this effect, so it is removed on success, failure and interruption.
+ */
 export const runIosSubmit = (inputs: IosSubmitInputs) =>
   Effect.gen(function* () {
     const wantsConfig = needsTestFlightConfig({
@@ -416,4 +442,4 @@ export const runIosSubmit = (inputs: IosSubmitInputs) =>
       metadataApplied: true,
       metadataError: null,
     } satisfies IosSubmitOutcome;
-  });
+  }).pipe(Effect.scoped);

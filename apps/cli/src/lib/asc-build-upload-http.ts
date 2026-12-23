@@ -1,4 +1,4 @@
-import { Duration, Effect } from "effect";
+import { Clock, Duration, Effect } from "effect";
 
 /**
  * HTTP half of the Build Upload API client: the authenticated JSON request and
@@ -17,12 +17,12 @@ import {
   explainBuildUploadFailure,
   isDeliveredFileState,
 } from "./asc-build-upload-parse";
+import { parseAscBody, sendAscRequest } from "./asc-rest";
 import { printHuman } from "./output";
 
 import type { FetchFn } from "./asc-build-upload-parse";
 import type { OutputMode } from "./output-mode";
 
-const ASC_API_BASE = "https://api.appstoreconnect.apple.com/v1";
 const FILE_POLL_INTERVAL_MS = 2000;
 const FILE_POLL_TIMEOUT_MS = 60_000;
 const BUILD_POLL_INTERVAL_MS = 5000;
@@ -47,31 +47,39 @@ export const requestJson = (params: {
 }): Effect.Effect<AscJsonResponse, AscBuildUploadError> =>
   Effect.tryPromise({
     try: async () => {
-      const jwt = await params.token.getToken();
-      const response = await params.fetchFn(`${ASC_API_BASE}${params.path}`, {
+      const response = await sendAscRequest({
+        jwt: await params.token.getToken(),
+        fetchFn: params.fetchFn,
         method: params.method,
-        headers: {
-          authorization: `Bearer ${jwt}`,
-          "content-type": "application/json",
-        },
-        ...(params.body === undefined ? {} : { body: JSON.stringify(params.body) }),
+        url: `/v1${params.path}`,
+        body: params.body,
       });
-      const text = await response.text();
-      const body: unknown = text.length > 0 ? JSON.parse(text) : {};
-      return { status: response.status, body };
+      return { status: response.status, body: parseAscBody(response.text) };
     },
     catch: (cause) =>
       new AscBuildUploadError({
         code: "ASC_BUILD_UPLOAD_REQUEST_FAILED",
         message: `${params.step} failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+        transient: true,
       }),
   });
+
+/**
+ * Start the clock when the poll runs, not when it is built: a caller may
+ * compose it behind an upload that takes far longer than the whole window.
+ */
+const withDeadline = <Success, Failure, Requirements>(
+  timeoutMillis: number,
+  poll: (deadline: number) => Effect.Effect<Success, Failure, Requirements>,
+): Effect.Effect<Success, Failure, Requirements> =>
+  Clock.currentTimeMillis.pipe(Effect.flatMap((now) => poll(now + timeoutMillis)));
 
 export const pollFileDelivery = (params: {
   readonly token: AppleUtils.Token;
   readonly fetchFn: FetchFn;
   readonly fileId: string;
-}) => pollFileDeliveryRound(params, Date.now() + FILE_POLL_TIMEOUT_MS, 0);
+}): Effect.Effect<void, AscBuildUploadError> =>
+  withDeadline(FILE_POLL_TIMEOUT_MS, (deadline) => pollFileDeliveryRound(params, deadline, 0));
 
 // One delivery-state probe, recursing until the file lands or the deadline
 // passes. v4 dropped `Effect.iterate`; self-recursion is the idiomatic
@@ -106,7 +114,7 @@ const pollFileDeliveryRound = (
       ),
     );
     if (polled._tag === "Failure") {
-      if (Date.now() > deadline) {
+      if ((yield* Clock.currentTimeMillis) > deadline) {
         return yield* new AscBuildUploadError({
           code: "ASC_BUILD_UPLOAD_DELIVERY_TIMEOUT",
           message: `Timed out waiting for App Store Connect to acknowledge the uploaded file (${polled.failure.message}).`,
@@ -125,7 +133,7 @@ const pollFileDeliveryRound = (
     if (isDeliveredFileState(deliveryState)) {
       return;
     }
-    if (Date.now() > deadline) {
+    if ((yield* Clock.currentTimeMillis) > deadline) {
       return yield* new AscBuildUploadError({
         code: "ASC_BUILD_UPLOAD_DELIVERY_TIMEOUT",
         message: "Timed out waiting for App Store Connect to acknowledge the uploaded file.",
@@ -145,7 +153,7 @@ export const pollBuildUploadState = (params: {
   readonly fetchFn: FetchFn;
   readonly buildUploadId: string;
 }): Effect.Effect<void, AscBuildUploadError, OutputMode> =>
-  pollBuildUploadStateRound(params, Date.now() + BUILD_POLL_TIMEOUT_MS, 0);
+  withDeadline(BUILD_POLL_TIMEOUT_MS, (deadline) => pollBuildUploadStateRound(params, deadline, 0));
 
 // One processing-state probe, recursing (rather than looping via v3's
 // `Effect.iterate`) until the build resolves or the fast-fail window closes.
@@ -177,7 +185,7 @@ const pollBuildUploadStateRound = (
         ),
       ),
     );
-    if (polled._tag === "Failure" && Date.now() <= deadline) {
+    if (polled._tag === "Failure" && (yield* Clock.currentTimeMillis) <= deadline) {
       return yield* pollBuildUploadStateRound(params, deadline, attempt + 1);
     }
     const uploadState =
@@ -191,7 +199,7 @@ const pollBuildUploadStateRound = (
     if (uploadState?.state === "COMPLETE") {
       return;
     }
-    if (Date.now() > deadline) {
+    if ((yield* Clock.currentTimeMillis) > deadline) {
       return yield* printHuman(
         "App Store Connect is still processing the build (this can take a while; failures are also emailed by Apple).",
       );

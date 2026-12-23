@@ -178,7 +178,10 @@ describe(listFeedback, () => {
         deviceModel: "iPhone14,2",
         fetchFn,
       });
-      expect(new URL(urls[0] ?? "").searchParams.get("filter[deviceModel]")).toBeNull();
+      const query = new URL(urls[0] ?? "").searchParams;
+      expect(query.get("filter[deviceModel]")).toBeNull();
+      // Full pages: rows are dropped after they arrive, so `limit` is no page size here.
+      expect(query.get("limit")).toBe("200");
       expect(items.map((item) => item.id)).toStrictEqual(["c1"]);
     }),
   );
@@ -277,6 +280,49 @@ describe(resolveFeedbackBuildId, () => {
       );
       expect(resolved).toBe("build-42");
       expect(new URL(urls[0] ?? "").searchParams.get("filter[version]")).toBe("42");
+    }),
+  );
+
+  it.effect("refuses to guess when several builds share the build number", () =>
+    Effect.gen(function* () {
+      const build = (id: string, versionId: string) => ({
+        id,
+        relationships: {
+          preReleaseVersion: { data: { type: "preReleaseVersions", id: versionId } },
+        },
+      });
+      const { urls, fetchFn } = scriptedFetch({
+        builds: {
+          data: [build("b2", "v2"), build("b1", "v1")],
+          included: [
+            {
+              type: "preReleaseVersions",
+              id: "v1",
+              attributes: { platform: "IOS", version: "1.0" },
+            },
+            {
+              type: "preReleaseVersions",
+              id: "v2",
+              attributes: { platform: "IOS", version: "1.1" },
+            },
+          ],
+        },
+      });
+      const error = yield* Effect.flip(
+        resolveFeedbackBuildId(
+          ctx,
+          "app-1",
+          { buildId: undefined, buildVersion: "42", platform: undefined },
+          fetchFn,
+        ),
+      );
+      expect(error.message).toBe(
+        "Build version 42 matches several builds, newest first: b2 (IOS 1.1), b1 (IOS 1.0). Pass --build <id> to pick one.",
+      );
+      const query = new URL(urls[0] ?? "").searchParams;
+      expect(query.get("sort")).toBe("-uploadedDate");
+      expect(query.get("include")).toBe("preReleaseVersion");
+      expect(Number(query.get("limit"))).toBeGreaterThan(1);
     }),
   );
 

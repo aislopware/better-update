@@ -5,13 +5,13 @@ import { Effect } from "effect";
  * App Store **review pipeline** operations on the headless ASC
  * (`@expo/apple-utils`) entity layer: submit the editable version for review,
  * report the app's review status, release an approved version, set the review
- * detail (contact + demo account), cancel an in-progress submission, and
- * developer-reject a version. Backs `app-store submit`/`status`/`release`/
- * `review-detail set`/`cancel`/`reject`.
+ * detail (contact + demo account), and cancel an in-progress submission. Backs
+ * `app-store submit`/`status`/`release`/`review-detail set`/`cancel`.
  */
 import type AppleUtils from "@expo/apple-utils";
 
 import { wrapConnect } from "../lib/apple-asc-connect";
+import { ascRelation, createAscResource, patchAscResource } from "../lib/asc-rest";
 import { AppStoreError } from "../lib/exit-codes";
 import { getApp, getEditableVersion } from "./app-store-versions";
 
@@ -76,17 +76,40 @@ export const appStoreStatus = (
 
 export interface SubmitResult {
   readonly submissionId: string;
-  readonly versionString: string;
+  /** Null when the submission in progress holds no App Store version. */
+  readonly versionString: string | null;
   readonly state: string;
   readonly alreadyInProgress: boolean;
 }
 
 /**
- * Submit the editable App Store version for review. Idempotent: an already
- * in-progress submission is reported rather than duplicated, and a submission
+ * Send a rejected submission back to App Review. Apple takes it only once the
+ * issues of its items are marked as resolved; an item an interrupted run already
+ * resolved is `READY_FOR_REVIEW`.
+ */
+const resubmit = (submission: AppleUtils.ReviewSubmission) =>
+  Effect.gen(function* () {
+    const items = yield* wrapConnect("apple-get-submission-items", async () =>
+      submission.getReviewSubmissionItemsAsync(),
+    );
+    const unresolved = items.filter(
+      ({ attributes: { state } }) => state !== "READY_FOR_REVIEW" && state !== "REMOVED",
+    );
+    yield* Effect.forEach(
+      unresolved,
+      (item) => wrapConnect("apple-resolve-submission-item", async () => item.resolveAsync()),
+      { discard: true },
+    );
+    yield* wrapConnect("apple-submit-for-review", async () => submission.submitForReviewAsync());
+  });
+
+/**
+ * Submit the editable App Store version for review. Idempotent: a submission that
+ * waits for or is in review is reported rather than duplicated, and a submission
  * that was created but not yet submitted (an interrupted prior run, which sits in
  * `READY_FOR_REVIEW` — outside the in-progress filter) is resumed rather than
- * re-created, since Apple permits only one open submission per app.
+ * re-created, since Apple permits only one open submission per app. A submission
+ * App Review rejected (`UNRESOLVED_ISSUES`) is resolved and submitted again.
  */
 export const submitForReview = (
   ctx: AppleUtils.RequestContext,
@@ -101,6 +124,20 @@ export const submitForReview = (
     const editVersion = yield* wrapConnect("apple-get-edit-version", async () =>
       app.getEditAppStoreVersionAsync({ platform }),
     );
+    if (inProgress !== null && inProgress.attributes.state !== "UNRESOLVED_ISSUES") {
+      // A version stops being editable once App Review has started on it.
+      const version =
+        editVersion ??
+        (yield* wrapConnect("apple-get-in-review-version", async () =>
+          app.getInReviewAppStoreVersionAsync({ platform }),
+        ));
+      return {
+        submissionId: inProgress.id,
+        versionString: version === null ? null : version.attributes.versionString,
+        state: inProgress.attributes.state,
+        alreadyInProgress: true,
+      } satisfies SubmitResult;
+    }
     if (editVersion === null) {
       return yield* new AppStoreError({
         message:
@@ -108,11 +145,12 @@ export const submitForReview = (
       });
     }
     if (inProgress !== null) {
+      yield* resubmit(inProgress);
       return {
         submissionId: inProgress.id,
         versionString: editVersion.attributes.versionString,
-        state: inProgress.attributes.state,
-        alreadyInProgress: true,
+        state: "WAITING_FOR_REVIEW",
+        alreadyInProgress: false,
       } satisfies SubmitResult;
     }
     // Resume a created-but-unsubmitted submission (READY_FOR_REVIEW) rather than
@@ -189,28 +227,9 @@ export interface ReviewDetailInput {
 }
 
 /**
- * Create the review detail, then patch `demoAccountRequired` separately —
- * `createReviewDetailAsync` does not accept it at create time.
- */
-const createReviewDetail = (version: AppleUtils.AppStoreVersion, attributes: ReviewDetailInput) =>
-  Effect.gen(function* () {
-    const { demoAccountRequired, ...rest } = attributes;
-    const created = yield* wrapConnect("apple-create-review-detail", async () =>
-      version.createReviewDetailAsync(rest),
-    );
-    if (demoAccountRequired === undefined) {
-      return created;
-    }
-    return yield* wrapConnect("apple-update-review-detail", async () =>
-      created.updateAsync({ demoAccountRequired }),
-    );
-  });
-
-/**
  * Set the App Review detail (contact + demo account) on the editable version,
- * creating it when absent. `createReviewDetailAsync` cannot take
- * `demoAccountRequired`, so a fresh detail is created then patched with it. The
- * demo password is never echoed.
+ * creating it when absent. Only the provided fields are written: apple-utils'
+ * `updateAsync` would clear the others. The demo password is never echoed.
  */
 export const setReviewDetail = (
   ctx: AppleUtils.RequestContext,
@@ -230,16 +249,32 @@ export const setReviewDetail = (
     const existing = yield* wrapConnect("apple-get-review-detail", async () =>
       version.getAppStoreReviewDetailAsync(),
     );
-    const detail =
-      existing === null
-        ? yield* createReviewDetail(version, attributes)
-        : yield* wrapConnect("apple-update-review-detail", async () =>
-            existing.updateAsync(attributes),
-          );
+    const fields = Object.keys(attributes);
+    if (existing === null) {
+      // A new detail with full credentials and no explicit flag requires the demo account.
+      const demoAccountRequired =
+        input.demoAccountRequired ??
+        (Boolean(input.demoAccountName) && Boolean(input.demoAccountPassword));
+      yield* createAscResource({
+        ctx,
+        step: "apple-create-review-detail",
+        type: "appStoreReviewDetails",
+        attributes: { ...attributes, demoAccountRequired },
+        relationships: { appStoreVersion: ascRelation("appStoreVersions", version.id) },
+      });
+      return { versionId: version.id, demoAccountRequired, fields };
+    }
+    yield* patchAscResource({
+      ctx,
+      step: "apple-update-review-detail",
+      type: "appStoreReviewDetails",
+      id: existing.id,
+      attributes,
+    });
     return {
       versionId: version.id,
-      demoAccountRequired: detail.attributes.demoAccountRequired,
-      fields: Object.keys(attributes),
+      demoAccountRequired: input.demoAccountRequired ?? existing.attributes.demoAccountRequired,
+      fields,
     };
   });
 
@@ -261,39 +296,4 @@ export const cancelReview = (
     }
     yield* wrapConnect("apple-cancel-submission", async () => submission.cancelSubmissionAsync());
     return { submissionId: submission.id, cancelled: true };
-  });
-
-/**
- * Developer-reject the version that is in review (or the editable one), pulling it
- * back from App Review. Gated on Apple's `canReject()` so it fails clearly when
- * the version is not in a rejectable state.
- */
-export const rejectVersion = (
-  ctx: AppleUtils.RequestContext,
-  appId: string,
-  platform: AppleUtils.Platform,
-) =>
-  Effect.gen(function* () {
-    const app = yield* getApp(ctx, appId);
-    const version = yield* wrapConnect("apple-resolve-rejectable-version", async () => {
-      const inReview = await app.getInReviewAppStoreVersionAsync({ platform });
-      if (inReview !== null) {
-        return inReview;
-      }
-      return app.getEditAppStoreVersionAsync({ platform });
-    });
-    if (version === null) {
-      return yield* new AppStoreError({ message: "No App Store version to reject." });
-    }
-    if (!version.canReject()) {
-      return yield* new AppStoreError({
-        message: `Version ${version.attributes.versionString} cannot be developer-rejected in its current state.`,
-      });
-    }
-    yield* wrapConnect("apple-reject-version", async () => version.rejectAsync());
-    return {
-      versionId: version.id,
-      versionString: version.attributes.versionString,
-      rejected: true,
-    };
   });

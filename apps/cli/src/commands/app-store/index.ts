@@ -10,7 +10,6 @@ import { appStoreConfigCommand } from "./config";
 import { appStoreInfoCommand } from "./info";
 import { appStorePricingCommand } from "./pricing";
 import { appStorePrivacyCommand } from "./privacy";
-import { appStoreRejectCommand } from "./reject";
 import { appStoreReleaseCommand } from "./release";
 import { appStoreReviewDetailCommand } from "./review-detail";
 import { appStoreRolloutCommand } from "./rollout";
@@ -21,7 +20,7 @@ import { appStoreVersionCommand } from "./version";
 
 export const appStoreCommand = Command.make("app-store").pipe(
   Command.withDescription(
-    "Drive the App Store release pipeline on App Store Connect (CI-safe, uses an ASC API key)",
+    "Drive the App Store release pipeline on App Store Connect with an ASC API key (CI-safe, except `privacy` and `apps create`)",
   ),
   Command.withSubcommands([
     appStoreVersionCommand,
@@ -29,7 +28,6 @@ export const appStoreCommand = Command.make("app-store").pipe(
     appStoreStatusCommand,
     appStoreCancelCommand,
     appStoreReleaseCommand,
-    appStoreRejectCommand,
     appStoreRolloutCommand,
     appStoreReviewDetailCommand,
     appStoreInfoCommand,

@@ -50,6 +50,12 @@ const asArrayBuffer = (bytes: Uint8Array): ArrayBuffer => {
   return buffer;
 };
 
+/** `bytes` as a view `fetch` accepts, sharing its memory: an .aab can be hundreds of MB. */
+const asFetchBody = (bytes: Uint8Array): Uint8Array<ArrayBuffer> =>
+  bytes.buffer instanceof ArrayBuffer
+    ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    : new Uint8Array(bytes);
+
 const importPrivateKey = (pem: string) =>
   Effect.tryPromise({
     try: async () => {
@@ -285,7 +291,7 @@ const performBundleUpload = (params: {
           ...authHeaders(params.accessToken),
           "Content-Type": "application/octet-stream",
         },
-        body: new Uint8Array(params.aabBytes),
+        body: asFetchBody(params.aabBytes),
       });
       const text = await response.text();
       return { ok: response.ok, status: response.status, text };

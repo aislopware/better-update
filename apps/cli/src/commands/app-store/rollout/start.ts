@@ -29,4 +29,8 @@ export const rolloutStartCommand = Command.make(
     },
     runCommand({ json: "value" }),
   ),
-).pipe(Command.withDescription("Start a phased (7-day staged) release for the rollout version"));
+).pipe(
+  Command.withDescription(
+    "Start a phased (7-day staged) release for the version that goes out next",
+  ),
+);

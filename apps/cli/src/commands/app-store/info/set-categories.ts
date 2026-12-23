@@ -93,6 +93,6 @@ export const infoSetCategoriesCommand = Command.make(
   ),
 ).pipe(
   Command.withDescription(
-    "Set the App Store primary/secondary categories (ids from `app-store categories list`)",
+    "Set the App Store primary/secondary categories (ids from `app-store categories list`). A category you do not pass keeps its value.",
   ),
 );

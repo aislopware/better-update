@@ -17,7 +17,7 @@ export const territoriesListCommand = Command.make(
       const territories = yield* listAllTerritories(session.ctx);
       yield* printHumanList(
         ["Territory", "Currency"],
-        territories.map((territory) => [territory.id, territory.currency]),
+        territories.map((territory) => [territory.id, territory.currency ?? "—"]),
         "No territories returned.",
       );
       return { count: territories.length, items: territories };

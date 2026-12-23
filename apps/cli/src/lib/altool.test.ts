@@ -1,4 +1,17 @@
-import { extractAltoolErrors, isDuplicateBuildUpload } from "./altool";
+import { it } from "@effect/vitest";
+import { Effect } from "effect";
+
+import { extractAltoolErrors, isDuplicateBuildUpload, runAltool } from "./altool";
+
+describe(runAltool, () => {
+  it.effect("returns a result naming xcrun on a machine without it", () =>
+    Effect.gen(function* () {
+      const result = yield* runAltool(["--upload-app"], { PATH: "/var/empty" });
+      expect(result.exitCode).toBe(127);
+      expect(result.stderr).toContain("xcrun");
+    }),
+  );
+});
 
 describe(extractAltoolErrors, () => {
   it("pulls product-error messages from an altool xml plist, unescaping entities", () => {

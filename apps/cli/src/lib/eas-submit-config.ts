@@ -3,7 +3,6 @@ import { Effect } from "effect";
 
 import {
   asBooleanValue,
-  asNumberValue,
   asStringValue,
   resolveExtendsChain,
   shallowMerge,
@@ -11,7 +10,9 @@ import {
 } from "./eas-profile-extends";
 import { BuildProfileError } from "./exit-codes";
 
-export type EasAndroidSubmitReleaseStatus = "completed" | "draft" | "halted" | "inProgress";
+const ANDROID_RELEASE_STATUSES = ["completed", "draft", "halted", "inProgress"] as const;
+
+export type EasAndroidSubmitReleaseStatus = (typeof ANDROID_RELEASE_STATUSES)[number];
 
 export interface EasIosSubmitProfile {
   readonly appleId?: string;
@@ -39,10 +40,20 @@ export interface EasAndroidSubmitProfile {
   readonly applicationId?: string;
 }
 
+/**
+ * The `android` section as eas.json spells it. The two values that decide who
+ * receives the release are unchecked here: {@link resolveAndroidSubmitProfile}
+ * turns the section into an {@link EasAndroidSubmitProfile} or fails.
+ */
+export type EasAndroidSubmitSection = Omit<EasAndroidSubmitProfile, "releaseStatus" | "rollout"> & {
+  readonly releaseStatus?: unknown;
+  readonly rollout?: unknown;
+};
+
 export interface EasSubmitProfile {
   readonly extends?: string;
   readonly ios?: EasIosSubmitProfile;
-  readonly android?: EasAndroidSubmitProfile;
+  readonly android?: EasAndroidSubmitSection;
 }
 
 const MAX_SUBMIT_EXTENDS_DEPTH = 10;
@@ -53,13 +64,6 @@ const asStringArray = (raw: unknown): readonly string[] | undefined => {
   }
   const items = raw.filter((item): item is string => typeof item === "string");
   return items.length === 0 ? undefined : items;
-};
-
-const asAndroidReleaseStatus = (raw: unknown): EasAndroidSubmitReleaseStatus | undefined => {
-  const value = asStringValue(raw);
-  return value === "completed" || value === "draft" || value === "halted" || value === "inProgress"
-    ? value
-    : undefined;
 };
 
 const parseIosSubmitProfile = (raw: unknown): EasIosSubmitProfile | undefined => {
@@ -97,7 +101,7 @@ const parseIosSubmitProfile = (raw: unknown): EasIosSubmitProfile | undefined =>
   });
 };
 
-const parseAndroidSubmitProfile = (raw: unknown): EasAndroidSubmitProfile | undefined => {
+const parseAndroidSubmitProfile = (raw: unknown): EasAndroidSubmitSection | undefined => {
   const record = asRecord(raw);
   if (!record) {
     return undefined;
@@ -105,17 +109,15 @@ const parseAndroidSubmitProfile = (raw: unknown): EasAndroidSubmitProfile | unde
   const serviceAccountKeyPath = asStringValue(record["serviceAccountKeyPath"]);
   const serviceAccountKeyId = asStringValue(record["serviceAccountKeyId"]);
   const track = asStringValue(record["track"]);
-  const releaseStatus = asAndroidReleaseStatus(record["releaseStatus"]);
   const changesNotSentForReview = asBooleanValue(record["changesNotSentForReview"]);
-  const rollout = asNumberValue(record["rollout"]);
   const applicationId = asStringValue(record["applicationId"]);
   return compact({
     serviceAccountKeyPath,
     serviceAccountKeyId,
     track,
-    releaseStatus,
+    releaseStatus: record["releaseStatus"],
     changesNotSentForReview,
-    rollout,
+    rollout: record["rollout"],
     applicationId,
   });
 };
@@ -164,4 +166,40 @@ export const resolveEasSubmitProfile = (
       {},
     );
     return stripExtends(merged);
+  });
+
+const isAndroidReleaseStatus = (value: unknown): value is EasAndroidSubmitReleaseStatus =>
+  ANDROID_RELEASE_STATUSES.some((status) => status === value);
+
+/** Google Play takes a fraction strictly between 0 and 1. */
+const isRolloutFraction = (value: unknown): value is number =>
+  typeof value === "number" && value > 0 && value < 1;
+
+/**
+ * The checked `android` section of a resolved submit profile. A bad
+ * `releaseStatus` must fail: dropping it would publish a release meant as a
+ * draft to every user. Only Android submits call this, so a broken `android`
+ * section does not stop the iOS commands that read the same profile.
+ */
+export const resolveAndroidSubmitProfile = (
+  profile: EasSubmitProfile,
+  profileName: string,
+): Effect.Effect<EasAndroidSubmitProfile | undefined, BuildProfileError> =>
+  Effect.gen(function* () {
+    if (profile.android === undefined) {
+      return undefined;
+    }
+    const { releaseStatus, rollout, ...rest } = profile.android;
+    const key = `submit.${profileName}.android`;
+    if (releaseStatus !== undefined && !isAndroidReleaseStatus(releaseStatus)) {
+      return yield* new BuildProfileError({
+        message: `${key}.releaseStatus in eas.json is ${JSON.stringify(releaseStatus)}. Use one of: ${ANDROID_RELEASE_STATUSES.join(", ")}.`,
+      });
+    }
+    if (rollout !== undefined && !isRolloutFraction(rollout)) {
+      return yield* new BuildProfileError({
+        message: `${key}.rollout in eas.json is ${JSON.stringify(rollout)}. Use a number greater than 0 and less than 1, or releaseStatus "completed" without a rollout to reach every user.`,
+      });
+    }
+    return { ...rest, ...compact({ releaseStatus, rollout }) };
   });

@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { Effect } from "effect";
+import { Clock, Duration, Effect } from "effect";
 
 import {
   chunkRequestHeaders,
@@ -155,11 +155,18 @@ const sizeOfBody = (body: BodyInit | null | undefined): number => {
 const makeScriptedFetch = (script: {
   readonly createStatus?: number;
   readonly createBody?: unknown;
+  /** Answers the n-th (from 1) request of a method and URL, or leaves it to the script. */
+  readonly answer?: (method: string, url: string, nth: number) => Response | undefined;
 }) => {
   const calls: RecordedCall[] = [];
   const fetchFn: FetchFn = async (url, init) => {
     const method = init?.method ?? "GET";
     calls.push({ method, url, bodyBytes: sizeOfBody(init?.body) });
+    const nth = calls.filter((call) => call.method === method && call.url === url).length;
+    const answer = script.answer?.(method, url, nth);
+    if (answer !== undefined) {
+      return answer;
+    }
     if (method === "POST" && url.endsWith("/buildUploads")) {
       return json(
         script.createStatus ?? 201,
@@ -324,5 +331,129 @@ describe(uploadIpaViaBuildUploadApi, () => {
       expect(error.message).toMatch(/not finished setting up/);
       expect(calls).toHaveLength(1);
     });
+  });
+
+  /** Time only moves when something sleeps, or with `advance`. */
+  const makeManualClock = () => {
+    let now = 0;
+    const advance = (millis: number) => {
+      now += millis;
+    };
+    const clock: Clock.Clock = {
+      currentTimeMillisUnsafe: () => now,
+      currentTimeMillis: Effect.sync(() => now),
+      currentTimeNanosUnsafe: () => BigInt(now) * 1_000_000n,
+      currentTimeNanos: Effect.sync(() => BigInt(now) * 1_000_000n),
+      monotonicTimeNanosUnsafe: () => BigInt(now) * 1_000_000n,
+      monotonicTimeNanos: Effect.sync(() => BigInt(now) * 1_000_000n),
+      sleep: (duration) =>
+        Effect.sync(() => {
+          advance(Duration.toMillis(duration));
+        }),
+    };
+    return { clock, advance };
+  };
+
+  /** Upload with `answer` scripted; the result, and how many requests of each kind it took. */
+  const uploadWith = async (
+    makeAnswer: (
+      advance: (millis: number) => void,
+    ) => (method: string, url: string, nth: number) => Response | undefined,
+  ) => {
+    const { clock, advance } = makeManualClock();
+    const { calls, fetchFn } = makeScriptedFetch({ answer: makeAnswer(advance) });
+    let outcome: string | undefined;
+    await withTempIpa(async (ipaPath) => {
+      outcome = await Effect.runPromise(
+        uploadIpaViaBuildUploadApi({
+          credentials,
+          appId: "app-1",
+          ipaPath,
+          shortVersion: "1.2.3",
+          buildVersion: "42",
+          reporter: makeRecordingReporter().reporter,
+          fetchFn,
+        }).pipe(
+          Effect.as("uploaded"),
+          Effect.catch((error) => Effect.succeed(error.message)),
+          Effect.provide(makeOutputModeLayer(true)),
+          Effect.provideService(Clock.Clock, clock),
+        ),
+      );
+    });
+    const count = (method: string, fragment: string) =>
+      calls.filter((call) => call.method === method && call.url.includes(fragment)).length;
+    return { outcome, count };
+  };
+
+  const fileState = (state: string) =>
+    json(200, { data: { id: "file-1", attributes: { assetDeliveryState: { state } } } });
+
+  const refusal = (status: number, detail: string) =>
+    json(status, { errors: [{ status: String(status), code: "SOME_ERROR", detail }] });
+
+  it("starts the delivery window after the chunks, however long they took", async () => {
+    const { outcome, count } = await uploadWith((advance) => (method, url, nth) => {
+      if (method === "PUT") {
+        advance(90_000);
+      }
+      return method === "GET" && url.includes("/buildUploadFiles/") && nth < 3
+        ? fileState("AWAITING_UPLOAD")
+        : undefined;
+    });
+    expect(outcome).toBe("uploaded");
+    expect(count("GET", "/buildUploadFiles/")).toBe(3);
+  });
+
+  it("gives up on a file that is never acknowledged", async () => {
+    const { outcome, count } = await uploadWith(
+      () => (method, url) =>
+        method === "GET" && url.includes("/buildUploadFiles/")
+          ? fileState("AWAITING_UPLOAD")
+          : undefined,
+    );
+    expect(outcome).toContain("Timed out");
+    // One poll every 2 s for 60 s, plus the one that finds the window over.
+    expect(count("GET", "/buildUploadFiles/")).toBe(32);
+  });
+
+  it("sends a chunk and the commit again after a transient failure", async () => {
+    const { outcome, count } = await uploadWith(() => (method, url, nth) => {
+      if (url.endsWith("/part1") && nth < 3) {
+        return new Response(null, { status: 503 });
+      }
+      if (method === "PATCH" && nth === 1) {
+        throw new TypeError("socket hang up");
+      }
+      return method === "PATCH" && nth === 2 ? refusal(429, "slow down") : undefined;
+    });
+    expect(outcome).toBe("uploaded");
+    expect(count("PUT", "/part1")).toBe(3);
+    expect(count("PUT", "/part2")).toBe(1);
+    expect(count("PATCH", "/buildUploadFiles/")).toBe(3);
+  });
+
+  it("does not repeat a request that was refused", async () => {
+    const chunk = await uploadWith(
+      () => (method) => (method === "PUT" ? new Response(null, { status: 403 }) : undefined),
+    );
+    expect(chunk.outcome).toContain("HTTP 403");
+    expect(chunk.count("PUT", "/part1")).toBe(1);
+
+    const commit = await uploadWith(
+      () => (method) => (method === "PATCH" ? refusal(409, "wrong state") : undefined),
+    );
+    expect(commit.outcome).toContain("wrong state");
+    expect(commit.count("PATCH", "/buildUploadFiles/")).toBe(1);
+  });
+
+  it("asks the delivery state when a repeated commit says it is already done", async () => {
+    const { outcome } = await uploadWith(() => (method, _url, nth) => {
+      if (method !== "PATCH") {
+        return undefined;
+      }
+      return nth === 1 ? refusal(502, "bad gateway") : refusal(409, "already committed");
+    });
+    expect(outcome).toBe("uploaded");
   });
 });

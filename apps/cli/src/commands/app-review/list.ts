@@ -2,7 +2,7 @@ import { Effect } from "effect";
 import { Command } from "effect/cli";
 
 import {
-  ASC_COMMON_ARGS,
+  APPLE_ID_APP_ARGS,
   ASC_PLATFORM_FLAG,
   normalizePlatform,
 } from "../../application/app-store-connect";
@@ -14,7 +14,7 @@ import { runCommand } from "../../lib/run-command";
 export const appReviewListCommand = Command.make(
   "list",
   {
-    ...ASC_COMMON_ARGS,
+    ...APPLE_ID_APP_ARGS,
     platform: ASC_PLATFORM_FLAG,
   },
   Effect.fn(

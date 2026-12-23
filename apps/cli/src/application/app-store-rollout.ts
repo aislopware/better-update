@@ -30,77 +30,91 @@ const toView = (
   startDate: phased.attributes.startDate,
 });
 
+/** A version together with its phased release. */
+interface PhasedVersion {
+  readonly versionString: string;
+  readonly phased: AppleUtils.AppStoreVersionPhasedRelease;
+}
+
+const phasedVersionOf = async (
+  version: AppleUtils.AppStoreVersion | null,
+): Promise<PhasedVersion | null> => {
+  const phased = version === null ? null : await version.getPhasedReleaseAsync();
+  return version === null || phased === null
+    ? null
+    : { versionString: version.attributes.versionString, phased };
+};
+
+/** The state is ACTIVE or PAUSED: the version is on its way to all users. */
+const isRamping = ({ phased }: PhasedVersion): boolean =>
+  phased.attributes.phasedReleaseState === AppleUtils.PhasedReleaseState.ACTIVE ||
+  phased.attributes.phasedReleaseState === AppleUtils.PhasedReleaseState.PAUSED;
+
 /**
- * Resolve the version a rollout applies to. Precedence: the version awaiting
- * release, then the live version, then the editable version (so a rollout can be
- * pre-configured before submission). Returns the raw entity for mutation.
+ * Find the phased release a command is about, or `null` when there is none. The
+ * live version comes first while it is ramping: a newer version that already waits
+ * for its own release must not hide it. Next comes one set up for an update that is
+ * not out yet, and last the finished one of the live version.
  */
-const resolveRolloutVersion = (
+const findPhasedVersion = (
   ctx: AppleUtils.RequestContext,
   appId: string,
   platform: AppleUtils.Platform,
 ) =>
   Effect.gen(function* () {
     const app = yield* getApp(ctx, appId);
-    const version = yield* wrapConnect("apple-resolve-rollout-version", async () => {
-      const pending = await app.getPendingReleaseAppStoreVersionAsync({ platform });
-      if (pending !== null) {
-        return pending;
-      }
-      const live = await app.getLiveAppStoreVersionAsync({ platform });
-      if (live !== null) {
+    return yield* wrapConnect("apple-get-phased-release", async () => {
+      const live = await phasedVersionOf(await app.getLiveAppStoreVersionAsync({ platform }));
+      if (live !== null && isRamping(live)) {
         return live;
       }
-      return app.getEditAppStoreVersionAsync({ platform });
+      return (
+        (await phasedVersionOf(await app.getPendingReleaseAppStoreVersionAsync({ platform }))) ??
+        (await phasedVersionOf(await app.getInReviewAppStoreVersionAsync({ platform }))) ??
+        (await phasedVersionOf(await app.getEditAppStoreVersionAsync({ platform }))) ??
+        live
+      );
     });
-    if (version === null) {
-      return yield* new AppStoreError({
-        message: "No App Store version found to roll out.",
-      });
-    }
-    return version;
   });
 
-/** Fetch the phased release for the resolved rollout version, failing if there is none. */
-const requirePhasedRelease = (
-  ctx: AppleUtils.RequestContext,
-  appId: string,
-  platform: AppleUtils.Platform,
-) =>
-  Effect.gen(function* () {
-    const version = yield* resolveRolloutVersion(ctx, appId, platform);
-    const phased = yield* wrapConnect("apple-get-phased-release", async () =>
-      version.getPhasedReleaseAsync(),
-    );
-    if (phased === null) {
-      return yield* new AppStoreError({
-        message:
-          "No phased release is active for this version. Start one with `app-store rollout start`.",
-      });
-    }
-    return { versionString: version.attributes.versionString, phased };
-  });
-
-/** Start a phased (staged) release for the rollout version. Idempotent. */
+/**
+ * Start a phased (staged) release for the version that goes out next: the one
+ * awaiting release, in review, or being prepared. A live version already went to
+ * everyone, so without a next version its phased release is only reported.
+ * Idempotent.
+ */
 export const startRollout = (
   ctx: AppleUtils.RequestContext,
   appId: string,
   platform: AppleUtils.Platform,
 ) =>
   Effect.gen(function* () {
-    const version = yield* resolveRolloutVersion(ctx, appId, platform);
+    const app = yield* getApp(ctx, appId);
+    const next = yield* wrapConnect(
+      "apple-resolve-rollout-version",
+      async () =>
+        (await app.getPendingReleaseAppStoreVersionAsync({ platform })) ??
+        (await app.getInReviewAppStoreVersionAsync({ platform })) ??
+        (await app.getEditAppStoreVersionAsync({ platform })),
+    );
     const existing = yield* wrapConnect("apple-get-phased-release", async () =>
-      version.getPhasedReleaseAsync(),
+      phasedVersionOf(next ?? (await app.getLiveAppStoreVersionAsync({ platform }))),
     );
     if (existing !== null) {
-      return toView(version.attributes.versionString, existing);
+      return toView(existing.versionString, existing.phased);
+    }
+    if (next === null) {
+      return yield* new AppStoreError({
+        message:
+          "No App Store version is waiting to go out. A phased release is set up on an update before its release: create one with `app-store version create`, then run `app-store rollout start` again.",
+      });
     }
     const phased = yield* wrapConnect("apple-create-phased-release", async () =>
-      version.createPhasedReleaseAsync({
+      next.createPhasedReleaseAsync({
         state: AppleUtils.PhasedReleaseState.ACTIVE,
       }),
     );
-    return toView(version.attributes.versionString, phased);
+    return toView(next.attributes.versionString, phased);
   });
 
 /** Report the phased release status, or `null` when none is configured. */
@@ -109,13 +123,9 @@ export const rolloutStatus = (
   appId: string,
   platform: AppleUtils.Platform,
 ) =>
-  Effect.gen(function* () {
-    const version = yield* resolveRolloutVersion(ctx, appId, platform);
-    const phased = yield* wrapConnect("apple-get-phased-release", async () =>
-      version.getPhasedReleaseAsync(),
-    );
-    return phased === null ? null : toView(version.attributes.versionString, phased);
-  });
+  findPhasedVersion(ctx, appId, platform).pipe(
+    Effect.map((found) => (found === null ? null : toView(found.versionString, found.phased))),
+  );
 
 const transitionRollout =
   (
@@ -126,9 +136,15 @@ const transitionRollout =
   ) =>
   (ctx: AppleUtils.RequestContext, appId: string, platform: AppleUtils.Platform) =>
     Effect.gen(function* () {
-      const { versionString, phased } = yield* requirePhasedRelease(ctx, appId, platform);
-      const updated = yield* wrapConnect(step, async () => apply(phased));
-      return toView(versionString, updated);
+      const found = yield* findPhasedVersion(ctx, appId, platform);
+      if (found === null) {
+        return yield* new AppStoreError({
+          message:
+            "No phased release is configured. Start one with `app-store rollout start` before the update is released.",
+        });
+      }
+      const updated = yield* wrapConnect(step, async () => apply(found.phased));
+      return toView(found.versionString, updated);
     });
 
 /** Pause an active phased release. */

@@ -26,7 +26,7 @@ import { open, stat } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 
-import { Effect } from "effect";
+import { Effect, Ref, Schedule } from "effect";
 
 import type AppleUtils from "@expo/apple-utils";
 
@@ -42,6 +42,7 @@ import {
   decodeOr,
   formatAscErrors,
   isDuplicateBuildUploadConflict,
+  isTransientStatus,
   parseAscErrors,
 } from "./asc-build-upload-parse";
 
@@ -51,7 +52,16 @@ import type { OutputMode } from "./output-mode";
 import type { UploadProgressReporter } from "./upload-progress";
 
 const CHUNK_CONCURRENCY = 4;
-const CHUNK_ATTEMPTS = 2;
+
+/**
+ * For the chunk PUTs and the commit, which set a fixed state and so can be sent
+ * again. The reserve POSTs cannot, and the polls already loop.
+ */
+const RETRY_TRANSIENT = {
+  times: 4,
+  schedule: Schedule.exponential("500 millis", 2),
+  while: (error: AscBuildUploadError) => error.transient === true,
+};
 
 /** Everything the callers need is re-exported so the split stays invisible. */
 export {
@@ -213,7 +223,8 @@ const readChunk = (fileHandle: FileHandle, operation: AscUploadOperation) =>
     ),
   );
 
-const putChunkOnce = (
+/** PUT one presigned chunk. */
+const putChunk = (
   fetchFn: FetchFn,
   operation: AscUploadOperation,
   bytes: Uint8Array<ArrayBuffer>,
@@ -231,6 +242,7 @@ const putChunkOnce = (
       new AscBuildUploadError({
         code: "ASC_BUILD_UPLOAD_CHUNK_FAILED",
         message: `Chunk upload failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+        transient: true,
       }),
   }).pipe(
     Effect.flatMap((status) =>
@@ -240,17 +252,11 @@ const putChunkOnce = (
             new AscBuildUploadError({
               code: "ASC_BUILD_UPLOAD_CHUNK_FAILED",
               message: `Chunk upload returned HTTP ${String(status)}.`,
+              transient: isTransientStatus(status),
             }),
           ),
     ),
   );
-
-/** PUT one presigned chunk, retrying once — the PUTs are idempotent. */
-const putChunk = (
-  fetchFn: FetchFn,
-  operation: AscUploadOperation,
-  bytes: Uint8Array<ArrayBuffer>,
-) => putChunkOnce(fetchFn, operation, bytes).pipe(Effect.retry({ times: CHUNK_ATTEMPTS - 1 }));
 
 const uploadChunks = (params: {
   readonly fetchFn: FetchFn;
@@ -263,7 +269,7 @@ const uploadChunks = (params: {
     (operation) =>
       Effect.gen(function* () {
         const bytes = yield* readChunk(params.fileHandle, operation);
-        yield* putChunk(params.fetchFn, operation, bytes);
+        yield* putChunk(params.fetchFn, operation, bytes).pipe(Effect.retry(RETRY_TRANSIENT));
         yield* params.reporter.advance(operation.length);
       }),
     { concurrency: CHUNK_CONCURRENCY, discard: true },
@@ -271,12 +277,20 @@ const uploadChunks = (params: {
 
 // ── Commit + polling ─────────────────────────────────────────────────────────
 
+const commitFailed = (status: number, body: unknown) =>
+  new AscBuildUploadError({
+    code: "ASC_BUILD_UPLOAD_COMMIT_FAILED",
+    message: `PATCH /v1/buildUploadFiles returned ${String(status)}: ${formatAscErrors(parseAscErrors(body))}`,
+    transient: isTransientStatus(status),
+  });
+
 const commitBuildUploadFile = (params: {
   readonly token: AppleUtils.Token;
   readonly fetchFn: FetchFn;
   readonly fileId: string;
 }) =>
   Effect.gen(function* () {
+    const resent = yield* Ref.make(false);
     const response = yield* requestJson({
       token: params.token,
       fetchFn: params.fetchFn,
@@ -286,14 +300,22 @@ const commitBuildUploadFile = (params: {
       body: {
         data: { type: "buildUploadFiles", id: params.fileId, attributes: { uploaded: true } },
       },
-    });
-    if (response.status < 200 || response.status >= 300) {
-      return yield* new AscBuildUploadError({
-        code: "ASC_BUILD_UPLOAD_COMMIT_FAILED",
-        message: `PATCH /v1/buildUploadFiles returned ${String(response.status)}: ${formatAscErrors(parseAscErrors(response.body))}`,
-      });
+    }).pipe(
+      Effect.filterOrFail(
+        ({ status }) => !isTransientStatus(status),
+        ({ status, body }) => commitFailed(status, body),
+      ),
+      Effect.tapError(() => Ref.set(resent, true)),
+      Effect.retry(RETRY_TRANSIENT),
+    );
+    // An earlier attempt whose answer was lost may have committed the file, and
+    // then this one is refused. The delivery poll that follows knows for sure.
+    if (response.status === 409 && (yield* Ref.get(resent))) {
+      return;
     }
-    return undefined;
+    if (response.status < 200 || response.status >= 300) {
+      yield* commitFailed(response.status, response.body);
+    }
   });
 
 // ── Entry point ──────────────────────────────────────────────────────────────

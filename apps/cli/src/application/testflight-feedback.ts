@@ -4,12 +4,10 @@
  * Feedback). Backs `testflight feedback list`.
  *
  * Read over the PUBLIC ASC REST API (JWT auth, CI-safe) rather than the
- * apple-utils entity layer, following the `apple-sandbox` / `asc-build-upload`
- * idioms: `App.getBetaFeedback*Async` routes through `fetchAllModelsAsync` ->
+ * apple-utils entity layer: `App.getBetaFeedback*Async` routes through `fetchAllModelsAsync` ->
  * `fetchAllPagesAsync()`, which walks EVERY `links.next` page, so a `--limit 5`
- * on a busy app would drain the whole collection (and apple-utils exports no
- * bounded client to page with). Here paging stops as soon as `limit` rows are
- * collected.
+ * on a busy app would drain the whole collection. Here paging stops as soon as
+ * `limit` rows are collected.
  *
  * Apple splits feedback into two sibling collections that share every attribute
  * but the attachment (`screenshots` vs. a crash log), so both are fetched
@@ -19,26 +17,24 @@
  * `BetaCrashLog.getCrashLogAsync`) at one request per row — deliberately not
  * fetched by a list command.
  */
-import { toDbNull, toOptional } from "@better-update/type-guards";
+import { toDbNull } from "@better-update/type-guards";
 import { Effect, Schema, SchemaGetter } from "effect";
 
 import type AppleUtils from "@expo/apple-utils";
 
-import { AppleConnectError, messageOf } from "../lib/apple-asc-connect";
-import { formatAscErrors, parseAscErrors } from "../lib/asc-build-upload";
+import {
+  ASC_MAX_PAGE_SIZE,
+  ascRequest,
+  AscPageLinks,
+  AscRelation,
+  collectAscPages,
+} from "../lib/asc-rest";
 import { AppStoreError } from "../lib/exit-codes";
+import { ambiguousBuildVersion } from "./app-store-versions";
 
+import type { AppleConnectError } from "../lib/apple-asc-connect";
 import type { FetchFn } from "../lib/asc-build-upload";
-
-const ASC_BASE = "https://api.appstoreconnect.apple.com/v1";
-/** ASC rejects `limit` above 200 on collection endpoints. */
-const MAX_PAGE_SIZE = 200;
-/**
- * Hard stop on `links.next` walks. Only reachable when a client-side filter
- * (`--device-model`) keeps discarding whole pages; the unfiltered path stops
- * after `ceil(limit / 200)` pages.
- */
-const MAX_PAGES = 50;
+import type { BuildMatch } from "./app-store-versions";
 
 /** Which of the two ASC feedback collections a submission came from. */
 export type FeedbackKind = "screenshot" | "crash";
@@ -142,14 +138,10 @@ const FeedbackAttributes = Schema.Struct({
 /** Stand-in for a resource that arrived without an `attributes` object at all. */
 const EMPTY_ATTRIBUTES = Schema.decodeUnknownSync(FeedbackAttributes)({});
 
-const Relationship = Schema.Struct({
-  data: Schema.optional(Schema.NullOr(Schema.Struct({ id: Schema.String }))),
-});
-
 const FeedbackResource = Schema.Struct({
   id: Schema.String,
   attributes: Schema.optional(FeedbackAttributes),
-  relationships: Schema.optional(Schema.Struct({ build: Schema.optional(Relationship) })),
+  relationships: Schema.optional(Schema.Struct({ build: AscRelation })),
 });
 
 const IncludedResource = Schema.Struct({
@@ -163,12 +155,42 @@ const IncludedResource = Schema.Struct({
 const FeedbackResponse = Schema.Struct({
   data: Schema.Array(FeedbackResource),
   included: Schema.optional(Schema.Array(IncludedResource)),
-  links: Schema.optional(Schema.Struct({ next: Schema.optional(Schema.NullOr(Schema.String)) })),
+  links: AscPageLinks,
 });
 
 const BuildLookupResponse = Schema.Struct({
-  data: Schema.Array(Schema.Struct({ id: Schema.String })),
+  data: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      relationships: Schema.optional(Schema.Struct({ preReleaseVersion: AscRelation })),
+    }),
+  ),
+  /** The pre-release versions: which platform and marketing version a build is of. */
+  included: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        attributes: Schema.optional(
+          Schema.Struct({
+            platform: Schema.optional(Schema.NullOr(Schema.String)),
+            version: Schema.optional(Schema.NullOr(Schema.String)),
+          }),
+        ),
+      }),
+    ),
+  ),
 });
+
+/** Name the builds of a lookup by platform and marketing version, in response order. */
+const toBuildMatches = ({
+  data,
+  included = [],
+}: typeof BuildLookupResponse.Type): readonly BuildMatch[] =>
+  data.map(({ id, relationships }) => {
+    const versionId = relationships?.preReleaseVersion?.data?.id;
+    const version = included.find((entry) => entry.id === versionId)?.attributes;
+    return { id, platform: version?.platform, appVersion: version?.version };
+  });
 
 // ── Projection ───────────────────────────────────────────────────────────────
 
@@ -210,82 +232,6 @@ const indexBuilds = (included: IncludedResourceType): ReadonlyMap<string, string
       .map((entry) => [entry.id, toDbNull(entry.attributes?.version)]),
   );
 
-// ── Authenticated reads ──────────────────────────────────────────────────────
-
-/**
- * Read the signed JWT off the session's `RequestContext`. Every `testflight` /
- * `app-store` leaf resolves a Token context, so the missing-token case is
- * defensive.
- */
-const jwtOf = (
-  ctx: AppleUtils.RequestContext,
-  step: string,
-): Effect.Effect<string, AppleConnectError> => {
-  const { token } = ctx;
-  if (token === undefined) {
-    return Effect.fail(
-      new AppleConnectError({
-        step,
-        message:
-          "TestFlight feedback needs an App Store Connect API key (no signed-token session).",
-      }),
-    );
-  }
-  return typeof token === "string"
-    ? Effect.succeed(token)
-    : Effect.tryPromise({
-        try: async () => token.getToken(),
-        catch: (cause) => new AppleConnectError({ step, message: messageOf(cause) }),
-      });
-};
-
-/** GET an ASC URL with the session's JWT and decode the body against `schema`. */
-const getJson = <Decoded, Encoded>(params: {
-  readonly ctx: AppleUtils.RequestContext;
-  readonly fetchFn: FetchFn;
-  readonly step: string;
-  readonly url: string;
-  readonly schema: Schema.Codec<Decoded, Encoded>;
-}): Effect.Effect<Decoded, AppleConnectError> =>
-  jwtOf(params.ctx, params.step).pipe(
-    Effect.flatMap((jwt) =>
-      Effect.tryPromise({
-        try: async () => {
-          const response = await params.fetchFn(params.url, {
-            headers: { authorization: `Bearer ${jwt}` },
-          });
-          const text = await response.text();
-          const body: unknown = text.length > 0 ? JSON.parse(text) : {};
-          return { status: response.status, body };
-        },
-        catch: (cause) => new AppleConnectError({ step: params.step, message: messageOf(cause) }),
-      }),
-    ),
-    Effect.flatMap(({ status, body }) => {
-      if (status !== 200) {
-        return Effect.fail(
-          new AppleConnectError({
-            step: params.step,
-            message: `App Store Connect returned ${String(status)}: ${formatAscErrors(parseAscErrors(body))}`,
-          }),
-        );
-      }
-      const decoded = Schema.decodeUnknownOption(params.schema, { onExcessProperty: "ignore" })(
-        body,
-      );
-      return decoded._tag === "Some"
-        ? Effect.succeed(decoded.value)
-        : Effect.fail(
-            new AppleConnectError({
-              step: params.step,
-              message: "App Store Connect returned an unexpected response shape.",
-            }),
-          );
-    }),
-  );
-
-const defaultFetch: FetchFn = async (input, init) => fetch(input, init);
-
 // ── Build selector ───────────────────────────────────────────────────────────
 
 export interface FeedbackBuildSelector {
@@ -300,9 +246,10 @@ export interface FeedbackBuildSelector {
  * Both paths query `/v1/builds` scoped by `filter[app]`, so a wrong or foreign
  * build id fails loudly instead of silently filtering the feedback list down to
  * nothing, and `--platform` disambiguates a build number that exists on more
- * than one platform.
+ * than one platform. One that still matches several builds fails and lists them:
+ * the feedback of a guessed build would look like the answer.
  *
- * Deliberately not `app-store-versions`' `resolveBuildId`: that one is for
+ * Deliberately not `app-store-versions`' `resolveBuild`: that one is for
  * commands acting *on* a build, so it trusts `--build` unchecked, ignores
  * platform, and fails when no selector was given. Here the selector is an
  * optional filter (absent -> `undefined`, list everything) and a bad id must be
@@ -312,13 +259,19 @@ export const resolveFeedbackBuildId = (
   ctx: AppleUtils.RequestContext,
   appId: string,
   selector: FeedbackBuildSelector,
-  fetchFn: FetchFn = defaultFetch,
+  fetchFn?: FetchFn,
 ): Effect.Effect<string | undefined, AppleConnectError | AppStoreError> => {
   const { buildId, buildVersion } = selector;
   if (buildId === undefined && buildVersion === undefined) {
     return Effect.succeed(undefined);
   }
-  const params = new URLSearchParams({ "filter[app]": appId, limit: "1" });
+  const params = new URLSearchParams({
+    "filter[app]": appId,
+    // More than one only to detect and list an ambiguous build number.
+    limit: "10",
+    sort: "-uploadedDate",
+    include: "preReleaseVersion",
+  });
   if (buildId !== undefined) {
     params.set("filter[id]", buildId);
   } else if (buildVersion !== undefined) {
@@ -327,15 +280,18 @@ export const resolveFeedbackBuildId = (
   if (selector.platform !== undefined) {
     params.set("filter[preReleaseVersion.platform]", selector.platform);
   }
-  return getJson({
+  return ascRequest({
     ctx,
     fetchFn,
     step: "apple-resolve-feedback-build",
-    url: `${ASC_BASE}/builds?${params.toString()}`,
+    url: `/v1/builds?${params.toString()}`,
     schema: BuildLookupResponse,
   }).pipe(
     Effect.flatMap((response) => {
-      const [match] = response.data;
+      const [match, ...others] = response.data;
+      if (match !== undefined && others.length > 0) {
+        return Effect.fail(ambiguousBuildVersion(String(buildVersion), toBuildMatches(response)));
+      }
       if (match !== undefined) {
         return Effect.succeed(match.id);
       }
@@ -370,8 +326,12 @@ export interface ListFeedbackInput {
 }
 
 const firstPageUrl = (appId: string, kind: FeedbackKind, input: ListFeedbackInput): string => {
+  // `--device-model` drops rows after they arrive, so it needs full pages: small
+  // ones would use up the page cap before a match further back is reached.
+  const pageSize =
+    input.deviceModel === undefined ? Math.min(input.limit, ASC_MAX_PAGE_SIZE) : ASC_MAX_PAGE_SIZE;
   const params = new URLSearchParams({
-    limit: String(Math.min(input.limit, MAX_PAGE_SIZE)),
+    limit: String(pageSize),
     sort: "-createdDate",
     include: "build",
   });
@@ -390,7 +350,7 @@ const firstPageUrl = (appId: string, kind: FeedbackKind, input: ListFeedbackInpu
   // `--device-model` is matched client-side on purpose: ASC treats a comma in a
   // filter value as the multi-value OR separator, and every device model
   // identifier contains one (`iPhone14,2` would ask for "iPhone14" OR "2").
-  return `${ASC_BASE}/apps/${appId}/${COLLECTIONS[kind]}?${params.toString()}`;
+  return `/v1/apps/${appId}/${COLLECTIONS[kind]}?${params.toString()}`;
 };
 
 /** Newest-first ordering by parsed instant; unparseable dates sort last. */
@@ -403,40 +363,28 @@ const byNewest = (left: FeedbackView, right: FeedbackView): number => {
   return Number.isNaN(rightTime) ? -1 : rightTime - leftTime;
 };
 
-/**
- * Walk one collection's pages until `limit` matching rows are collected, the
- * `links.next` chain ends, or {@link MAX_PAGES} is hit.
- */
+/** Collect up to `limit` matching rows of one collection. */
 const listCollection = (
   ctx: AppleUtils.RequestContext,
   appId: string,
   kind: FeedbackKind,
   input: ListFeedbackInput,
-  fetchFn: FetchFn,
 ): Effect.Effect<readonly FeedbackView[], AppleConnectError> => {
   const wanted = input.deviceModel?.trim().toLowerCase();
-  const matches = (view: FeedbackView): boolean =>
-    wanted === undefined || view.deviceModel.toLowerCase() === wanted;
-  const step = `apple-list-beta-feedback-${kind}`;
-  const drain = (
-    url: string,
-    accumulated: readonly FeedbackView[],
-    page: number,
-  ): Effect.Effect<readonly FeedbackView[], AppleConnectError> =>
-    getJson({ ctx, fetchFn, step, url, schema: FeedbackResponse }).pipe(
-      Effect.flatMap((response) => {
-        const builds = indexBuilds(response.included);
-        const next = [
-          ...accumulated,
-          ...response.data.map((resource) => toView(kind, resource, builds)).filter(matches),
-        ];
-        const nextUrl = toOptional(response.links?.next);
-        return next.length >= input.limit || nextUrl === undefined || page >= MAX_PAGES
-          ? Effect.succeed(next.slice(0, input.limit))
-          : drain(nextUrl, next, page + 1);
-      }),
-    );
-  return drain(firstPageUrl(appId, kind, input), [], 1);
+  return collectAscPages({
+    ctx,
+    fetchFn: input.fetchFn,
+    step: `apple-list-beta-feedback-${kind}`,
+    url: firstPageUrl(appId, kind, input),
+    schema: FeedbackResponse,
+    limit: input.limit,
+    rowsOf: (page) => {
+      const builds = indexBuilds(page.included);
+      return page.data
+        .map((resource) => toView(kind, resource, builds))
+        .filter((view) => wanted === undefined || view.deviceModel.toLowerCase() === wanted);
+    },
+  });
 };
 
 /**
@@ -450,8 +398,6 @@ export const listFeedback = (
   input: ListFeedbackInput,
 ): Effect.Effect<readonly FeedbackView[], AppleConnectError> =>
   Effect.all(
-    input.kinds.map((kind) =>
-      listCollection(ctx, appId, kind, input, input.fetchFn ?? defaultFetch),
-    ),
+    input.kinds.map((kind) => listCollection(ctx, appId, kind, input)),
     { concurrency: 2 },
   ).pipe(Effect.map((pages) => pages.flat().toSorted(byNewest).slice(0, input.limit)));

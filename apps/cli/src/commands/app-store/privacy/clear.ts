@@ -1,19 +1,20 @@
 import { Effect } from "effect";
 import { Command } from "effect/cli";
 
-import { ASC_COMMON_ARGS, openAscSession } from "../../../application/app-store-connect";
+import { APPLE_ID_APP_ARGS } from "../../../application/app-store-connect";
 import { clearPrivacy } from "../../../application/app-store-privacy";
+import { openCookieAppSession } from "../../../application/asc-cookie-session";
 import { printHuman } from "../../../lib/output";
 import { runCommand } from "../../../lib/run-command";
 
 export const privacyClearCommand = Command.make(
   "clear",
   {
-    ...ASC_COMMON_ARGS,
+    ...APPLE_ID_APP_ARGS,
   },
   Effect.fn(
     function* (args) {
-      const session = yield* openAscSession(args);
+      const session = yield* openCookieAppSession(args);
       const result = yield* clearPrivacy(session.ctx, session.appId);
       yield* printHuman(`Cleared ${String(result.cleared)} App Privacy data usage(s).`);
       return result;

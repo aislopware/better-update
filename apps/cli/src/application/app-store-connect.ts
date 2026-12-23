@@ -29,6 +29,26 @@ import { resolveSubmitProfileAscApiKeyId } from "./asc-key-resolve";
 import type { EasIosSubmitProfile } from "../lib/eas-config";
 import type { ApiClient } from "../services/api-client";
 
+const PROFILE_FLAG = Flag.String("profile").pipe(
+  Flag.withDescription(
+    "eas.json submit profile to read App Store Connect config from (default: production)",
+  ),
+  Flag.withDefault("production"),
+);
+
+const APP_SELECTOR_ARGS = {
+  "app-id": Flag.String("app-id").pipe(
+    Flag.withDescription(
+      "App Store Connect app id (overrides the profile's ascAppId / bundle-id lookup)",
+    ),
+    optionalFlag,
+  ),
+  "bundle-identifier": Flag.String("bundle-identifier").pipe(
+    Flag.withDescription("Bundle id used to resolve the app when no app id is configured"),
+    optionalFlag,
+  ),
+};
+
 /**
  * Citty args every ASC leaf needs to authenticate (no app resolution): which
  * submit profile to read config from, plus a per-run API key override. Spread
@@ -36,12 +56,7 @@ import type { ApiClient } from "../services/api-client";
  * `app-store apps list`) that resolve a {@link AscContext} via {@link openAscContext}.
  */
 export const ASC_AUTH_ARGS = {
-  profile: Flag.String("profile").pipe(
-    Flag.withDescription(
-      "eas.json submit profile to read App Store Connect config from (default: production)",
-    ),
-    Flag.withDefault("production"),
-  ),
+  profile: PROFILE_FLAG,
   "asc-api-key-id": Flag.String("asc-api-key-id").pipe(
     Flag.withDescription(
       "Stored ASC API key id to authenticate with (overrides the submit profile's ascApiKeyId)",
@@ -57,16 +72,16 @@ export const ASC_AUTH_ARGS = {
  */
 export const ASC_COMMON_ARGS = {
   ...ASC_AUTH_ARGS,
-  "app-id": Flag.String("app-id").pipe(
-    Flag.withDescription(
-      "App Store Connect app id (overrides the profile's ascAppId / bundle-id lookup)",
-    ),
-    optionalFlag,
-  ),
-  "bundle-identifier": Flag.String("bundle-identifier").pipe(
-    Flag.withDescription("Bundle id used to resolve the app when no app id is configured"),
-    optionalFlag,
-  ),
+  ...APP_SELECTOR_ARGS,
+};
+
+/**
+ * Args of an app-scoped leaf that signs in with an Apple ID: {@link ASC_COMMON_ARGS}
+ * without the API key, which could not be used. Resolve with `openCookieAppSession`.
+ */
+export const APPLE_ID_APP_ARGS = {
+  profile: PROFILE_FLAG,
+  ...APP_SELECTOR_ARGS,
 };
 
 /**

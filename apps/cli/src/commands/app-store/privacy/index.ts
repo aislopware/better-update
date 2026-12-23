@@ -6,7 +6,9 @@ import { privacyPublishCommand } from "./publish";
 import { privacySetCommand } from "./set";
 
 export const appStorePrivacyCommand = Command.make("privacy").pipe(
-  Command.withDescription("Manage the App Privacy nutrition label (get, set, publish, clear)"),
+  Command.withDescription(
+    "Manage the App Privacy nutrition label (Apple ID login required; not CI-safe)",
+  ),
   Command.withSubcommands([
     privacyGetCommand,
     privacySetCommand,

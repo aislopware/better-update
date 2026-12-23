@@ -35,6 +35,8 @@ export class TestFlightConfigError extends Data.TaggedError("TestFlightConfigErr
 const DEFAULT_POLL_TIMEOUT_MS = 15 * 60_000;
 const DEFAULT_POLL_INTERVAL_MS = 30_000;
 const DEFAULT_LOCALE = "en-US";
+/** ASC documents this filter; apple-utils sends it but leaves it out of its filter type. */
+const IOS_BUILDS = { "preReleaseVersion.platform": "IOS" };
 
 /** Run an apple-utils call, mapping any failure to a coded {@link TestFlightConfigError}. */
 const call = <T>(code: string, step: string, run: () => Promise<T>) =>
@@ -105,9 +107,10 @@ export const resolveTestFlightAppId = (params: {
 /**
  * Find the uploaded build for a CFBundleVersion (the ASC `Build.version`),
  * returning `null` when none exists yet, else the newest match. Apple dedupes
- * uploads per (marketing version, build number) pair, so when `shortVersion`
- * is known the lookup is scoped to that version train — a bare build-number
- * match would false-positive against an older train that reused the number.
+ * uploads per (platform, marketing version, build number), so the lookup is
+ * scoped to iOS and, when `shortVersion` is known, to that version train — a bare
+ * build-number match would false-positive against the macOS app of the same
+ * record, or against an older train that reused the number.
  */
 export const findBuildByVersion = (
   ctx: AppleUtils.RequestContext,
@@ -122,11 +125,13 @@ export const findBuildByVersion = (
           filter: {
             app: appId,
             version: buildVersion,
+            ...IOS_BUILDS,
             ...(shortVersion === undefined ? {} : { "preReleaseVersion.version": shortVersion }),
           },
           sort: "-uploadedDate",
           limit: 10,
         },
+        autoPaginate: false,
       }),
     );
     return toDbNull(builds[0]);

@@ -1,9 +1,10 @@
 /**
  * App Store **App Privacy** (data-usage / "nutrition label") operations on the
- * headless ASC (`@expo/apple-utils`) entity layer. Backs `app-store privacy
- * get/set/publish/clear`. Apple stores one `(category, single relationship)` row
+ * `@expo/apple-utils` entity layer. Backs `app-store privacy
+ * get/set/publish/clear`. The public ASC API has no data-usage resource, so these
+ * need a cookie (Apple ID) context and do not run in CI. Apple stores one `(category, single relationship)` row
  * per `createAppDataUsageAsync` call, so `set` is declarative: clear the existing
- * rows, then create one per authored triple. All Token/CI-safe.
+ * rows, then create one per authored triple.
  */
 import { compact, toDbNull } from "@better-update/type-guards";
 import { Effect } from "effect";

@@ -3,12 +3,13 @@ import { Effect } from "effect";
 /**
  * Cookie (Apple ID) App Store Connect session resolvers for the **Iris-only**
  * commands a JWT key cannot reach: App Review / Resolution Center, upstream ASC
- * key list/revoke, app registration, App Clip bundle-id create, sandbox testers.
+ * key list/revoke, app registration, App Clip bundle-id create, sandbox testers,
+ * App Privacy.
  *
  * The Token counterpart (`app-store-connect.ts`) stays CI-safe; this module logs in
  * via Apple ID (2FA; `InteractiveProhibitedError` in CI) and reuses that module's
  * submit-profile + app-id resolution over the cookie context, so no stored ASC key
- * is needed.
+ * is needed. An API key cannot stand in for the login, and the login error says so.
  */
 import type AppleUtils from "@expo/apple-utils";
 
@@ -32,20 +33,20 @@ export interface AscCookieSession {
  */
 export const openCookieContext = Effect.gen(function* () {
   const auth = yield* AppleAuth;
-  const session = yield* auth.ensureLoggedIn();
+  const session = yield* auth.ensureLoggedIn({ apiKeyAlternative: false });
   return { ctx: auth.buildRequestContext(session), session };
 });
 
 /**
  * Resolve a cookie {@link AscCookieSession} for the app-scoped Iris-only commands
- * (App Review / Resolution Center). Resolves the app id the same way
+ * (App Review / Resolution Center, App Privacy). Resolves the app id the same way
  * `openAscSession` does — flag › profile `ascAppId` › `App.findAsync` by bundle id —
  * but over the cookie context.
  */
 export const openCookieAppSession = (args: AscCommonArgs) =>
   Effect.gen(function* () {
     const auth = yield* AppleAuth;
-    const loggedIn = yield* auth.ensureLoggedIn();
+    const loggedIn = yield* auth.ensureLoggedIn({ apiKeyAlternative: false });
     const ctx = auth.buildRequestContext(loggedIn);
     const runtime = yield* CliRuntime;
     const projectRoot = yield* runtime.cwd;

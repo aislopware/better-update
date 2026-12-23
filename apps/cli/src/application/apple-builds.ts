@@ -14,6 +14,7 @@ import AppleUtils from "@expo/apple-utils";
 import { Effect } from "effect";
 
 import { wrapConnect } from "../lib/apple-asc-connect";
+import { ASC_MAX_PAGE_SIZE } from "../lib/asc-rest";
 
 /** An uploaded build projected to the fields the CLI surfaces. */
 export interface BuildView {
@@ -24,7 +25,8 @@ export interface BuildView {
   readonly appVersion: string | null;
   readonly platform: string | null;
   readonly processingState: string;
-  readonly usesNonExemptEncryption: boolean;
+  /** Null until the export-compliance question is answered. */
+  readonly usesNonExemptEncryption: boolean | null;
   readonly expired: boolean;
   readonly uploadedDate: string;
 }
@@ -35,18 +37,31 @@ const toView = (build: AppleUtils.Build): BuildView => ({
   appVersion: toDbNull(build.attributes.preReleaseVersion?.attributes.version),
   platform: toDbNull(build.attributes.preReleaseVersion?.attributes.platform),
   processingState: build.attributes.processingState,
-  usesNonExemptEncryption: build.attributes.usesNonExemptEncryption,
+  usesNonExemptEncryption: toDbNull(build.attributes.usesNonExemptEncryption),
   expired: build.attributes.expired,
   uploadedDate: build.attributes.uploadedDate,
 });
 
-/** List the app's uploaded builds, newest first. */
+/** Name a build's answer to the export-compliance question. */
+export const encryptionLabel = (usesNonExemptEncryption: boolean | null): string => {
+  if (usesNonExemptEncryption === null) {
+    return "unanswered";
+  }
+  return usesNonExemptEncryption ? "non-exempt" : "exempt";
+};
+
+/** List the app's uploaded builds, newest first, up to `limit`: for apple-utils that is a page size, not a cap. */
 export const listBuilds = (ctx: AppleUtils.RequestContext, appId: string, limit: number) =>
   wrapConnect("apple-list-builds", async () =>
     AppleUtils.Build.getAsync(ctx, {
-      query: { filter: { app: appId }, sort: "-uploadedDate", limit },
+      query: {
+        filter: { app: appId },
+        sort: "-uploadedDate",
+        limit: Math.min(limit, ASC_MAX_PAGE_SIZE),
+      },
+      autoPaginate: limit > ASC_MAX_PAGE_SIZE,
     }),
-  ).pipe(Effect.map((builds) => builds.map(toView)));
+  ).pipe(Effect.map((builds) => builds.slice(0, limit).map(toView)));
 
 /** Project a single resolved build to its {@link BuildView}. */
 export const summarizeBuild = (build: AppleUtils.Build): BuildView => toView(build);
@@ -56,7 +71,8 @@ export interface BuildStatus {
   readonly id: string;
   readonly version: string;
   readonly processingState: string;
-  readonly usesNonExemptEncryption: boolean;
+  /** Null until the export-compliance question is answered. */
+  readonly usesNonExemptEncryption: boolean | null;
   readonly missingExportCompliance: boolean;
   readonly internalState: string | null;
   readonly externalState: string | null;
@@ -78,7 +94,7 @@ export const buildStatus = (build: AppleUtils.Build) =>
       id: build.id,
       version: build.attributes.version,
       processingState: build.attributes.processingState,
-      usesNonExemptEncryption: build.attributes.usesNonExemptEncryption,
+      usesNonExemptEncryption: toDbNull(build.attributes.usesNonExemptEncryption),
       missingExportCompliance: build.isMissingExportCompliance(),
       internalState: toDbNull(detail?.attributes.internalBuildState),
       externalState: toDbNull(detail?.attributes.externalBuildState),

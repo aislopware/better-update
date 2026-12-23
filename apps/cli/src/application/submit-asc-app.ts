@@ -7,7 +7,7 @@
  *
  * Returns the app id, or `null` when none could be resolved — non-interactive runs,
  * a declined prompt, or any failure (login/create/network) degrade to `null` so the
- * caller queues the submission with guidance rather than crashing.
+ * caller can go on without one (`altool` needs no app id).
  */
 import { compact, toOptional } from "@better-update/type-guards";
 import AppleUtils from "@expo/apple-utils";

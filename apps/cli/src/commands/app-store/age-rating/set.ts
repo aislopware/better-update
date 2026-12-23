@@ -15,7 +15,7 @@ export const ageRatingSetCommand = Command.make(
     ...ASC_COMMON_ARGS,
     from: Flag.String("from").pipe(
       Flag.withDescription(
-        'JSON file path or inline JSON of declaration fields, e.g. { "violenceCartoonOrFantasy": "INFREQUENT_OR_MILD" } (required)',
+        'JSON file path or inline JSON of declaration fields, e.g. { "violenceCartoonOrFantasy": "INFREQUENT_OR_MILD" }. Fields left out keep their answer; null clears kidsAgeBand and developerAgeRatingInfoUrl (required)',
       ),
       optionalFlag,
     ),

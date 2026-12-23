@@ -9,7 +9,13 @@ import { Data, Effect, Schema } from "effect";
 export class AscBuildUploadError extends Data.TaggedError("AscBuildUploadError")<{
   readonly code: string;
   readonly message: string;
+  /** Set when the same request may succeed a moment later: see {@link isTransientStatus}. */
+  readonly transient?: boolean;
 }> {}
+
+/** Responses that say nothing about the request itself (a network error counts too). */
+export const isTransientStatus = (status: number): boolean =>
+  status === 408 || status === 429 || status >= 500;
 
 /** Reserve-phase failure before any bytes moved — safe to fall back to altool. */
 export class AscBuildUploadUnavailableError extends Data.TaggedError(

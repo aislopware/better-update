@@ -9,7 +9,8 @@ import AppleUtils from "@expo/apple-utils";
 import { Effect } from "effect";
 
 import { wrapConnect } from "../lib/apple-asc-connect";
-import { AppStoreError } from "../lib/exit-codes";
+import { ascRelation, createAscResource, patchAscResource } from "../lib/asc-rest";
+import { AppStoreError, InvalidArgumentError } from "../lib/exit-codes";
 import { getApp } from "./app-store-versions";
 
 /** Resolve the editable `AppInfo` (the in-prep draft), failing when there is none. */
@@ -83,6 +84,8 @@ export interface LocalizeAppInfoInput {
 /**
  * Set per-locale store-listing metadata (name, subtitle, privacy URLs) on the
  * editable App Info, creating the localization if the app has none for the locale.
+ * Only the provided fields are written. Raw requests, because apple-utils clears
+ * the fields an update leaves out and names the wrong parent when it creates.
  */
 export const localizeAppInfo = (
   ctx: AppleUtils.RequestContext,
@@ -108,14 +111,27 @@ export const localizeAppInfo = (
           "Nothing to set. Pass at least one of --name, --subtitle, --privacy-policy-url, --privacy-choices-url, --privacy-policy-text.",
       });
     }
-    const target =
-      existing ??
-      (yield* wrapConnect("apple-create-app-info-localization", async () =>
-        info.createLocalizationAsync({ locale: input.locale }),
-      ));
-    yield* wrapConnect("apple-update-app-info-localization", async () =>
-      target.updateAsync(attributes),
-    );
+    if (existing !== undefined) {
+      yield* patchAscResource({
+        ctx,
+        step: "apple-update-app-info-localization",
+        type: "appInfoLocalizations",
+        id: existing.id,
+        attributes,
+      });
+    } else if (input.name === undefined) {
+      return yield* new InvalidArgumentError({
+        message: `The app has no ${input.locale} store listing yet. Pass --name to create it: App Store Connect requires a name for each locale.`,
+      });
+    } else {
+      yield* createAscResource({
+        ctx,
+        step: "apple-create-app-info-localization",
+        type: "appInfoLocalizations",
+        attributes: { locale: input.locale, ...attributes },
+        relationships: { appInfo: ascRelation("appInfos", info.id) },
+      });
+    }
     return { locale: input.locale, appInfoId: info.id, fields: Object.keys(attributes) };
   });
 
@@ -129,7 +145,11 @@ export interface CategorySelection {
   readonly secondarySubcategoryTwo?: AppleUtils.AppSubcategoryId;
 }
 
-/** Set the App Store primary/secondary categories (and subcategories) on the App Info. */
+/**
+ * Set the App Store primary/secondary categories (and subcategories) on the App
+ * Info. Only the selected slots are sent: apple-utils' `updateCategoriesAsync`
+ * would clear the others.
+ */
 export const setCategories = (
   ctx: AppleUtils.RequestContext,
   appId: string,
@@ -137,8 +157,23 @@ export const setCategories = (
 ) =>
   Effect.gen(function* () {
     const info = yield* getEditableAppInfo(ctx, appId);
-    const updated = yield* wrapConnect("apple-update-categories", async () =>
-      info.updateCategoriesAsync(selection),
+    yield* patchAscResource({
+      ctx,
+      step: "apple-update-categories",
+      type: "appInfos",
+      id: info.id,
+      relationships: Object.fromEntries(
+        Object.entries<string>({ ...selection }).map(([slot, id]) => [
+          slot,
+          ascRelation("appCategories", id),
+        ]),
+      ),
+    });
+    const updated = yield* wrapConnect("apple-get-app-info", async () =>
+      AppleUtils.AppInfo.infoAsync(ctx, {
+        id: info.id,
+        query: { includes: ["primaryCategory", "secondaryCategory"] },
+      }),
     );
     return {
       appInfoId: updated.id,
@@ -153,13 +188,16 @@ export interface CategoryView {
 }
 
 /** List the valid App Store category ids for a platform (a static reference catalog). */
-export const listCategories = (
-  ctx: AppleUtils.RequestContext,
-  platform: AppleUtils.BundleIdPlatform,
-) =>
+export const listCategories = (ctx: AppleUtils.RequestContext, platform: AppleUtils.Platform) =>
   wrapConnect("apple-list-categories", async () =>
     AppleUtils.AppCategory.getAsync(ctx, {
-      query: { filter: { platforms: [platform] }, limit: 200 },
+      query: {
+        filter: {
+          // eslint-disable-next-line typescript/no-unsafe-type-assertion, typescript/no-unsafe-enum-assignment -- apple-utils types this filter with the App ID platforms, but the endpoint takes the store ones
+          platforms: [platform as string as AppleUtils.BundleIdPlatform],
+        },
+        limit: 200,
+      },
     }),
   ).pipe(
     Effect.map((categories) =>

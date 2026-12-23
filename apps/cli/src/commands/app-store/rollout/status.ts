@@ -24,7 +24,7 @@ export const rolloutStatusCommand = Command.make(
       const session = yield* openAscSession(args);
       const view = yield* rolloutStatus(session.ctx, session.appId, platform);
       if (view === null) {
-        yield* printHuman("No phased release is configured for this version.");
+        yield* printHuman("No phased release is configured.");
         return { rollout: null };
       }
       yield* renderRollout(view);
@@ -32,4 +32,4 @@ export const rolloutStatusCommand = Command.make(
     },
     runCommand({ json: "value" }),
   ),
-).pipe(Command.withDescription("Show the phased release progress for the rollout version"));
+).pipe(Command.withDescription("Show the progress of the running or configured phased release"));

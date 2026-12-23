@@ -18,7 +18,7 @@ export const availabilityShowCommand = Command.make(
       yield* printHuman(`Available in ${territories.length} territories.`);
       yield* printHumanList(
         ["Territory", "Currency"],
-        territories.map((territory) => [territory.id, territory.currency]),
+        territories.map((territory) => [territory.id, territory.currency ?? "—"]),
         "Not available in any territory.",
       );
       return { count: territories.length, items: territories };

@@ -3,12 +3,9 @@ import AppleUtils from "@expo/apple-utils";
 import { Effect } from "effect";
 import { Command, Flag } from "effect/cli";
 
-import {
-  ASC_COMMON_ARGS,
-  coerceEnum,
-  openAscSession,
-} from "../../../application/app-store-connect";
+import { APPLE_ID_APP_ARGS, coerceEnum } from "../../../application/app-store-connect";
 import { setPrivacy } from "../../../application/app-store-privacy";
+import { openCookieAppSession } from "../../../application/asc-cookie-session";
 import { InvalidArgumentError } from "../../../lib/exit-codes";
 import { asJsonArray, asJsonObject, readJsonInput } from "../../../lib/json-input";
 import { printHuman } from "../../../lib/output";
@@ -36,7 +33,7 @@ const optionalRowEnum = <V extends string>(
 export const privacySetCommand = Command.make(
   "set",
   {
-    ...ASC_COMMON_ARGS,
+    ...APPLE_ID_APP_ARGS,
     from: Flag.String("from").pipe(
       Flag.withDescription(
         'JSON file path or inline JSON: an array of { "category", "protection"?, "purpose"? } (required)',
@@ -79,7 +76,7 @@ export const privacySetCommand = Command.make(
       if (rows.length === 0) {
         return yield* new InvalidArgumentError({ message: "--from contained no data usages." });
       }
-      const session = yield* openAscSession(args);
+      const session = yield* openCookieAppSession(args);
       const result = yield* setPrivacy(session.ctx, session.appId, rows);
       yield* printHuman(
         `Replaced App Privacy declarations (cleared ${String(result.cleared)}, created ${String(result.created)}). Run \`app-store privacy publish\` to make the label public.`,

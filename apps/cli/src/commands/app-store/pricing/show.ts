@@ -23,9 +23,10 @@ export const pricingShowCommand = Command.make(
         `Base territory: ${pricing.baseTerritory ?? "—"} · automatic prices: ${pricing.automaticPriceCount}`,
       );
       yield* printHumanList(
-        ["Territory", "Price point", "Start date"],
+        ["Territory", "Price", "Price point", "Start date"],
         pricing.manualPrices.map((price) => [
           price.territory ?? "—",
+          price.customerPrice ?? "—",
           price.pricePoint ?? "—",
           price.startDate ?? "immediate",
         ]),

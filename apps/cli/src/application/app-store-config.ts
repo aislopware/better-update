@@ -16,7 +16,11 @@ import type AppleUtils from "@expo/apple-utils";
 import { wrapConnect } from "../lib/apple-asc-connect";
 import { AppStoreError, InvalidArgumentError } from "../lib/exit-codes";
 import { asJsonArray, asJsonObject } from "../lib/json-input";
-import { getEditableVersion, localizeVersion } from "./app-store-versions";
+import {
+  getEditableVersion,
+  resolveVersionLocalizations,
+  writeVersionLocalization,
+} from "./app-store-versions";
 
 /** One locale's copy in the config document. */
 export interface LocalizationDoc {
@@ -102,7 +106,7 @@ const parseLocalization = (entry: unknown, index: number) =>
     for (const field of COPY_FIELDS) {
       copy[field] = yield* readField(object, field);
     }
-    return { locale: locale.trim(), copy } as const;
+    return { locale: locale.trim(), copy: compact(copy) } as const;
   });
 
 export interface PushConfigResult {
@@ -112,9 +116,10 @@ export interface PushConfigResult {
 }
 
 /**
- * Apply a config document to the editable version: set each locale's copy via
- * {@link localizeVersion}. Locales whose entry carries no copy fields are skipped
- * (reported), so a round-tripped pull→push of an empty locale is a no-op.
+ * Apply a config document to the editable version, one locale at a time in
+ * document order. The version and its localizations are read once. Locales whose
+ * entry carries no copy fields are skipped (reported), so a round-tripped
+ * pull→push of an empty locale is a no-op.
  */
 export const pushConfig = (
   ctx: AppleUtils.RequestContext,
@@ -133,16 +138,29 @@ export const pushConfig = (
         message: "config.localizations is empty — nothing to push.",
       });
     }
-    const applied: string[] = [];
-    const skipped: string[] = [];
-    for (const entry of entries) {
-      const fields = compact(entry.copy);
-      if (Object.keys(fields).length === 0) {
-        skipped.push(entry.locale);
-      } else {
-        yield* localizeVersion(ctx, appId, platform, { locale: entry.locale, ...fields });
-        applied.push(entry.locale);
+    const isEmpty = ({ copy }: (typeof entries)[number]) => Object.keys(copy).length === 0;
+    const skipped = entries.filter(isEmpty).map((entry) => entry.locale);
+    const toApply = entries.filter((entry) => !isEmpty(entry));
+    if (toApply.length > 0) {
+      const { versionId, localizationIds } = yield* resolveVersionLocalizations(
+        ctx,
+        appId,
+        platform,
+      );
+      for (const { locale, copy } of toApply) {
+        const localizationId = yield* writeVersionLocalization(ctx, {
+          versionId,
+          localizationId: localizationIds.get(locale),
+          locale,
+          copy,
+        });
+        // A locale listed twice must update what its first entry created.
+        localizationIds.set(locale, localizationId);
       }
     }
-    return { applied: applied.length, locales: applied, skipped } satisfies PushConfigResult;
+    return {
+      applied: toApply.length,
+      locales: toApply.map((entry) => entry.locale),
+      skipped,
+    } satisfies PushConfigResult;
   });

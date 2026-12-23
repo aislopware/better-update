@@ -2,6 +2,8 @@ import { compact, toOptional } from "@better-update/type-guards";
 import { Effect } from "effect";
 import { Command, Flag } from "effect/cli";
 
+import type { BuildWithArtifact } from "@better-update/api";
+
 import { runAndroidGooglePlayUpload } from "../../application/android-play-submit";
 import { needsTestFlightConfig } from "../../application/ios-testflight-config";
 import { ensureAscAppForSubmit } from "../../application/submit-asc-app";
@@ -9,7 +11,13 @@ import {
   ensureAscApiKeyForSubmit,
   resolveAscUploadCredentials,
 } from "../../application/submit-asc-key";
-import { createSubmissionViaApi } from "../../application/submit-flow";
+import {
+  createSubmissionViaApi,
+  resubmitCommand,
+  submittedResult,
+  testFlightFailure,
+} from "../../application/submit-flow";
+import { APPLE_APP_SPECIFIC_PASSWORD_ENV } from "../../application/submit-ios-altool";
 import {
   fallbackPasswordAuth,
   hasAppleAppSpecificPassword,
@@ -17,7 +25,8 @@ import {
   runIosSubmit,
 } from "../../application/submit-ios-upload";
 import { readSubmitProfile } from "../../lib/eas-json";
-import { InvalidArgumentError } from "../../lib/exit-codes";
+import { resolveAndroidSubmitProfile } from "../../lib/eas-submit-config";
+import { InvalidArgumentError, MissingCredentialsError } from "../../lib/exit-codes";
 import { readExpoConfig } from "../../lib/expo-config";
 import { printHuman } from "../../lib/output";
 import { optionalFlag } from "../../lib/params";
@@ -27,16 +36,41 @@ import { apiClient } from "../../services/api-client";
 import { CliRuntime } from "../../services/cli-runtime";
 
 import type { IosSubmitOutcome } from "../../application/submit-ios-upload";
-import type {
-  EasAndroidSubmitProfile,
-  EasIosSubmitProfile,
-  EasSubmitProfile,
-} from "../../lib/eas-config";
+import type { EasAndroidSubmitProfile, EasIosSubmitProfile } from "../../lib/eas-config";
 import type { ApiClient } from "../../services/api-client";
 
 const PLATFORMS = ["ios", "android"] as const;
 
-const resolveArchive = (
+/** What App Store Connect and Google Play take; the upload of anything else is refused at its end. */
+const STORE_BUILDS = {
+  ios: { distribution: "app-store", format: "ipa", label: "app-store build (.ipa)" },
+  android: { distribution: "play-store", format: "aab", label: "play-store build (.aab)" },
+} as const;
+
+/** The build's archive, or a failure before anything is downloaded. */
+const storeBuildArchive = (api: ApiClient, platform: "ios" | "android", build: BuildWithArtifact) =>
+  Effect.gen(function* () {
+    if (build.platform !== platform) {
+      return yield* new InvalidArgumentError({
+        message: `Build ${build.id} is a ${build.platform} build; this is a ${platform} submission.`,
+      });
+    }
+    const wanted = STORE_BUILDS[platform];
+    if (build.distribution !== wanted.distribution || build.artifact?.format !== wanted.format) {
+      return yield* new InvalidArgumentError({
+        message: `Build ${build.id} is a ${build.distribution} build (.${build.artifact?.format ?? "unknown"}); an ${platform} submission needs an ${wanted.label}.`,
+      });
+    }
+    const link = yield* api.builds.getInstallLink({ params: { id: build.id } });
+    return {
+      archiveSource: "build" as const,
+      archiveUrl: link.artifactUrl,
+      buildId: build.id,
+      bundleId: toOptional(build.bundleId),
+    };
+  });
+
+export const resolveArchive = (
   api: ApiClient,
   projectId: string,
   platform: "ios" | "android",
@@ -65,40 +99,30 @@ const resolveArchive = (
       };
     }
     if (args.id !== undefined) {
-      // A build of another platform (a macOS DMG, an Android bundle for an iOS
-      // submit) would only fail later, inside the store upload.
       const build = yield* api.builds.get({ params: { id: args.id } });
-      if (build.platform !== platform) {
+      // The server refuses to record it, but only once the store has the binary.
+      if (build.projectId !== projectId) {
         return yield* new InvalidArgumentError({
-          message: `Build ${args.id} is a ${build.platform} build; this is a ${platform} submission.`,
+          message: `Build ${build.id} belongs to another project; run submit from that project.`,
         });
       }
-      const link = yield* api.builds.getInstallLink({ params: { id: args.id } });
-      return {
-        archiveSource: "build" as const,
-        archiveUrl: link.artifactUrl,
-        buildId: args.id,
-        bundleId: toOptional(build.bundleId),
-      };
+      return yield* storeBuildArchive(api, platform, build);
     }
     if (args.latest) {
       const { items } = yield* api.builds.list({
-        query: { projectId, limit: 1, platform: [platform], sort: "-createdAt" },
+        query: { projectId, limit: 1, platform: [platform], audience: "store", sort: "-createdAt" },
       });
       const [latest] = items;
       if (latest === undefined) {
-        yield* printHuman(`No builds found for platform ${platform}`);
-        return null;
+        return yield* new InvalidArgumentError({
+          message: `No store build found for ${platform}: --latest looks for the newest ${STORE_BUILDS[platform].label}. Build with a store profile, or pass --path or --url.`,
+        });
       }
-      const link = yield* api.builds.getInstallLink({ params: { id: latest.id } });
-      return {
-        archiveSource: "build" as const,
-        archiveUrl: link.artifactUrl,
-        buildId: latest.id,
-        bundleId: toOptional(latest.bundleId),
-      };
+      return yield* storeBuildArchive(api, platform, latest);
     }
-    return null;
+    return yield* new InvalidArgumentError({
+      message: "No archive to submit. Pass one of --latest, --id, --path, or --url.",
+    });
   });
 
 /**
@@ -141,7 +165,7 @@ const buildIosCreatePayload = (
 const resolveIosCreatePayload = (args: RunArgs) =>
   Effect.gen(function* () {
     const bundleIdentifier = yield* resolveSubmitBundleIdentifier({
-      iosProfile: args.easProfile.ios,
+      iosProfile: args.iosProfile,
       buildBundleId: args.archive.bundleId,
       projectRoot: args.projectRoot,
     });
@@ -151,7 +175,7 @@ const resolveIosCreatePayload = (args: RunArgs) =>
           "iOS submit needs a bundle identifier: set ios.bundleIdentifier in the eas.json submit profile or in your Expo config, or submit a build that recorded one (--id / --latest).",
       });
     }
-    return buildIosCreatePayload(bundleIdentifier, args.easProfile.ios, args.whatToTest);
+    return buildIosCreatePayload(bundleIdentifier, args.iosProfile, args.whatToTest);
   });
 
 const buildAndroidCreatePayload = (androidProfile: EasAndroidSubmitProfile | undefined) => {
@@ -167,12 +191,14 @@ const buildAndroidCreatePayload = (androidProfile: EasAndroidSubmitProfile | und
   });
 };
 
-interface RunArgs {
+export interface RunArgs {
   readonly platform: "ios" | "android";
   readonly profile: string;
   /** Project root holding `eas.json`, for persisting an auto-resolved ASC key. */
   readonly projectRoot: string;
-  readonly easProfile: EasSubmitProfile;
+  readonly iosProfile: EasIosSubmitProfile | undefined;
+  /** Checked, and only resolved for an Android submit. */
+  readonly androidProfile: EasAndroidSubmitProfile | undefined;
   readonly archive: {
     readonly archiveSource: "build" | "path" | "url";
     readonly archiveUrl: string;
@@ -184,13 +210,19 @@ interface RunArgs {
   readonly serviceAccountKeyId?: string;
 }
 
+const missingUploadCredentials = (reason: string) =>
+  new MissingCredentialsError({
+    message: `Nothing was uploaded: ${reason}. Set ascApiKeyId in the eas.json submit profile, or appleId there together with the ${APPLE_APP_SPECIFIC_PASSWORD_ENV} environment variable.`,
+    hint: "Create a key with `better-update credentials generate asc-key`, or run `better-update credentials unlock` if the vault is locked.",
+  });
+
 /**
  * Run the iOS upload branch: resolve upload auth (stored key, app-specific
  * password, or an interactively-created ASC key), decrypt the `.p8` once,
  * resolve (or create) the ASC app, then upload — via the App Store Connect
  * Build Upload API when an ASC key is available (with progress), else `altool`.
- * Returns `null` when the submission was only queued (no client upload ran),
- * otherwise the submit outcome (build version + whether metadata was applied).
+ * Returns the submit outcome (build version + whether metadata was applied);
+ * without a usable upload credential it fails, because nothing was uploaded.
  */
 const submitIosBranch = (params: {
   readonly api: ApiClient;
@@ -205,7 +237,7 @@ const submitIosBranch = (params: {
   Effect.gen(function* () {
     const { api, iosProfile, iosConfig } = params;
     // When nothing is configured, reuse a stored ASC key or offer to create one
-    // from the Apple ID session (interactive only) before falling back to queuing.
+    // from the Apple ID session (interactive only).
     const auth =
       resolveIosUploadAuth({
         appleId: iosProfile?.appleId,
@@ -223,10 +255,9 @@ const submitIosBranch = (params: {
           : ({ kind: "asc-api-key", ascApiKeyId: resolvedKeyId } as const);
       }));
     if (auth === null) {
-      yield* printHuman(
-        "iOS submission queued. Add ascApiKeyId to the eas.json submit profile, or set appleId + the EXPO_APPLE_APP_SPECIFIC_PASSWORD env var, to enable the client-side store upload.",
+      return yield* missingUploadCredentials(
+        `submit profile "${params.profile}" has no App Store Connect credentials`,
       );
-      return null;
     }
 
     // Decrypt the ASC `.p8` once so the vault is unlocked a single time and the
@@ -249,10 +280,9 @@ const submitIosBranch = (params: {
         hasAppSpecificPassword: hasAppleAppSpecificPassword(),
       });
       if (passwordAuth === null) {
-        yield* printHuman(
-          "iOS submission queued — the ASC API key could not be prepared for upload.",
+        return yield* missingUploadCredentials(
+          `the App Store Connect API key ${auth.ascApiKeyId} could not be prepared`,
         );
-        return null;
       }
       yield* printHuman(
         "The ASC API key could not be prepared — falling back to the Apple ID app-specific password upload.",
@@ -305,9 +335,9 @@ const submitIosBranch = (params: {
 // history. iOS records even when TestFlight config failed (metadataComplete=false)
 // so the dashboard shows the uploaded-but-incomplete build, then re-raises the
 // config error; the record is keyed on buildVersion so a re-run updates it.
-const runFlow = (api: ApiClient, projectId: string, args: RunArgs) =>
+export const runFlow = (api: ApiClient, projectId: string, args: RunArgs) =>
   Effect.gen(function* () {
-    const androidConfig = buildAndroidCreatePayload(args.easProfile.android);
+    const androidConfig = buildAndroidCreatePayload(args.androidProfile);
 
     // Resolved only for an iOS submit, so it doubles as the platform check.
     const iosConfig = args.platform === "ios" ? yield* resolveIosCreatePayload(args) : undefined;
@@ -320,48 +350,65 @@ const runFlow = (api: ApiClient, projectId: string, args: RunArgs) =>
         profile: args.profile,
         archive: args.archive,
         whatToTest: args.whatToTest,
-        iosProfile: args.easProfile.ios,
+        iosProfile: args.iosProfile,
         iosConfig,
       });
-      // Queued / skipped (no auth configured) — nothing was uploaded, so record nothing.
-      if (iosOutcome === null) {
-        return;
-      }
     }
 
+    let versionCode: number | undefined = undefined;
     if (args.platform === "android") {
-      if (args.easProfile.android === undefined) {
+      if (args.androidProfile === undefined) {
         return yield* new InvalidArgumentError({
           message: "Android submit requires an android submit profile in eas.json.",
         });
       }
       yield* printHuman("Uploading bundle to Google Play locally...");
       const serviceAccountKeyId =
-        args.serviceAccountKeyId ?? args.easProfile.android.serviceAccountKeyId;
-      yield* runAndroidGooglePlayUpload({
+        args.serviceAccountKeyId ?? args.androidProfile.serviceAccountKeyId;
+      const uploaded = yield* runAndroidGooglePlayUpload({
         api,
         archive: { source: args.archive.archiveSource, value: args.archive.archiveUrl },
-        androidProfile: args.easProfile.android,
+        androidProfile: args.androidProfile,
         serviceAccountKeyId,
       });
+      ({ versionCode } = uploaded);
     }
 
+    const { buildId } = args.archive;
+    const rerun =
+      buildId === undefined
+        ? undefined
+        : resubmitCommand({
+            platform: args.platform,
+            profileName: args.profile,
+            buildId,
+            whatToTest: args.whatToTest,
+          });
     const submission = yield* createSubmissionViaApi(api, {
       projectId,
       platform: args.platform,
       profileName: args.profile,
       archiveSource: args.archive.archiveSource,
-      buildId: args.archive.buildId,
+      buildId,
       archiveUrl: args.archive.archiveUrl,
       ...compact({ iosConfig, androidConfig }),
       metadataComplete: iosOutcome === null ? true : iosOutcome.metadataApplied,
-      ...compact({ buildVersion: toOptional(iosOutcome?.buildVersion) }),
+      buildVersion: toOptional(iosOutcome?.buildVersion),
+      versionCode,
+      resubmitCommand: rerun,
+      ...compact({ metadataError: iosOutcome?.metadataError }),
     });
     yield* printHuman(`Submission recorded: ${submission.id}`);
     if (iosOutcome?.metadataError) {
-      return yield* iosOutcome.metadataError;
+      return yield* testFlightFailure({
+        error: iosOutcome.metadataError,
+        buildId,
+        buildVersion: toOptional(iosOutcome.buildVersion),
+        submissionId: submission.id,
+        resubmitCommand: rerun,
+      });
     }
-    return submission;
+    return submittedResult(submission);
   });
 
 export const submitCommand = Command.make(
@@ -375,10 +422,15 @@ export const submitCommand = Command.make(
       Flag.withDefault("production"),
     ),
     latest: Flag.Boolean("latest").pipe(
-      Flag.withDescription("Submit the latest build for the platform"),
+      Flag.withDescription(
+        "Submit the latest store build for the platform (app-store .ipa or play-store .aab)",
+      ),
       Flag.withDefault(false),
     ),
-    id: Flag.String("id").pipe(Flag.withDescription("Submit a specific build by ID"), optionalFlag),
+    id: Flag.String("id").pipe(
+      Flag.withDescription("Submit a specific store build by ID"),
+      optionalFlag,
+    ),
     path: Flag.String("path").pipe(
       Flag.withDescription("Submit a local IPA/AAB at this path (URL or file://)"),
       optionalFlag,
@@ -398,37 +450,39 @@ export const submitCommand = Command.make(
       optionalFlag,
     ),
   },
-  Effect.fn(function* (args) {
-    const { platform } = args;
+  Effect.fn(
+    function* (args) {
+      const { platform } = args;
 
-    const projectId = yield* readProjectId;
-    const api = yield* apiClient;
-    const runtime = yield* CliRuntime;
-    const projectRoot = yield* runtime.cwd;
-    const easProfile = yield* readSubmitProfile(projectRoot, args.profile);
+      const projectId = yield* readProjectId;
+      const api = yield* apiClient;
+      const runtime = yield* CliRuntime;
+      const projectRoot = yield* runtime.cwd;
+      const easProfile = yield* readSubmitProfile(projectRoot, args.profile);
+      const androidProfile =
+        platform === "android"
+          ? yield* resolveAndroidSubmitProfile(easProfile, args.profile)
+          : undefined;
 
-    const archive = yield* resolveArchive(api, projectId, platform, {
-      id: args.id,
-      path: args.path,
-      url: args.url,
-      latest: args.latest,
-    });
-    if (archive === null) {
-      return yield* new InvalidArgumentError({
-        message: "No archive resolved. Pass one of --latest, --id, --path, or --url.",
+      const archive = yield* resolveArchive(api, projectId, platform, {
+        id: args.id,
+        path: args.path,
+        url: args.url,
+        latest: args.latest,
       });
-    }
-
-    yield* runFlow(api, projectId, {
-      platform,
-      profile: args.profile,
-      projectRoot,
-      easProfile,
-      archive,
-      ...compact({
-        whatToTest: args["what-to-test"],
-        serviceAccountKeyId: args["service-account-key-id"],
-      }),
-    });
-  }, runCommand()),
+      return yield* runFlow(api, projectId, {
+        platform,
+        profile: args.profile,
+        projectRoot,
+        iosProfile: easProfile.ios,
+        androidProfile,
+        archive,
+        ...compact({
+          whatToTest: args["what-to-test"],
+          serviceAccountKeyId: args["service-account-key-id"],
+        }),
+      });
+    },
+    runCommand({ json: "value" }),
+  ),
 ).pipe(Command.withDescription("Submit a build to App Store Connect or Google Play"));

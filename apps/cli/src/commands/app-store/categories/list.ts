@@ -1,10 +1,10 @@
-import AppleUtils from "@expo/apple-utils";
 import { Effect } from "effect";
-import { Command, Flag } from "effect/cli";
+import { Command } from "effect/cli";
 
 import {
   ASC_COMMON_ARGS,
-  coerceEnum,
+  ASC_PLATFORM_FLAG,
+  normalizePlatform,
   openAscSession,
 } from "../../../application/app-store-connect";
 import { listCategories } from "../../../application/app-store-info";
@@ -15,18 +15,11 @@ export const categoriesListCommand = Command.make(
   "list",
   {
     ...ASC_COMMON_ARGS,
-    platform: Flag.String("platform").pipe(
-      Flag.withDescription("Platform: IOS (default), MAC_OS, UNIVERSAL, SERVICES"),
-      Flag.withDefault("IOS"),
-    ),
+    platform: ASC_PLATFORM_FLAG,
   },
   Effect.fn(
     function* (args) {
-      const platform = yield* coerceEnum<AppleUtils.BundleIdPlatform>(
-        AppleUtils.BundleIdPlatform,
-        args.platform.toUpperCase(),
-        "--platform",
-      );
+      const platform = yield* normalizePlatform(args.platform);
       const session = yield* openAscSession(args);
       const categories = yield* listCategories(session.ctx, platform);
       yield* printHumanList(

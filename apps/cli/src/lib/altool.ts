@@ -3,51 +3,12 @@
  * throwing (failures come back as an {@link ExecResult} with a non-zero exit), and
  * extract the real failure reason from altool's `--output-format xml` output.
  */
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { runTool } from "./exec-tool";
 
-import { Effect, Schema } from "effect";
-
-const execFileAsync = promisify(execFile);
-
-export interface ExecResult {
-  readonly exitCode: number;
-  readonly stdout: string;
-  readonly stderr: string;
-}
-
-const ExecErrorSchema = Schema.Struct({
-  code: Schema.optional(Schema.Number),
-  stdout: Schema.optional(Schema.String),
-  stderr: Schema.optional(Schema.String),
-});
+import type { ExecResult } from "./exec-tool";
 
 export const runAltool = (args: readonly string[], extraEnv?: Record<string, string>) =>
-  Effect.tryPromise({
-    try: async (): Promise<ExecResult> => {
-      // `env` replaces (not merges) the child env, so inherit process.env — the
-      // app-specific-password path reads the password from `@env:` at runtime.
-      // `encoding` keeps the promisified overload returning strings, not Buffers.
-      const options = extraEnv
-        ? { encoding: "utf8" as const, env: { ...process.env, ...extraEnv } }
-        : { encoding: "utf8" as const };
-      const { stdout, stderr } = await execFileAsync("xcrun", ["altool", ...args], options);
-      return { exitCode: 0, stdout, stderr };
-    },
-    catch: (error: unknown): ExecResult => {
-      const parsed = Schema.decodeUnknownSync(ExecErrorSchema, { onExcessProperty: "ignore" })(
-        typeof error === "object" && error !== null ? error : {},
-      );
-      // eslint-disable-next-line eslint-js/no-restricted-syntax -- stdout legitimately empty when altool fails fast, distinguished by exitCode
-      const stdout = parsed.stdout ?? "";
-      const stderr = parsed.stderr ?? String(error);
-      return {
-        exitCode: parsed.code ?? 1,
-        stdout,
-        stderr: stderr === "" ? String(error) : stderr,
-      };
-    },
-  }).pipe(Effect.catch((error) => Effect.succeed(error)));
+  runTool("xcrun", ["altool", ...args], extraEnv);
 
 const unescapeXml = (value: string): string =>
   value

@@ -51,8 +51,28 @@ describe(resolveBuild, () => {
       });
       expect(build).toStrictEqual({ id: "b42" });
       expect(mocks.buildGetAsync).toHaveBeenCalledWith(ctx, {
-        query: { filter: { app: "app-1", version: "42" }, limit: 1 },
+        query: { filter: { app: "app-1", version: "42" }, sort: "-uploadedDate", limit: 10 },
+        autoPaginate: false,
       });
+    }),
+  );
+
+  it.effect("refuses to guess when several builds share the CFBundleVersion", () =>
+    Effect.gen(function* () {
+      const build = (id: string, platform: string, version: string) => ({
+        id,
+        attributes: { preReleaseVersion: { attributes: { platform, version } } },
+      });
+      mocks.buildGetAsync.mockResolvedValue([
+        build("b2", "MAC_OS", "2.0"),
+        build("b1", "IOS", "1.0"),
+      ]);
+      const error = yield* Effect.flip(
+        resolveBuild(ctx, "app-1", { buildId: undefined, buildVersion: "42" }),
+      );
+      expect(error.message).toBe(
+        "Build version 42 matches several builds, newest first: b2 (MAC_OS 2.0), b1 (IOS 1.0). Pass --build <id> to pick one.",
+      );
     }),
   );
 
@@ -67,6 +87,7 @@ describe(resolveBuild, () => {
       expect(build).toStrictEqual({ id: "newest" });
       expect(mocks.buildGetAsync).toHaveBeenCalledWith(ctx, {
         query: { filter: { app: "app-1" }, sort: "-uploadedDate", limit: 1 },
+        autoPaginate: false,
       });
     }),
   );

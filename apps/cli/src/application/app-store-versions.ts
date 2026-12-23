@@ -11,6 +11,7 @@ import AppleUtils from "@expo/apple-utils";
 import { Effect } from "effect";
 
 import { wrapConnect } from "../lib/apple-asc-connect";
+import { ascRelation, createAscResource, patchAscResource } from "../lib/asc-rest";
 import { AppStoreError } from "../lib/exit-codes";
 
 /** An App Store version projected to the fields the CLI surfaces. */
@@ -61,15 +62,24 @@ export const ensureVersion = (
 ) =>
   Effect.gen(function* () {
     const app = yield* getApp(ctx, appId);
-    const version = yield* wrapConnect("apple-ensure-version", async () =>
-      app.ensureVersionAsync(versionString, platform),
+    // Not `ensureVersionAsync`: it returns null for a version that already matches,
+    // and the version as it was before a rename.
+    const editable = yield* wrapConnect("apple-get-edit-version", async () =>
+      app.getEditAppStoreVersionAsync({ platform }),
     );
-    if (version === null) {
-      return yield* new AppStoreError({
-        message: `Could not create or resolve App Store version ${versionString}.`,
-      });
+    if (editable === null) {
+      const created = yield* wrapConnect("apple-create-version", async () =>
+        app.createVersionAsync({ versionString, platform }),
+      );
+      return toView(created);
     }
-    return toView(version);
+    if (editable.attributes.versionString === versionString) {
+      return toView(editable);
+    }
+    const renamed = yield* wrapConnect("apple-update-version", async () =>
+      editable.updateAsync({ versionString }),
+    );
+    return toView(renamed);
   });
 
 /**
@@ -112,6 +122,7 @@ const findLatestBuild = (ctx: AppleUtils.RequestContext, appId: string) =>
     const builds = yield* wrapConnect("apple-find-build", async () =>
       AppleUtils.Build.getAsync(ctx, {
         query: { filter: { app: appId }, sort: "-uploadedDate", limit: 1 },
+        autoPaginate: false,
       }),
     );
     const [build] = builds;
@@ -121,47 +132,85 @@ const findLatestBuild = (ctx: AppleUtils.RequestContext, appId: string) =>
     return build;
   });
 
-/** Fetch a build by its CFBundleVersion, or fail if none matches. */
-const findBuildByVersion = (ctx: AppleUtils.RequestContext, appId: string, buildVersion: string) =>
+/** The platform and marketing version a build number belongs to; it is unique only within both. */
+interface BuildScope {
+  readonly platform: AppleUtils.Platform;
+  readonly appVersion: string;
+}
+
+/** A build with what tells it apart from others with the same build number. */
+export interface BuildMatch {
+  readonly id: string;
+  readonly platform: string | null | undefined;
+  readonly appVersion: string | null | undefined;
+}
+
+/** `matches` are newest first. */
+export const ambiguousBuildVersion = (buildVersion: string, matches: readonly BuildMatch[]) => {
+  const list = matches.map(
+    ({ id, platform, appVersion }) =>
+      `${id} (${platform ?? "unknown platform"} ${appVersion ?? "unknown version"})`,
+  );
+  return new AppStoreError({
+    message: `Build version ${buildVersion} matches several builds, newest first: ${list.join(", ")}. Pass --build <id> to pick one.`,
+  });
+};
+
+/**
+ * Fetch a build by its CFBundleVersion. Fails when none matches, and when several
+ * do: without a `scope` nothing says which platform or marketing version is meant.
+ */
+const findBuildByVersion = (
+  ctx: AppleUtils.RequestContext,
+  appId: string,
+  buildVersion: string,
+  scope?: BuildScope,
+) =>
   Effect.gen(function* () {
     const builds = yield* wrapConnect("apple-find-build", async () =>
       AppleUtils.Build.getAsync(ctx, {
-        query: { filter: { app: appId, version: buildVersion }, limit: 1 },
+        query: {
+          filter: {
+            app: appId,
+            version: buildVersion,
+            ...(scope === undefined
+              ? {}
+              : {
+                  "preReleaseVersion.version": scope.appVersion,
+                  "preReleaseVersion.platform": scope.platform,
+                }),
+          },
+          sort: "-uploadedDate",
+          // More than one only to detect and list an ambiguous build number.
+          limit: 10,
+        },
+        autoPaginate: false,
       }),
     );
-    const [build] = builds;
+    const [build, ...others] = builds;
     if (build === undefined) {
+      const target =
+        scope === undefined ? "this app" : `version ${scope.appVersion} on ${scope.platform}`;
       return yield* new AppStoreError({
-        message: `No uploaded build with version ${buildVersion} found for this app.`,
+        message: `No uploaded build with version ${buildVersion} found for ${target}.`,
       });
+    }
+    if (others.length > 0) {
+      return yield* ambiguousBuildVersion(
+        buildVersion,
+        builds.map(({ id, attributes }) => ({
+          id,
+          platform: attributes.preReleaseVersion?.attributes.platform,
+          appVersion: attributes.preReleaseVersion?.attributes.version,
+        })),
+      );
     }
     return build;
   });
 
-/** Resolve an ASC build id from an explicit id, a CFBundleVersion, or the newest upload. */
-export const resolveBuildId = (
-  ctx: AppleUtils.RequestContext,
-  appId: string,
-  selector: BuildSelector,
-) =>
-  Effect.gen(function* () {
-    if (selector.buildId !== undefined) {
-      return selector.buildId;
-    }
-    if (selector.buildVersion !== undefined) {
-      return (yield* findBuildByVersion(ctx, appId, selector.buildVersion)).id;
-    }
-    if (selector.latest === true) {
-      return (yield* findLatestBuild(ctx, appId)).id;
-    }
-    return yield* new AppStoreError({ message: NO_BUILD_SELECTOR });
-  });
-
 /**
  * Resolve a Build *entity* (not just its id) from an explicit ASC build id, a
- * CFBundleVersion ("build number"), or the newest upload (`latest`). The TestFlight
- * build/review commands need the entity to drive its instance methods; `app-store
- * version set` needs only the id via {@link resolveBuildId}.
+ * CFBundleVersion ("build number"), or the newest upload (`latest`).
  */
 export const resolveBuild = (
   ctx: AppleUtils.RequestContext,
@@ -185,7 +234,10 @@ export const resolveBuild = (
   });
 
 export interface SetVersionInput {
+  /** ASC id of the build to attach; wins over `buildVersion`. */
   readonly buildId?: string;
+  /** CFBundleVersion of the build to attach. */
+  readonly buildVersion?: string;
   readonly versionString?: string;
   readonly releaseType?: AppleUtils.ReleaseType;
   readonly earliestReleaseDate?: string;
@@ -194,6 +246,8 @@ export interface SetVersionInput {
 /**
  * Mutate the editable version: attach a build and/or change the version string,
  * release type, and scheduled release date. Returns the version's resulting view.
+ * The build is resolved before anything is written, and attached after a rename,
+ * so that its marketing version matches the App Store version it joins.
  */
 export const setVersion = (
   ctx: AppleUtils.RequestContext,
@@ -203,12 +257,14 @@ export const setVersion = (
 ) =>
   Effect.gen(function* () {
     let current = yield* getEditableVersion(ctx, appId, platform);
-    if (input.buildId !== undefined) {
-      const { buildId } = input;
-      current = yield* wrapConnect("apple-attach-build", async () =>
-        current.updateBuildAsync({ buildId }),
-      );
-    }
+    const buildId =
+      input.buildId ??
+      (input.buildVersion === undefined
+        ? undefined
+        : (yield* findBuildByVersion(ctx, appId, input.buildVersion, {
+            platform,
+            appVersion: input.versionString ?? current.attributes.versionString,
+          })).id);
     const attributes = compact({
       versionString: input.versionString,
       releaseType: input.releaseType,
@@ -217,6 +273,11 @@ export const setVersion = (
     if (Object.keys(attributes).length > 0) {
       current = yield* wrapConnect("apple-update-version", async () =>
         current.updateAsync(attributes),
+      );
+    }
+    if (buildId !== undefined) {
+      current = yield* wrapConnect("apple-attach-build", async () =>
+        current.updateBuildAsync({ buildId }),
       );
     }
     return toView(current);
@@ -232,6 +293,62 @@ export interface LocalizeVersionInput {
   readonly supportUrl?: string;
 }
 
+/** The per-locale copy of a version, without the locale it belongs to. */
+type VersionCopy = Omit<LocalizeVersionInput, "locale">;
+
+/**
+ * Resolve the editable version with the ids of its localizations by locale, which
+ * {@link writeVersionLocalization} needs to tell an update from a create.
+ */
+export const resolveVersionLocalizations = (
+  ctx: AppleUtils.RequestContext,
+  appId: string,
+  platform: AppleUtils.Platform,
+) =>
+  Effect.gen(function* () {
+    const version = yield* getEditableVersion(ctx, appId, platform);
+    const localizations = yield* wrapConnect("apple-list-localizations", async () =>
+      version.getLocalizationsAsync(),
+    );
+    return {
+      versionId: version.id,
+      localizationIds: new Map(localizations.map((loc) => [loc.attributes.locale, loc.id])),
+    };
+  });
+
+/**
+ * Write one locale's copy, creating the localization when `localizationId` is
+ * undefined. Only the provided fields are written: apple-utils' `updateAsync`
+ * would clear the others. Returns the localization id.
+ */
+export const writeVersionLocalization = (
+  ctx: AppleUtils.RequestContext,
+  target: {
+    readonly versionId: string;
+    readonly localizationId: string | undefined;
+    readonly locale: string;
+    readonly copy: VersionCopy;
+  },
+) => {
+  const type = "appStoreVersionLocalizations";
+  const { localizationId, copy } = target;
+  return localizationId === undefined
+    ? createAscResource({
+        ctx,
+        step: "apple-create-localization",
+        type,
+        attributes: { locale: target.locale, ...copy },
+        relationships: { appStoreVersion: ascRelation("appStoreVersions", target.versionId) },
+      })
+    : patchAscResource({
+        ctx,
+        step: "apple-update-localization",
+        type,
+        id: localizationId,
+        attributes: { ...copy },
+      }).pipe(Effect.as(localizationId));
+};
+
 /**
  * Set per-locale metadata on the editable version, creating the localization if
  * the app has none for that locale yet. Only the provided fields are written.
@@ -243,30 +360,20 @@ export const localizeVersion = (
   input: LocalizeVersionInput,
 ) =>
   Effect.gen(function* () {
-    const version = yield* getEditableVersion(ctx, appId, platform);
-    const localizations = yield* wrapConnect("apple-list-localizations", async () =>
-      version.getLocalizationsAsync(),
-    );
-    const existing = localizations.find((loc) => loc.attributes.locale === input.locale);
-    const attributes = compact({
-      whatsNew: input.whatsNew,
-      description: input.description,
-      keywords: input.keywords,
-      promotionalText: input.promotionalText,
-      marketingUrl: input.marketingUrl,
-      supportUrl: input.supportUrl,
-    });
-    if (Object.keys(attributes).length === 0) {
+    const { locale, ...provided } = input;
+    const copy = compact(provided);
+    if (Object.keys(copy).length === 0) {
       return yield* new AppStoreError({
         message:
           "Nothing to set. Pass at least one of --whats-new, --description, --keywords, --promotional-text, --marketing-url, --support-url.",
       });
     }
-    const target =
-      existing ??
-      (yield* wrapConnect("apple-create-localization", async () =>
-        version.createLocalizationAsync({ locale: input.locale }),
-      ));
-    yield* wrapConnect("apple-update-localization", async () => target.updateAsync(attributes));
-    return { locale: input.locale, versionId: version.id, fields: Object.keys(attributes) };
+    const { versionId, localizationIds } = yield* resolveVersionLocalizations(ctx, appId, platform);
+    yield* writeVersionLocalization(ctx, {
+      versionId,
+      localizationId: localizationIds.get(locale),
+      locale,
+      copy,
+    });
+    return { locale, versionId, fields: Object.keys(copy) };
   });

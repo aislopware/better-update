@@ -27,4 +27,9 @@ export const appStoreCancelCommand = Command.make(
     },
     runCommand({ json: "value" }),
   ),
-).pipe(Command.withDescription("Cancel the app's in-progress App Review submission"));
+).pipe(
+  Command.withDescription(
+    "Cancel the app's in-progress App Review submission, pulling the version back from review",
+  ),
+  Command.withAlias("reject"),
+);

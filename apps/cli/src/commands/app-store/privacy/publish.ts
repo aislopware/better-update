@@ -1,19 +1,20 @@
 import { Effect } from "effect";
 import { Command } from "effect/cli";
 
-import { ASC_COMMON_ARGS, openAscSession } from "../../../application/app-store-connect";
+import { APPLE_ID_APP_ARGS } from "../../../application/app-store-connect";
 import { publishPrivacy } from "../../../application/app-store-privacy";
+import { openCookieAppSession } from "../../../application/asc-cookie-session";
 import { printHuman } from "../../../lib/output";
 import { runCommand } from "../../../lib/run-command";
 
 export const privacyPublishCommand = Command.make(
   "publish",
   {
-    ...ASC_COMMON_ARGS,
+    ...APPLE_ID_APP_ARGS,
   },
   Effect.fn(
     function* (args) {
-      const session = yield* openAscSession(args);
+      const session = yield* openCookieAppSession(args);
       const result = yield* publishPrivacy(session.ctx, session.appId, true);
       yield* printHuman("Published the App Privacy label.");
       return result;

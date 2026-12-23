@@ -10,6 +10,7 @@ import AppleUtils from "@expo/apple-utils";
 import { Effect } from "effect";
 
 import { wrapConnect } from "../lib/apple-asc-connect";
+import { patchAscResource } from "../lib/asc-rest";
 import { AppStoreError, InvalidArgumentError } from "../lib/exit-codes";
 import { coerceEnum } from "./app-store-connect";
 import { getApp } from "./app-store-versions";
@@ -53,12 +54,18 @@ const FIELD_SPECS: Record<string, object | "boolean" | "string"> = {
 
 const WRITABLE_KEYS: readonly string[] = Object.keys(FIELD_SPECS);
 
+/** Fields without a "none" answer: only an explicit `null` can clear them. */
+const NULLABLE_KEYS: ReadonlySet<string> = new Set(["kidsAgeBand", "developerAgeRatingInfoUrl"]);
+
 /** Validate one authored field value against its {@link FIELD_SPECS} entry. */
 const validateField = (
   key: string,
   value: unknown,
   spec: object | "boolean" | "string",
 ): Effect.Effect<void, InvalidArgumentError> => {
+  if (value === null && NULLABLE_KEYS.has(key)) {
+    return Effect.void;
+  }
   if (spec === "boolean") {
     return typeof value === "boolean"
       ? Effect.void
@@ -114,6 +121,8 @@ export const getAgeRating = (ctx: AppleUtils.RequestContext, appId: string) =>
  * Apply an age-rating declaration authored as JSON. Each field's value is
  * validated against its expected enum/type before any write; unknown keys (and
  * the two API-removed `never` fields) are ignored and reported, not rejected.
+ * Fields the document leaves out keep their current answer; `null` clears
+ * `kidsAgeBand` and `developerAgeRatingInfoUrl`.
  */
 export const setAgeRating = (
   ctx: AppleUtils.RequestContext,
@@ -133,9 +142,13 @@ export const setAgeRating = (
     for (const [key, value] of applied) {
       yield* validateField(key, value, FIELD_SPECS[key] ?? "string");
     }
-    const payload = Object.fromEntries(applied);
-    yield* wrapConnect("apple-update-age-rating", async () =>
-      declaration.updateAsync(payload as Parameters<typeof declaration.updateAsync>[0]),
-    );
+    // Not `declaration.updateAsync`: it answers NONE/false for every field left out.
+    yield* patchAscResource({
+      ctx,
+      step: "apple-update-age-rating",
+      type: "ageRatingDeclarations",
+      id: declaration.id,
+      attributes: Object.fromEntries(applied),
+    });
     return { id: declaration.id, applied: applied.map(([key]) => key), ignored };
   });

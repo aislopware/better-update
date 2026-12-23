@@ -87,7 +87,7 @@ const run = (
       credentials: CREDS,
       projectRoot: "/proj",
       profileName: "production",
-      bundleIdentifier: "com.acme.app",
+      bundleIdentifier: "com.example.app",
       appName: overrides.appName,
       defaultAppName: overrides.defaultAppName,
       sku: undefined,
@@ -107,7 +107,12 @@ const run = (
 beforeEach(() => {
   mocks.setSubmit.mockReturnValue(Effect.succeed("/proj/eas.json"));
   mocks.ensureLoggedIn.mockReturnValue(
-    Effect.succeed({ username: "u@acme.com", teamId: "TEAM1234", teamName: "Acme", providerId: 1 }),
+    Effect.succeed({
+      username: "user@example.com",
+      teamId: "TEAM1234",
+      teamName: "Example Team",
+      providerId: 1,
+    }),
   );
   // Default: app.json carries an `expo.name`; the prompt accepts whatever it's pre-filled with.
   mocks.readExpoConfig.mockReturnValue(Effect.succeed({ name: "Expo Config Name" }));
@@ -157,7 +162,7 @@ describe(ensureAscAppForSubmit, () => {
       mocks.promptConfirm.mockReturnValue(Effect.succeed(true));
       mocks.appCreateAsync.mockResolvedValue({ id: "6700000002" });
 
-      const result = yield* run(true, { appName: "Rockxy" });
+      const result = yield* run(true, { appName: "Example App" });
 
       expect(result).toBe("6700000002");
       expect(mocks.ensureLoggedIn).toHaveBeenCalledTimes(1);
@@ -166,12 +171,12 @@ describe(ensureAscAppForSubmit, () => {
         { name: string; bundleId: string; sku: string; platforms: string[]; companyName?: string },
       ];
       expect(createProps).toMatchObject({
-        name: "Rockxy",
-        bundleId: "com.acme.app",
-        sku: "com.acme.app",
+        name: "Example App",
+        bundleId: "com.example.app",
+        sku: "com.example.app",
         platforms: ["IOS"],
         // Brand-new org accounts need a company name; defaults to the team name.
-        companyName: "Acme",
+        companyName: "Example Team",
       });
       expect(mocks.setSubmit).toHaveBeenCalledWith("/proj", "production", "6700000002");
     }),
@@ -206,15 +211,15 @@ describe(ensureAscAppForSubmit, () => {
         Effect.fail({ _tag: "ProjectNotLinkedError", message: "no expo" }),
       );
 
-      const result = yield* run(true, { defaultAppName: "Rockxy" });
+      const result = yield* run(true, { defaultAppName: "Example App" });
 
       expect(result).toBe("6700000004");
       expect(mocks.promptText).toHaveBeenCalledWith(expect.any(String), {
-        initialValue: "Rockxy",
+        initialValue: "Example App",
         validate: expect.any(Function),
       });
       const [, createProps] = mocks.appCreateAsync.mock.calls[0] as [unknown, { name: string }];
-      expect(createProps.name).toBe("Rockxy");
+      expect(createProps.name).toBe("Example App");
     }),
   );
 
@@ -239,14 +244,14 @@ describe(ensureAscAppForSubmit, () => {
       mocks.appFindAsync.mockResolvedValue(null);
       mocks.promptConfirm.mockReturnValue(Effect.succeed(false));
 
-      const result = yield* run(true, { appName: "Rockxy" });
+      const result = yield* run(true, { appName: "Example App" });
 
       expect(result).toBeNull();
       expect(mocks.appCreateAsync).not.toHaveBeenCalled();
     }),
   );
 
-  it.effect("degrades to null (queued) when App.createAsync rejects", () =>
+  it.effect("degrades to null when App.createAsync rejects", () =>
     Effect.gen(function* () {
       mocks.appFindAsync.mockResolvedValue(null);
       mocks.promptConfirm.mockReturnValue(Effect.succeed(true));
@@ -254,7 +259,7 @@ describe(ensureAscAppForSubmit, () => {
         new Error("APP_CREATE_BUNDLE_ID_NOT_REGISTERED: bundle id not registered"),
       );
 
-      const result = yield* run(true, { appName: "Rockxy" });
+      const result = yield* run(true, { appName: "Example App" });
 
       expect(result).toBeNull();
     }),

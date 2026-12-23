@@ -24,7 +24,9 @@ export const appStoreSubmitCommand = Command.make(
       const result = yield* submitForReview(session.ctx, session.appId, platform);
       yield* printHuman(
         result.alreadyInProgress
-          ? `A review submission is already in progress for ${result.versionString} (${result.state}).`
+          ? `A review submission is already in progress${
+              result.versionString === null ? "" : ` for ${result.versionString}`
+            } (${result.state}).`
           : `Submitted ${result.versionString} for App Review (${result.state}).`,
       );
       return result;
@@ -32,5 +34,7 @@ export const appStoreSubmitCommand = Command.make(
     runCommand({ json: "value" }),
   ),
 ).pipe(
-  Command.withDescription("Submit the editable App Store version for App Review (idempotent)"),
+  Command.withDescription(
+    "Submit the editable App Store version for App Review, or submit it again after a rejection (idempotent)",
+  ),
 );

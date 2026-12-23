@@ -90,14 +90,35 @@ describe(classifyProcessingState, () => {
 });
 
 describe(findBuildByVersion, () => {
-  it.effect("returns the newest build ASC lists for the version", () =>
+  it.effect("returns the newest iOS build ASC lists for the version", () =>
     Effect.gen(function* () {
       const ctx = buildTokenRequestContext(CREDS);
       mocks.buildGetAsync.mockResolvedValue([makeBuild("b2", "VALID"), makeBuild("b1", "VALID")]);
       const build = yield* findBuildByVersion(ctx, "app-1", "42");
       expect(build?.id).toBe("b2");
+      expect(mocks.buildGetAsync).toHaveBeenCalledWith(ctx, {
+        query: {
+          filter: { app: "app-1", version: "42", "preReleaseVersion.platform": "IOS" },
+          sort: "-uploadedDate",
+          limit: 10,
+        },
+        autoPaginate: false,
+      });
     }),
   );
+
+  it.effect("stays within the marketing version when it is known", () =>
+    Effect.gen(function* () {
+      mocks.buildGetAsync.mockResolvedValue([]);
+      yield* findBuildByVersion(buildTokenRequestContext(CREDS), "app-1", "42", "1.2.0");
+      expect(mocks.buildGetAsync.mock.calls[0]?.[1]).toMatchObject({
+        query: {
+          filter: { "preReleaseVersion.platform": "IOS", "preReleaseVersion.version": "1.2.0" },
+        },
+      });
+    }),
+  );
+
   it.effect("returns null when no build matches the version", () =>
     Effect.gen(function* () {
       const ctx = buildTokenRequestContext(CREDS);
@@ -143,7 +164,7 @@ describe(resolveTestFlightAppId, () => {
       const appId = yield* resolveTestFlightAppId({
         credentials: CREDS,
         ascAppId: "6700000001",
-        bundleIdentifier: "com.acme.app",
+        bundleIdentifier: "com.example.app",
       });
       expect(appId).toBe("6700000001");
       expect(mocks.appFindAsync).not.toHaveBeenCalled();
@@ -156,7 +177,7 @@ describe(resolveTestFlightAppId, () => {
       const appId = yield* resolveTestFlightAppId({
         credentials: CREDS,
         ascAppId: undefined,
-        bundleIdentifier: "com.acme.app",
+        bundleIdentifier: "com.example.app",
       });
       expect(appId).toBe("app-1");
       expect(mocks.tokenCtor).toHaveBeenCalledWith({
@@ -174,7 +195,7 @@ describe(resolveTestFlightAppId, () => {
         resolveTestFlightAppId({
           credentials: CREDS,
           ascAppId: undefined,
-          bundleIdentifier: "com.acme.ghost",
+          bundleIdentifier: "com.example.ghost",
         }),
       );
       expect(error.code).toBe("TESTFLIGHT_APP_NOT_FOUND");
@@ -184,14 +205,23 @@ describe(resolveTestFlightAppId, () => {
 
 // ── applyTestFlightConfig ───────────────────────────────────────
 
+const WHAT_TO_TEST = {
+  credentials: CREDS,
+  appId: "app-1",
+  buildVersion: "42",
+  language: undefined,
+  whatToTest: "Check the login screen",
+  groups: [],
+  pollIntervalMs: 0,
+};
+
 describe(applyTestFlightConfig, () => {
   it.effect("sets what-to-test and assigns matched beta groups on the valid build", () =>
     Effect.gen(function* () {
       const build = makeBuild("b1", "VALID");
       mocks.buildGetAsync.mockResolvedValue([build]);
-      mocks.betaLocCreateAsync.mockResolvedValue({
-        updateAsync: vi.fn<() => Promise<void>>(async () => undefined),
-      });
+      const updateAsync = vi.fn<(attributes: unknown) => Promise<void>>(async () => undefined);
+      mocks.betaLocCreateAsync.mockResolvedValue({ updateAsync });
       mocks.betaGroupGetAsync.mockResolvedValue([group("g1", "Internal")]);
 
       const result = yield* applyTestFlightConfig({
@@ -199,7 +229,7 @@ describe(applyTestFlightConfig, () => {
         appId: "app-1",
         buildVersion: "42",
         language: "en-US",
-        whatToTest: "Rockxy first build",
+        whatToTest: "First build",
         groups: ["Internal"],
         pollIntervalMs: 0,
         pollTimeoutMs: 10_000,
@@ -210,7 +240,50 @@ describe(applyTestFlightConfig, () => {
         id: "b1",
         locale: "en-US",
       });
+      expect(updateAsync).toHaveBeenCalledWith({ whatsNew: "First build" });
       expect(build.addBetaGroupsAsync).toHaveBeenCalledWith({ betaGroups: ["g1"] });
+    }).pipe(withOutput),
+  );
+
+  it.effect("updates the what-to-test text of a locale that already has one", () =>
+    Effect.gen(function* () {
+      const updateAsync = vi.fn<(attributes: unknown) => Promise<void>>(async () => undefined);
+      const build = makeBuild("b1", "VALID");
+      build.getBetaBuildLocalizationsAsync.mockResolvedValue([
+        { attributes: { locale: "fr-FR" } },
+        { attributes: { locale: "en-US" }, updateAsync },
+      ]);
+      mocks.buildGetAsync.mockResolvedValue([build]);
+      yield* applyTestFlightConfig({ ...WHAT_TO_TEST, pollTimeoutMs: 10_000 });
+      expect(updateAsync).toHaveBeenCalledWith({ whatsNew: "Check the login screen" });
+      expect(mocks.betaLocCreateAsync).not.toHaveBeenCalled();
+    }).pipe(withOutput),
+  );
+
+  it.effect("waits until the build appears and is processed", () =>
+    Effect.gen(function* () {
+      mocks.buildGetAsync
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([makeBuild("b1", "PROCESSING")])
+        .mockResolvedValueOnce([makeBuild("b1", "VALID")]);
+      const updateAsync = vi.fn<(attributes: unknown) => Promise<void>>(async () => undefined);
+      mocks.betaLocCreateAsync.mockResolvedValue({ updateAsync });
+      const result = yield* applyTestFlightConfig({ ...WHAT_TO_TEST, pollTimeoutMs: 10_000 });
+      expect(result.buildId).toBe("b1");
+      expect(mocks.buildGetAsync).toHaveBeenCalledTimes(3);
+      expect(updateAsync).toHaveBeenCalledTimes(1);
+    }).pipe(withOutput),
+  );
+
+  it.effect("fails TESTFLIGHT_BUILD_PROCESSING_TIMEOUT once the deadline has passed", () =>
+    Effect.gen(function* () {
+      mocks.buildGetAsync.mockResolvedValue([makeBuild("b1", "PROCESSING")]);
+      const error = yield* Effect.flip(
+        applyTestFlightConfig({ ...WHAT_TO_TEST, pollTimeoutMs: -1 }),
+      );
+      expect(error.code).toBe("TESTFLIGHT_BUILD_PROCESSING_TIMEOUT");
+      expect(mocks.buildGetAsync).toHaveBeenCalledTimes(1);
+      expect(mocks.betaLocCreateAsync).not.toHaveBeenCalled();
     }).pipe(withOutput),
   );
 

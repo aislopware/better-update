@@ -2,7 +2,7 @@ import { Effect } from "effect";
 import { Command, Flag } from "effect/cli";
 
 import {
-  ASC_COMMON_ARGS,
+  APPLE_ID_APP_ARGS,
   ASC_PLATFORM_FLAG,
   normalizePlatform,
 } from "../../application/app-store-connect";
@@ -16,7 +16,7 @@ import { runCommand } from "../../lib/run-command";
 export const appReviewRejectionsCommand = Command.make(
   "rejections",
   {
-    ...ASC_COMMON_ARGS,
+    ...APPLE_ID_APP_ARGS,
     platform: ASC_PLATFORM_FLAG,
     thread: Flag.String("thread").pipe(
       Flag.withDescription("Resolution Center thread id (from `app-review list`)"),
