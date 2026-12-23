@@ -4,7 +4,7 @@ import type {
   AuditLogResourceType as ApiAuditLogResourceType,
 } from "@better-update/api";
 
-import type { AuditLogSource } from "./authz-models";
+import type { StoredAuditLogSource } from "./authz-models";
 
 export type Platform = "ios" | "android";
 
@@ -56,7 +56,6 @@ export type AnalyticsPeriod = "1d" | "7d" | "30d" | "90d";
 // ./authz-models; the re-export keeps downstream `./models` consumers unchanged.
 export type {
   Action,
-  AuditLogSource,
   CredentialBindingType,
   CurrentActor,
   ObjectRef,
@@ -64,6 +63,7 @@ export type {
   ProjectPrincipalType,
   ProjectRole,
   Resource,
+  StoredAuditLogSource,
 } from "./authz-models";
 
 export type EncryptionKeyKind = "device" | "recovery" | "machine";
@@ -491,7 +491,7 @@ export interface AuditLogModel {
   readonly resourceType: AuditLogResourceType;
   readonly resourceId: string | null;
   readonly metadata: string | null;
-  readonly source: AuditLogSource;
+  readonly source: StoredAuditLogSource;
   readonly createdAt: string;
 }
 

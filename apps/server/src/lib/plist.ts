@@ -1,43 +1,39 @@
 import { DOMParser } from "@xmldom/xmldom";
 
+import type { Document, Element, Node } from "@xmldom/xmldom";
+
 export type PlistValue = string | number | boolean | Date | PlistObject | readonly PlistValue[];
 
 export interface PlistObject {
   readonly [key: string]: PlistValue;
 }
 
-const ELEMENT_NODE = 1;
 const TEXT_NODE = 3;
 const CDATA_NODE = 4;
 
-const isNode = (node: Node | null): node is Node => node !== null;
-
-const nodeListItems = (nodes: NodeList): readonly Node[] =>
-  Array.from({ length: nodes.length }, (_, index) => nodes.item(index)).filter(isNode);
-
-const isElementNode = (node: Node): node is Element => node.nodeType === ELEMENT_NODE;
-
-const isDocumentLike = (value: unknown): value is { readonly documentElement?: Element | null } =>
-  typeof value === "object" && value !== null && "documentElement" in value;
-
-const childElements = (node: Node): readonly Element[] =>
-  nodeListItems(node.childNodes).filter(isElementNode);
-
 const textValue = (node: Node): string =>
-  nodeListItems(node.childNodes)
+  [...node.childNodes]
     .filter((child) => child.nodeType === TEXT_NODE || child.nodeType === CDATA_NODE)
-    .map((child) => (typeof child.nodeValue === "string" ? child.nodeValue : ""))
+    .map((child) => child.nodeValue)
     .join("");
 
-const parsePlistElement = (element: Element): PlistValue | null => {
+// Far more than a profile or a device reply nests, far less than the call stack holds.
+const MAX_DEPTH = 64;
+
+const parsePlistElement = (element: Element, depth: number): PlistValue | null => {
+  if (depth > MAX_DEPTH) {
+    return null;
+  }
   switch (element.nodeName) {
     case "plist": {
-      const children = childElements(element);
+      const children = [...element.children];
       const [child] = children;
-      return children.length === 1 && child !== undefined ? parsePlistElement(child) : null;
+      return children.length === 1 && child !== undefined
+        ? parsePlistElement(child, depth + 1)
+        : null;
     }
     case "dict": {
-      const children = childElements(element);
+      const children = [...element.children];
       if (children.length % 2 !== 0) {
         return null;
       }
@@ -47,7 +43,7 @@ const parsePlistElement = (element: Element): PlistValue | null => {
         if (keyNode?.nodeName !== "key" || valueNode === undefined) {
           return null;
         }
-        const value = parsePlistElement(valueNode);
+        const value = parsePlistElement(valueNode, depth + 1);
         return value === null ? null : ([textValue(keyNode), value] as const);
       });
       return entries.every((entry): entry is readonly [string, PlistValue] => entry !== null)
@@ -55,7 +51,7 @@ const parsePlistElement = (element: Element): PlistValue | null => {
         : null;
     }
     case "array": {
-      const values = childElements(element).map(parsePlistElement);
+      const values = [...element.children].map((child) => parsePlistElement(child, depth + 1));
       return values.every((value): value is PlistValue => value !== null) ? values : null;
     }
     case "key":
@@ -66,7 +62,8 @@ const parsePlistElement = (element: Element): PlistValue | null => {
       return textValue(element).replaceAll(/\s+/gu, "");
     }
     case "date": {
-      return new Date(textValue(element));
+      const date = new Date(textValue(element));
+      return Number.isNaN(date.getTime()) ? null : date;
     }
     case "integer": {
       return Number.parseInt(textValue(element), 10);
@@ -89,7 +86,7 @@ const parsePlistElement = (element: Element): PlistValue | null => {
 export const isPlistObject = (value: unknown): value is PlistObject =>
   typeof value === "object" && value !== null && !Array.isArray(value) && !(value instanceof Date);
 
-const parseXmlDocument = (xml: string): unknown => {
+const parseXmlDocument = (xml: string): Document | null => {
   // eslint-disable-next-line functional/no-try-statements -- xmldom throws ParseError for malformed XML; plist parsing should return null for invalid input
   try {
     return new DOMParser({ onError: () => undefined }).parseFromString(xml, "text/xml");
@@ -98,13 +95,35 @@ const parseXmlDocument = (xml: string): unknown => {
   }
 };
 
+const PLIST_START = "<?xml";
+const PLIST_END = "</plist>";
+
+/**
+ * The XML plist inside a CMS-signed (DER) document, which is how Apple wraps
+ * both provisioning profiles and a device's Profile Service reply. A bare XML
+ * document is returned as is. `null` when the bytes hold no plist.
+ */
+export const extractPlist = (bytes: Uint8Array): string | null => {
+  // A single-byte decoding keeps string offsets equal to byte offsets.
+  const text = new TextDecoder("latin1").decode(bytes);
+  const start = text.indexOf(PLIST_START);
+  if (start === -1) {
+    return null;
+  }
+  const end = text.indexOf(PLIST_END, start);
+  if (end === -1) {
+    return null;
+  }
+  // The plist itself is UTF-8: a profile or device name need not be ASCII.
+  return new TextDecoder().decode(bytes.subarray(start, end + PLIST_END.length));
+};
+
 export const parsePlistXml = (xml: string): PlistObject | null => {
-  const parsedDocument = parseXmlDocument(xml);
-  const root = isDocumentLike(parsedDocument) ? parsedDocument.documentElement : null;
+  const root = parseXmlDocument(xml)?.documentElement;
   if (root?.nodeName !== "plist") {
     return null;
   }
-  const parsed = parsePlistElement(root);
+  const parsed = parsePlistElement(root, 0);
   return isPlistObject(parsed) ? parsed : null;
 };
 
@@ -117,10 +136,7 @@ export const getPlistBoolean = (obj: PlistObject, key: string): boolean => obj[k
 
 export const getPlistDateString = (obj: PlistObject, key: string): string | null => {
   const value = obj[key];
-  if (value instanceof Date) {
-    return value.toISOString();
-  }
-  return typeof value === "string" ? value : null;
+  return value instanceof Date ? value.toISOString() : null;
 };
 
 export const getPlistObject = (obj: PlistObject, key: string): PlistObject | null => {

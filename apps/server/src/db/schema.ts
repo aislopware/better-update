@@ -26,7 +26,6 @@ import type {
   BuildPlatform,
   AppleTeamType,
   AuditLogResourceType,
-  AuditLogSource,
   CredentialBindingType,
   DeviceClass,
   Distribution,
@@ -38,6 +37,7 @@ import type {
   ProfileDistributionType,
   ProjectPrincipalType,
   ProjectRole,
+  StoredAuditLogSource,
 } from "../models";
 import type { SubmissionArchiveSource } from "../submission-models";
 import type { EnvVaultRecipientKind } from "../vault-models";
@@ -81,7 +81,7 @@ export type AppleTeams = WithNonNullId<Narrow<Gen.AppleTeams, { apple_team_type:
 export type AscApiKeys = WithNonNullId<Gen.AscApiKeys>;
 export type Assets = WithNonNullId<Gen.Assets>;
 export type AuditLogs = WithNonNullId<
-  Narrow<Gen.AuditLogs, { resource_type: AuditLogResourceType; source: AuditLogSource }>
+  Narrow<Gen.AuditLogs, { resource_type: AuditLogResourceType; source: StoredAuditLogSource }>
 >;
 export type Branches = WithNonNullId<Gen.Branches>;
 export type BuildArtifacts = WithNonNullId<Narrow<Gen.BuildArtifacts, { format: ArtifactFormat }>>;
@@ -100,6 +100,7 @@ export type DeviceRegistrationRequests = WithNonNullId<
 >;
 export type Devices = WithNonNullId<Narrow<Gen.Devices, { device_class: DeviceClass }>>;
 export type DevicesFts = WithNonNullId<Gen.DevicesFts>;
+export type DevicesSearchRows = Gen.DevicesSearchRows;
 export type Environments = WithNonNullId<Gen.Environments>;
 export type EnvVarDescriptions = WithNonNullId<
   Narrow<Gen.EnvVarDescriptions, { scope: EnvVarScope }>
@@ -147,6 +148,7 @@ export type ProjectMember = WithNonNullId<
 export type ProjectProtocolMetadata = WithNonNullId<Gen.ProjectProtocolMetadata>;
 export type Projects = WithNonNullId<Gen.Projects>;
 export type ProjectsFts = WithNonNullId<Gen.ProjectsFts>;
+export type ProjectsSearchRows = Gen.ProjectsSearchRows;
 export type ProtectedEnvironment = WithNonNullId<Gen.ProtectedEnvironment>;
 export type ReplicaHeartbeat = Gen.ReplicaHeartbeat;
 export type RobotAccount = WithNonNullId<Narrow<Gen.RobotAccount, { project_role: ProjectRole }>>;
@@ -195,6 +197,7 @@ export interface DB {
   device_registration_requests: DeviceRegistrationRequests;
   devices: Devices;
   devices_fts: DevicesFts;
+  devices_search_rows: DevicesSearchRows;
   env_var_descriptions: EnvVarDescriptions;
   env_var_revisions: EnvVarRevisions;
   env_vars: EnvVars;
@@ -219,6 +222,7 @@ export interface DB {
   project_protocol_metadata: ProjectProtocolMetadata;
   projects: Projects;
   projects_fts: ProjectsFts;
+  projects_search_rows: ProjectsSearchRows;
   protected_environment: ProtectedEnvironment;
   replica_heartbeat: ReplicaHeartbeat;
   robot_account: RobotAccount;

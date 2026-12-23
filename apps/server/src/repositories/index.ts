@@ -26,7 +26,7 @@ export { DesktopReleaseRepoLive } from "./desktop-releases";
 export { InstallArtifactRepo, InstallArtifactRepoLive } from "./install-artifacts";
 export { ChannelRepo, ChannelRepoLive } from "./channels";
 export { CompatibilityRepo, CompatibilityRepoLive } from "./compatibility";
-export { DeviceRepo, DeviceRepoLive } from "./devices";
+export { DeviceRepoLive } from "./devices";
 export {
   DeviceRegistrationRequestRepo,
   DeviceRegistrationRequestRepoLive,
@@ -34,7 +34,6 @@ export {
 export { EnvironmentRepoLive } from "./environments";
 export { EnvVarRepoLive } from "./env-vars";
 export { GoogleServiceAccountKeyRepoLive } from "./google-service-account-keys";
-export { InvitationProjectGrantRepoLive } from "./invitation-project-grants";
 export { ProjectCredentialBindingRepoLive } from "./project-credential-bindings";
 export { ProjectMemberRepoLive } from "./project-members";
 export { IosBundleConfigurationRepoLive } from "./ios-bundle-configurations";

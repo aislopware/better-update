@@ -7,6 +7,7 @@ import type {
   IosBundleConfiguration,
 } from "@better-update/api";
 
+import type { BoundProjectFields } from "../auth/bound-projects";
 import type { EnvVarModel } from "../env-var-models";
 import type {
   AndroidApplicationIdentifierModel,
@@ -243,11 +244,9 @@ export {
 
 export const toApiGoogleServiceAccountKey = (
   model: GoogleServiceAccountKeyModel,
-  boundProjectIds: readonly string[],
-  boundToAllProjects = false,
+  bound: BoundProjectFields,
 ): GoogleServiceAccountKey => ({
-  boundProjectIds,
-  boundToAllProjects,
+  ...bound,
   id: model.id,
   organizationId: model.organizationId,
   clientEmail: model.clientEmail,
@@ -291,11 +290,9 @@ export const toApiAndroidApplicationIdentifier = (
 
 export const toApiAndroidUploadKeystore = (
   model: AndroidUploadKeystoreModel,
-  boundProjectIds: readonly string[],
-  boundToAllProjects = false,
+  bound: BoundProjectFields,
 ): AndroidUploadKeystore => ({
-  boundProjectIds,
-  boundToAllProjects,
+  ...bound,
   id: model.id,
   organizationId: model.organizationId,
   name: model.name,

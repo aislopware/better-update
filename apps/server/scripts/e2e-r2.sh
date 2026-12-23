@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
 # Launch the `e2e-pool-r2` vitest project with real Cloudflare creds for the
-# wrangler remote R2 proxy.
+# Vitest plugin's remote R2 bindings.
 #
 # The direct-upload e2e file runs on @cloudflare/vitest-plugin with its R2
-# binding `remote: true`, so wrangler opens a remote proxy session to the real
-# `*-e2e` bucket. That proxy is a child process; it reads CLOUDFLARE_ACCOUNT_ID +
-# CLOUDFLARE_API_TOKEN from the environment it inherits at spawn time, so a
-# mid-config process.env mutation is too late. Map them from .env.local's E2E_*
-# values before vitest starts. Values already in the environment (e.g. from CI)
-# take precedence.
+# binding `remote: true`, so the plugin opens a remote session to the real
+# `*-e2e` bucket and reads CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN from the
+# environment. Map them from .env.local's E2E_* values before vitest starts.
+# Values already in the environment (e.g. from CI) take precedence.
 set -eu
 cd "$(dirname "$0")/.."
 

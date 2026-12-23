@@ -56,6 +56,7 @@ import {
 import { ServerInfrastructureLayer } from "./infrastructure-layer";
 import { ErrorFormatMiddlewareLive } from "./middleware/error-format";
 import { JsonLoggerLayer } from "./middleware/logging";
+import { RequestValidationLive } from "./middleware/request-validation";
 
 import type { ServerInfrastructure } from "./infrastructure-layer";
 
@@ -138,7 +139,11 @@ const InfrastructureMiddlewareLive = HttpRouter.middleware<{
 // on the same `/api/openapi.json` URL v3 served it from.
 export const ApiLive = HttpApiBuilder.layer(ManagementApi, {
   openapiPath: "/api/openapi.json",
-}).pipe(Layer.provide(ManagementGroupsLayer), Layer.provide(AuthenticationLive));
+}).pipe(
+  Layer.provide(ManagementGroupsLayer),
+  Layer.provide(RequestValidationLive),
+  Layer.provide(AuthenticationLive),
+);
 
 const ScalarDocsLive = HttpApiScalar.layerCdn(ManagementApi, { path: "/docs" });
 

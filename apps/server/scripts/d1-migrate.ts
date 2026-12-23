@@ -29,10 +29,9 @@ execFileSync(
     d1DatabaseId,
     "--dir",
     "migrations",
-    // The Cloudflare Vite plugin keeps development data in `.cloudflare/state`;
-    // without `--persist-to`, `--local` would write to cf's shared per-user
-    // directory instead, which the dev server never reads.
-    ...(remote ? [] : ["--local", "--persist-to", ".cloudflare/state"]),
+    // `--local` uses `.cloudflare/state` beside cloudflare.config.ts, the
+    // directory the Vite plugin uses.
+    ...(remote ? [] : ["--local"]),
   ],
   { cwd: SERVER_DIR, stdio: "inherit" },
 );

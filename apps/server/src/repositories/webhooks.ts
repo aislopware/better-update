@@ -66,11 +66,6 @@ export interface WebhookRepository {
   readonly listByOrg: (params: {
     readonly organizationId: string;
   }) => Effect.Effect<readonly WebhookModel[]>;
-  readonly listForEvent: (params: {
-    readonly organizationId: string;
-    readonly projectId?: string;
-    readonly event: string;
-  }) => Effect.Effect<readonly WebhookModel[]>;
   readonly findById: (params: { readonly id: string }) => Effect.Effect<WebhookModel, NotFound>;
   readonly update: (params: {
     readonly id: string;
@@ -124,24 +119,6 @@ export const WebhookRepoLive = Layer.succeed(WebhookRepo, {
           .execute(),
       );
       return rows.map(rowToModel);
-    }),
-  listForEvent: ({ organizationId, projectId, event }) =>
-    Effect.gen(function* () {
-      const db = yield* kyselyDb;
-      const rows = yield* Effect.promise(async () =>
-        db
-          .selectFrom("webhooks")
-          .selectAll()
-          .where("organization_id", "=", organizationId)
-          .where("enabled", "=", 1)
-          .where((eb) =>
-            projectId === undefined
-              ? eb("project_id", "is", null)
-              : eb.or([eb("project_id", "is", null), eb("project_id", "=", projectId)]),
-          )
-          .execute(),
-      );
-      return rows.map(rowToModel).filter((webhook) => webhook.events.includes(event));
     }),
   findById: ({ id }) =>
     Effect.gen(function* () {

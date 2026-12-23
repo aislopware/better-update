@@ -1,4 +1,5 @@
 import { Effect, Schedule } from "effect";
+import { chunk } from "es-toolkit";
 
 import { R2ReadError } from "../lib/r2-helpers";
 
@@ -12,6 +13,18 @@ const R2_RETRY_POLICY = Schedule.max([Schedule.spaced("500 millis"), Schedule.re
 
 export const r2Operation = <Success>(operation: () => Promise<Success>): Effect.Effect<Success> =>
   Effect.tryPromise(operation).pipe(Effect.retry(R2_RETRY_POLICY), Effect.orDie);
+
+// R2 rejects a `delete` call with more keys than this. Miniflare accepts any
+// number, so only a unit test against a strict bucket shows the limit.
+const R2_MAX_DELETE_KEYS = 1000;
+
+/** Delete any number of objects, split to R2's per-call limit (no-op on empty input). */
+export const r2DeleteKeys = (bucket: R2Bucket, keys: readonly string[]): Effect.Effect<void> =>
+  Effect.forEach(
+    chunk(keys, R2_MAX_DELETE_KEYS),
+    (batch) => r2Operation(async () => bucket.delete(batch)),
+    { discard: true },
+  );
 
 // For reads that have a fallback (a bsdiff patch always has the full bundle
 // behind it): one quick retry for a transient blip, and the whole read —

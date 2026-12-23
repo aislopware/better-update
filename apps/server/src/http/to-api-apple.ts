@@ -15,6 +15,7 @@ import type {
   AscApiKey,
 } from "@better-update/api";
 
+import type { BoundProjectFields } from "../auth/bound-projects";
 import type {
   AppleDistributionCertificateModel,
   ApplePassTypeCertificateModel,
@@ -28,11 +29,9 @@ import type { AppleTeamWithCounts } from "../repositories/apple-teams";
 
 export const toApiAppleTeamWithCounts = (
   team: AppleTeamWithCounts,
-  boundProjectIds: readonly string[],
-  boundToAllProjects = false,
+  bound: BoundProjectFields,
 ): AppleTeam => ({
-  boundProjectIds,
-  boundToAllProjects,
+  ...bound,
   id: team.id,
   organizationId: team.organizationId,
   appleTeamId: team.appleTeamId,
@@ -127,12 +126,10 @@ const parseRoles = (roles: string): readonly string[] => {
 
 export const toApiAscApiKey = (
   model: AscApiKeyModel,
-  boundProjectIds: readonly string[],
-  // Team-scoped keys inherit their TEAM's org-wide flag (cascade, spec §1a).
-  boundToAllProjects = false,
+  // Of the key's TEAM when it has one (cascade, spec §1a), else its own.
+  bound: BoundProjectFields,
 ): AscApiKey => ({
-  boundProjectIds,
-  boundToAllProjects,
+  ...bound,
   id: model.id,
   organizationId: model.organizationId,
   appleTeamId: model.appleTeamId,

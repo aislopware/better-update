@@ -360,6 +360,11 @@ export interface DevicesFts {
   organization_id: string | null;
 }
 
+export interface DevicesSearchRows {
+  device_id: string;
+  search_rowid: Generated<number | null>;
+}
+
 export interface Environments {
   created_at: Generated<string>;
   id: string;
@@ -611,6 +616,11 @@ export interface ProjectsFts {
   slug: string | null;
 }
 
+export interface ProjectsSearchRows {
+  project_id: string;
+  search_rowid: Generated<number | null>;
+}
+
 export interface ProtectedEnvironment {
   created_at: Generated<string>;
   environment: string;
@@ -778,6 +788,7 @@ export interface DB {
   device_registration_requests: DeviceRegistrationRequests;
   devices: Devices;
   devices_fts: DevicesFts;
+  devices_search_rows: DevicesSearchRows;
   env_var_descriptions: EnvVarDescriptions;
   env_var_revisions: EnvVarRevisions;
   env_vars: EnvVars;
@@ -802,6 +813,7 @@ export interface DB {
   project_protocol_metadata: ProjectProtocolMetadata;
   projects: Projects;
   projects_fts: ProjectsFts;
+  projects_search_rows: ProjectsSearchRows;
   protected_environment: ProtectedEnvironment;
   replica_heartbeat: ReplicaHeartbeat;
   robot_account: RobotAccount;

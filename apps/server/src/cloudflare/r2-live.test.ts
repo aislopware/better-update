@@ -3,6 +3,11 @@ import { Effect, Fiber } from "effect";
 import { TestClock } from "effect/testing";
 
 import { R2ReadError } from "../lib/r2-helpers";
+import { BuildStorageRepo, BuildStorageRepoLive } from "../repositories/build-storage";
+import { BundleRepo, BundleRepoLive } from "../repositories/bundle";
+import { AssetStorage, AssetStorageLive } from "./asset-storage";
+import { BuildRuntime, BuildRuntimeLive } from "./build-runtime";
+import { provideCloudflareEnv } from "./context";
 import { r2FallibleRead } from "./r2-live";
 
 // r2FallibleRead backs reads that have a fallback (a bsdiff patch, with the full
@@ -17,6 +22,75 @@ const countedRead = <Success>(attempt: (call: number) => Promise<Success>) => {
   };
   return { operation, calls: () => state.calls };
 };
+
+/** Enforces R2's documented limit of 1000 keys per delete, which miniflare does not. */
+const strictBucket = () => {
+  const calls: string[][] = [];
+  const bucket = {
+    delete: async (keys: string | string[]) => {
+      const batch = [keys].flat();
+      if (batch.length > 1000) {
+        throw new Error("delete: Too many keys");
+      }
+      calls.push(batch);
+    },
+  };
+  return { bucket, calls };
+};
+
+const deleteAdapters = [
+  [
+    "AssetStorage",
+    (keys: readonly string[]) =>
+      AssetStorage.use((port) => port.deleteObjects({ keys })).pipe(
+        Effect.provide(AssetStorageLive),
+      ),
+  ],
+  [
+    "BuildRuntime",
+    (keys: readonly string[]) =>
+      BuildRuntime.use((port) => port.deleteObjects({ keys })).pipe(
+        Effect.provide(BuildRuntimeLive),
+      ),
+  ],
+  [
+    "BundleRepo",
+    (keys: readonly string[]) =>
+      BundleRepo.use((port) => port.deleteObjects({ keys })).pipe(Effect.provide(BundleRepoLive)),
+  ],
+  [
+    "BuildStorageRepo",
+    (keys: readonly string[]) =>
+      BuildStorageRepo.use((port) => port.deleteObjects({ keys })).pipe(
+        Effect.provide(BuildStorageRepoLive),
+      ),
+  ],
+] as const;
+
+const runDelete = async (effect: Effect.Effect<void>, bucket: object) =>
+  Effect.runPromise(
+    provideCloudflareEnv(effect, {
+      ASSETS_BUCKET: bucket,
+      BUILD_BUCKET: bucket,
+      DB: { withSession: () => ({}) },
+    } as unknown as Env),
+  );
+
+describe.each(deleteAdapters)("%s.deleteObjects", (_name, deleteObjects) => {
+  it("splits the keys to the limit of one R2 call", async () => {
+    const { bucket, calls } = strictBucket();
+    const keys = Array.from({ length: 2001 }, (_unused, index) => `key-${index}`);
+    await runDelete(deleteObjects(keys), bucket);
+    expect(calls.map((batch) => batch.length)).toStrictEqual([1000, 1000, 1]);
+    expect(calls.flat()).toStrictEqual(keys);
+  });
+
+  it("makes no R2 call without keys", async () => {
+    const { bucket, calls } = strictBucket();
+    await runDelete(deleteObjects([]), bucket);
+    expect(calls).toStrictEqual([]);
+  });
+});
 
 describe(r2FallibleRead, () => {
   it.effect("returns the value of a read that succeeds", () =>

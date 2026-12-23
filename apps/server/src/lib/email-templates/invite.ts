@@ -35,7 +35,7 @@ export const renderInviteEmail = (input: InviteEmailInput): RenderedEmail => {
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>${subject}</title>
+<title>${escapeHtml(subject)}</title>
 </head>
 <body style="margin:0;padding:0;background-color:#f6f7f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#0f172a;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f6f7f9;padding:32px 16px;">

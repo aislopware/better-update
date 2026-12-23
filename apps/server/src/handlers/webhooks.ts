@@ -5,7 +5,7 @@ import { HttpApiBuilder } from "effect/http-api";
 import { ManagementApi } from "../api";
 import { logAudit } from "../audit/logger";
 import { CurrentActor } from "../auth/current-actor";
-import { assertOrgOwnership } from "../auth/ownership";
+import { assertOrgOwnership, assertProjectOwnership } from "../auth/ownership";
 import { assertPermission } from "../auth/permissions";
 import { toApiBadRequestReadEffect, toApiWriteEffect } from "../http/to-api-effect";
 import { toDbNull } from "../lib/nullable";
@@ -40,6 +40,9 @@ const randomSecret = (): string => {
   return [...buf].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 };
 
+// Nothing sends these events yet: subscriptions are only stored. A release that
+// adds delivery must start every existing row disabled until an admin enables it
+// again, send only to https URLs, and block private addresses.
 export const WebhooksGroupLive = HttpApiBuilder.group(ManagementApi, "webhooks", (handlers) =>
   handlers
     .handle("list", () =>
@@ -57,6 +60,9 @@ export const WebhooksGroupLive = HttpApiBuilder.group(ManagementApi, "webhooks",
       toApiWriteEffect(
         Effect.gen(function* () {
           yield* assertPermission("webhook", "create");
+          if (payload.projectId !== undefined) {
+            yield* assertProjectOwnership(payload.projectId);
+          }
           const ctx = yield* CurrentActor;
           const repo = yield* WebhookRepo;
           const id = crypto.randomUUID();
@@ -91,7 +97,7 @@ export const WebhooksGroupLive = HttpApiBuilder.group(ManagementApi, "webhooks",
           yield* assertPermission("webhook", "read");
           const repo = yield* WebhookRepo;
           const model = yield* repo.findById({ id: params.id });
-          yield* assertOrgOwnership(model.organizationId);
+          yield* assertOrgOwnership(model.organizationId, `Webhook ${params.id}`);
           return toApiWebhook(model);
         }),
       ),
@@ -102,7 +108,7 @@ export const WebhooksGroupLive = HttpApiBuilder.group(ManagementApi, "webhooks",
           yield* assertPermission("webhook", "update");
           const repo = yield* WebhookRepo;
           const existing = yield* repo.findById({ id: params.id });
-          yield* assertOrgOwnership(existing.organizationId);
+          yield* assertOrgOwnership(existing.organizationId, `Webhook ${params.id}`);
           const model = yield* repo.update({
             id: params.id,
             updatedAt: new Date().toISOString(),

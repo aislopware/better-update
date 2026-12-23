@@ -1,29 +1,31 @@
 import { Context, Effect, Layer } from "effect";
 
-import type { Selectable } from "kysely";
+import type { Expression, Kysely, Selectable } from "kysely";
 
 import { kyselyDb } from "../cloudflare/db";
 import { encodeCursor } from "../lib/cursor";
 
-import type { AuditLogs } from "../db/schema";
+import type { AuditLogs, DB } from "../db/schema";
 import type { Cursor } from "../lib/cursor";
 import type { AuditLogModel, AuditLogResourceType } from "../models";
 
 // -- Port --------------------------------------------------------------------
 
+export interface AuditLogEntry {
+  readonly id: string;
+  readonly organizationId: string;
+  readonly projectId: string | null;
+  readonly actorId: string | null;
+  readonly actorEmail: string;
+  readonly action: string;
+  readonly resourceType: AuditLogResourceType;
+  readonly resourceId: string | null;
+  readonly metadata: string | null;
+  readonly source: "session" | "robot";
+}
+
 export interface AuditLogRepository {
-  readonly insert: (params: {
-    readonly id: string;
-    readonly organizationId: string;
-    readonly projectId: string | null;
-    readonly actorId: string | null;
-    readonly actorEmail: string;
-    readonly action: string;
-    readonly resourceType: AuditLogResourceType;
-    readonly resourceId: string | null;
-    readonly metadata: string | null;
-    readonly source: "session" | "robot";
-  }) => Effect.Effect<void>;
+  readonly insert: (params: AuditLogEntry) => Effect.Effect<void>;
 
   readonly list: (params: {
     readonly organizationId: string;
@@ -73,6 +75,47 @@ const toAuditLogModel = (row: Selectable<AuditLogs>): AuditLogModel => ({
   createdAt: row.created_at,
 });
 
+/**
+ * The entry of a delete, for the same batch and before it: stored exactly when
+ * `target` still finds what is deleted. Written afterwards, it would be missing
+ * when the answer to the delete is lost, because a repeat finds nothing to delete.
+ */
+export const auditDeleteQuery = (
+  db: Kysely<DB>,
+  entry: AuditLogEntry,
+  target: Expression<unknown>,
+) =>
+  db
+    .insertInto("audit_logs")
+    .columns([
+      "id",
+      "organization_id",
+      "project_id",
+      "actor_id",
+      "actor_email",
+      "action",
+      "resource_type",
+      "resource_id",
+      "metadata",
+      "source",
+    ])
+    .expression(
+      db
+        .selectNoFrom((eb) => [
+          eb.val(entry.id).as("id"),
+          eb.val(entry.organizationId).as("organization_id"),
+          eb.val(entry.projectId).as("project_id"),
+          eb.val(entry.actorId).as("actor_id"),
+          eb.val(entry.actorEmail).as("actor_email"),
+          eb.val(entry.action).as("action"),
+          eb.val(entry.resourceType).as("resource_type"),
+          eb.val(entry.resourceId).as("resource_id"),
+          eb.val(entry.metadata).as("metadata"),
+          eb.val(entry.source).as("source"),
+        ])
+        .where((eb) => eb.exists(target)),
+    );
+
 export const AuditLogRepoLive = Layer.succeed(AuditLogRepo, {
   insert: (params) =>
     Effect.gen(function* () {
@@ -93,6 +136,8 @@ export const AuditLogRepoLive = Layer.succeed(AuditLogRepo, {
             metadata: params.metadata,
             source: params.source,
           })
+          // A second try after a lost answer finds its own row.
+          .onConflict((oc) => oc.column("id").doNothing())
           .execute(),
       );
     }),
@@ -101,7 +146,11 @@ export const AuditLogRepoLive = Layer.succeed(AuditLogRepo, {
     Effect.gen(function* () {
       const db = yield* kyselyDb;
 
-      const { projectId, resourceTypes, from, to, cursor } = params;
+      const { projectId, resourceTypes, from, to } = params;
+      // One upper bound, the lower of the two: the other one follows from it, and
+      // given both, SQLite can seek on `to` and reread every row before the cursor.
+      const cursor =
+        params.cursor !== null && (!to || params.cursor.createdAt <= to) ? params.cursor : null;
 
       const rows = yield* Effect.promise(async () =>
         db
@@ -126,7 +175,7 @@ export const AuditLogRepoLive = Layer.succeed(AuditLogRepo, {
             }
             return qb.where("created_at", ">=", from);
           })
-          .$if(Boolean(to), (qb) => {
+          .$if(cursor === null && Boolean(to), (qb) => {
             if (to === undefined) {
               return qb;
             }
@@ -136,11 +185,9 @@ export const AuditLogRepoLive = Layer.succeed(AuditLogRepo, {
             if (cursor === null) {
               return qb;
             }
+            // A row value: SQLite cannot seek an index on `a < x OR (a = x AND b < y)`.
             return qb.where((eb) =>
-              eb.or([
-                eb("created_at", "<", cursor.createdAt),
-                eb.and([eb("created_at", "=", cursor.createdAt), eb("id", "<", cursor.id)]),
-              ]),
+              eb(eb.refTuple("created_at", "id"), "<", eb.tuple(cursor.createdAt, cursor.id)),
             );
           })
           .orderBy("created_at", "desc")

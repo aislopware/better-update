@@ -970,7 +970,7 @@ const seedOrg = (org: OrgRow, orgIndex: number): void => {
   const auditSpecs = [
     {
       type: "update",
-      actions: ["update.publish", "update.rollback", "update.edit"],
+      actions: ["update.create", "update.promote", "update.rollout"],
       scoped: true,
       weight: 18,
     },
@@ -984,7 +984,7 @@ const seedOrg = (org: OrgRow, orgIndex: number): void => {
     { type: "branch", actions: ["branch.create", "branch.delete"], scoped: true, weight: 5 },
     {
       type: "channel",
-      actions: ["channel.create", "channel.pause", "channel.rollout"],
+      actions: ["channel.create", "channel.pause", "channel.rollout_create"],
       scoped: true,
       weight: 5,
     },

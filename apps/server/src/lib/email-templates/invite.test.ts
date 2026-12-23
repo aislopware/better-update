@@ -40,6 +40,16 @@ describe(renderInviteEmail, () => {
     expect(rendered.html).toContain("Acme &amp; Co");
   });
 
+  it("keeps an organization name from ending the title", () => {
+    const organizationName = "</title><script>alert(1)</script>";
+    const rendered = renderInviteEmail({ ...baseInput, organizationName });
+    expect(rendered.html).not.toContain("<script>");
+    expect(rendered.html.match(/<\/title>/gu)).toHaveLength(1);
+    // The header and the text part are not HTML.
+    expect(rendered.subject).toContain(organizationName);
+    expect(rendered.text).toContain(organizationName);
+  });
+
   it("text fallback does not HTML-escape (renders as plain text)", () => {
     const rendered = renderInviteEmail({
       ...baseInput,

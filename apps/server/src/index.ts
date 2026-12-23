@@ -1,5 +1,6 @@
 import { makeManagementWebHandler } from "./app-layer";
 import { createAuth, isGithubEnabled, isGoogleEnabled } from "./auth";
+import { rememberExecutionContext } from "./auth/organization-deletion";
 import { makeCloudflareRequestContext, makeD1Session } from "./cloudflare/context";
 import { applyD1Bookmark, readD1Bookmark } from "./cloudflare/db";
 import {
@@ -41,25 +42,12 @@ const handleHealth = async (env: Env): Promise<Response> => {
   }
 };
 
-/** Handle Better Auth routes with workarounds for dev-mode status codes and empty bodies */
+/** Handle Better Auth routes, giving empty error bodies a structured one */
 const handleAuth = async (request: Request, env: Env, ctx: ExecutionContext): Promise<Response> => {
   // eslint-disable-next-line functional/no-try-statements -- Better Auth may throw unhandled exceptions
   try {
-    const response = await createAuth(env, ctx).handler(request);
-
-    // Workaround: @cloudflare/vite-plugin crashes on HTTP 401 from auxiliary
-    // Workers (all other 4xx/5xx codes work). Remap 401 → 403 in dev + test,
-    // I.e. any non-production environment. ENVIRONMENT is "production" for
-    // Deployed Workers; TEST_MODE covers vitest + e2e harnesses that do not
-    // Set ENVIRONMENT.
-    const isDevOrTest = env.TEST_MODE === "true" || env.ENVIRONMENT !== "production";
-    if (response.status === 401 && isDevOrTest) {
-      const body = response.body ? await response.text() : null;
-      return new Response(body, {
-        status: 403,
-        headers: response.headers,
-      });
-    }
+    rememberExecutionContext(request, ctx);
+    const response = await createAuth(env).handler(request);
 
     // Better-call returns null-body 500 for non-APIError exceptions (e.g. D1 errors);
     // Replace with a structured JSON body so the client always gets parseable output
@@ -118,6 +106,11 @@ const routeRequest = async (
         // tag deploys it. Verify the live value with `GET /api/config`, never by
         // reading the repo.
         requireCliVersionAbove: env.REQUIRE_CLI_VERSION_ABOVE,
+        // What this server's republish does, for a newer CLI to ask before it
+        // relies on it: an older server ignores both and publishes a copy that
+        // no device can download, or one that is live for everyone.
+        signedUpdateIds: true,
+        republishRollout: true,
       },
       {
         // Same body for every caller (env vars only) and hit on every CLI
@@ -181,12 +174,13 @@ const routeRequest = async (
  * Default-deny caching at the worker boundary: Workers Cache (the config's
  * `cache.enabled`) sits in FRONT of this fetch handler and stores any GET/HEAD
  * response whose Cache-Control opts in. Cacheability must therefore be an
- * explicit per-route decision — the bundle route (immutable full bundles) and
- * `/api/config` opt in above; everything that says nothing gets `no-store`
+ * explicit per-route decision — full bundles, `/api/config`, the feeds'
+ * `releases.json`, `latest/download` and `store.json`, and the APT keys and
+ * by-digest indexes opt in; everything that says nothing gets `no-store`
  * here so presigned redirects, install plists, auth and management responses
  * can never leak into a shared cache. Routes that already set a header
- * (manifest: `private, max-age=0`, patches: `no-store`, …) pass through
- * untouched.
+ * (manifest: `private, max-age=0`, update feeds: `private, max-age=60`,
+ * patches: `no-store`, …) pass through untouched.
  */
 const withDefaultCacheControl = (response: Response): Response => {
   if (response.headers.has("cache-control")) {
@@ -199,20 +193,38 @@ const withDefaultCacheControl = (response: Response): Response => {
   return wrapped;
 };
 
+const handleRequest = async (
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+): Promise<Response> => {
+  // eslint-disable-next-line functional/no-try-statements -- imperative shell error boundary
+  try {
+    return withDefaultCacheControl(await routeRequest(request, env, ctx));
+  } catch (error) {
+    structuredLog("error", "Unhandled request error", {
+      method: request.method,
+      path: new URL(request.url).pathname,
+      error: error instanceof Error ? error.message : String(error),
+      ...(error instanceof Error && error.stack ? { stack: error.stack } : {}),
+    });
+    return withDefaultCacheControl(internalError());
+  }
+};
+
 export default {
   async fetch(request, env, ctx) {
-    // eslint-disable-next-line functional/no-try-statements -- imperative shell error boundary
-    try {
-      return withDefaultCacheControl(await routeRequest(request, env, ctx));
-    } catch (error) {
-      structuredLog("error", "Unhandled request error", {
-        method: request.method,
-        path: new URL(request.url).pathname,
-        error: error instanceof Error ? error.message : String(error),
-        ...(error instanceof Error && error.stack ? { stack: error.stack } : {}),
-      });
-      return withDefaultCacheControl(internalError());
+    if (request.method === "GET" || request.method === "HEAD") {
+      return handleRequest(request, env, ctx);
     }
+    // When a client disconnects, Workers cancels the request's work unless it is
+    // in `waitUntil` (up to 30 s more), and Effect interrupts the handler once
+    // `request.signal` aborts. A mutation must not stop between two writes, so it
+    // gets both; an abandoned read may stop.
+    const detached = new Request(request, { signal: null });
+    const pending = handleRequest(detached, env, ctx);
+    ctx.waitUntil(pending);
+    return pending;
   },
 
   scheduled(event, env, ctx) {
