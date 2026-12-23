@@ -31,13 +31,11 @@ export const buildExpoSignatureHeader = (params: {
   readonly keyid: string;
   readonly alg?: string;
 }): string =>
-  serializeDictionary(
-    new Map<string, Item>([
-      ["sig", [params.sig, new Map()]],
-      ["keyid", [params.keyid, new Map()]],
-      ["alg", [params.alg ?? CODE_SIGNING_ALG, new Map()]],
-    ]),
-  );
+  serializeDictionary({
+    sig: params.sig,
+    keyid: params.keyid,
+    alg: params.alg ?? CODE_SIGNING_ALG,
+  });
 
 /**
  * A parsed `expo-signature` dictionary: a required base64 `sig` plus optional

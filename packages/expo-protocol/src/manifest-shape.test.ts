@@ -1,6 +1,9 @@
 import { buildManifest } from "./index";
 import { manifestShapeError } from "./manifest-shape";
 
+const CREATED_AT_MESSAGE =
+  "manifest.createdAt must be a UTC timestamp with milliseconds, such as 2026-01-01T00:00:00.000Z";
+
 const update = {
   id: "0b7e6a1c-4b8d-4c1e-9f2a-3d5e7f9a1b2c",
   createdAt: "2026-01-01T00:00:00.000Z",
@@ -41,11 +44,15 @@ describe(manifestShapeError, () => {
     ["a non-object", "nope", "manifest must be a JSON object"],
     ["a missing id", { id: undefined }, "manifest.id must be a UUID"],
     ["a non-UUID id", { id: "update-1" }, "manifest.id must be a UUID"],
-    ["a missing createdAt", { createdAt: undefined }, "manifest.createdAt must be a date string"],
+    ["a missing createdAt", { createdAt: undefined }, CREATED_AT_MESSAGE],
+    ["an unparsable createdAt", { createdAt: "yesterday" }, CREATED_AT_MESSAGE],
+    // iOS force-unwraps the date its fixed-format parser returns for these.
+    ["a createdAt without milliseconds", { createdAt: "2026-01-01T00:00:00Z" }, CREATED_AT_MESSAGE],
+    ["a date-only createdAt", { createdAt: "2026-01-01" }, CREATED_AT_MESSAGE],
     [
-      "an unparsable createdAt",
-      { createdAt: "yesterday" },
-      "manifest.createdAt must be a date string",
+      "a createdAt with a numeric offset",
+      { createdAt: "2026-01-01T00:00:00.000+00:00" },
+      CREATED_AT_MESSAGE,
     ],
     [
       "an empty runtimeVersion",

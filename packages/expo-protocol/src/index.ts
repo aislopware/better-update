@@ -3,7 +3,8 @@
  * diffed against when computing bsdiff patch bases. Shared by BOTH ends so they
  * cannot drift: the CLI `publish` command uses it as the default
  * `--patch-base-window`, and the server OTA reaper uses it as the minimum number
- * of recent bases per tuple to protect from update/patch reaping. If the two
+ * of recent bases per tuple to protect from update/patch reaping, on top of the
+ * newest update, which they are bases of. If the two
  * ever disagree, the reaper can delete a base the CLI pre-generated patches
  * against (degrading to a full-bundle fallback until regen).
  *
@@ -70,10 +71,12 @@ export const isValidPatchKey = (key: string, params: PatchKeyParams): boolean =>
     params.toUpdateId,
   ];
   // Reject anything that could break out of the patches/ prefix or inject an
-  // extra path segment. `__` is the from/to separator and is allowed.
+  // extra path segment, and half a surrogate pair, which no URL can carry. `__` is
+  // the from/to separator and is allowed.
   const unsafe = segments.some(
     (segment) =>
       segment.length === 0 ||
+      !segment.isWellFormed() ||
       segment.includes("/") ||
       segment.includes("\\") ||
       segment.includes("..") ||
@@ -218,9 +221,12 @@ export const buildExtensions = (): object => ({
   assetRequestHeaders: {},
 });
 
+export { assetHashInput } from "./asset-hash";
+
 // scopeKey derivation is shared by the server (manifest cache + per-tenant state)
 // and the CLI (it injects extra.scopeKey into the rendered manifest). Re-exported
 // here so both ends derive the device-identical origin from one pure source.
 export { manifestShapeError } from "./manifest-shape";
+export { isCanonicalTimestamp } from "./timestamp";
 export { deriveScopeKey, normalizedURLOrigin } from "./scope-key";
 export type { DeriveScopeKeyInput } from "./scope-key";

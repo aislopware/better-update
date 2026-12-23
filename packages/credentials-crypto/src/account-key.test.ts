@@ -23,7 +23,7 @@ const tamper = (b64: string): string =>
 describe("account key", () => {
   it("generates an age + ed25519 keypair", async () => {
     const key = await generateAccountKey();
-    expect(key.agePrivateKey).toMatch(/^AGE-SECRET-KEY-1/u);
+    expect(key.agePrivateKey).toMatch(/^AGE-SECRET-KEY-PQ-1/u);
     expect(key.agePublicKey).toMatch(/^age1/u);
     expect(key.fingerprint).toMatch(/^SHA256:/u);
     expect(fromBase64(key.ed25519PrivateKey)).toHaveLength(32);

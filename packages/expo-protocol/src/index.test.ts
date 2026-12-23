@@ -60,6 +60,7 @@ describe(isValidPatchKey, () => {
     ["traversal", { ...baseParams, platform: ".." }],
     ["empty segment", { ...baseParams, fromUpdateId: "" }],
     ["null byte", { ...baseParams, toUpdateId: "a\0b" }],
+    ["half a surrogate pair", { ...baseParams, runtimeVersion: "1.0.0\uD800" }],
   ])("rejects unsafe %s even when the key matches", (_label, params) => {
     expect(isValidPatchKey(patchR2Key(params), params)).toBe(false);
   });

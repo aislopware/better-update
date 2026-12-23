@@ -6,7 +6,7 @@ import { generateIdentity as ageGenerateIdentity, identityToRecipient } from "ag
 import { aeadDecrypt, aeadEncrypt, encodeAad, fingerprint } from "./aead";
 import { deriveKek, SALT_BYTES } from "./identity";
 
-import type { Argon2Params } from "./identity";
+import type { Argon2Params } from "./argon2-params";
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -22,7 +22,7 @@ const textDecoder = new TextDecoder();
 export const ACCOUNT_ARGON2_PARAMS: Argon2Params = { time: 3, memory: 131_072, parallelism: 1 };
 
 /**
- * A per-user account keypair. `agePrivateKey`/`agePublicKey` is the X25519 age key
+ * A per-user account keypair. `agePrivateKey`/`agePublicKey` is the age key
  * (`AGE-SECRET-KEY-…` / `age1…`) — the env-vault recipient the browser unwraps with
  * after unsealing the escrow. `ed25519PrivateKey`/`ed25519PublicKey` (base64, 32-byte
  * seed + public key) is reserved for the (deferred) signed-roster / signed-head
@@ -72,7 +72,7 @@ const isSealedAccountSecret = (value: unknown): value is SealedAccountSecret =>
   "ed25519PrivateKey" in value &&
   typeof value.ed25519PrivateKey === "string";
 
-/** Generate a fresh account keypair: an age X25519 key plus an Ed25519 signing key. */
+/** Generate a fresh account keypair: an age key plus an Ed25519 signing key. */
 export const generateAccountKey = async (): Promise<AccountKeyMaterial> => {
   const agePrivateKey = await ageGenerateIdentity();
   const agePublicKey = await identityToRecipient(agePrivateKey);

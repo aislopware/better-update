@@ -6,7 +6,8 @@ export {
   openIdentity,
   sealIdentity,
 } from "./identity";
-export type { Argon2Params, Identity, IdentityFile } from "./identity";
+export type { Argon2Params } from "./argon2-params";
+export type { Identity, IdentityFile } from "./identity";
 export {
   generateDek,
   generateVaultKey,

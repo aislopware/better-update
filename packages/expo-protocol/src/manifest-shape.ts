@@ -1,3 +1,5 @@
+import { isCanonicalTimestamp } from "./timestamp";
+
 /**
  * The fields expo-updates reads from a manifest WITHOUT a fallback. On iOS
  * (`ExpoUpdatesUpdate.swift`, `requiredValue` / `.require(...)`) a missing or
@@ -5,7 +7,7 @@
  * manifest is checked against this list before it can be stored and served:
  *
  * - `id`: a UUID string
- * - `createdAt`: a date string
+ * - `createdAt`: a UTC timestamp with milliseconds (see `isCanonicalTimestamp`)
  * - `runtimeVersion`: a string
  * - `launchAsset.url`: a URL string (absolute, or relative to the update URL)
  * - every entry in `assets`: `key`, `url` and `fileExtension` strings
@@ -70,8 +72,8 @@ export const manifestShapeError = (manifest: unknown): string | undefined => {
   if (typeof id !== "string" || !UUID_PATTERN.test(id)) {
     return "manifest.id must be a UUID";
   }
-  if (typeof createdAt !== "string" || Number.isNaN(Date.parse(createdAt))) {
-    return "manifest.createdAt must be a date string";
+  if (!isCanonicalTimestamp(createdAt)) {
+    return "manifest.createdAt must be a UTC timestamp with milliseconds, such as 2026-01-01T00:00:00.000Z";
   }
   if (typeof runtimeVersion !== "string" || runtimeVersion.length === 0) {
     return "manifest.runtimeVersion must be a non-empty string";

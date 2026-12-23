@@ -16,7 +16,7 @@ const tamper = (b64: string): string =>
 describe("identity", () => {
   it("generates an age identity with a recipient and fingerprint", async () => {
     const id = await generateIdentity();
-    expect(id.privateKey).toMatch(/^AGE-SECRET-KEY-1/u);
+    expect(id.privateKey).toMatch(/^AGE-SECRET-KEY-PQ-1/u);
     expect(id.publicKey).toMatch(/^age1/u);
     expect(id.fingerprint).toMatch(/^SHA256:/u);
     await expect(deriveRecipient(id.privateKey)).resolves.toBe(id.publicKey);

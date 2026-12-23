@@ -1,9 +1,12 @@
 import { fromBase64, toBase64 } from "@better-update/encoding";
 import { randomBytes } from "@noble/ciphers/utils.js";
-import { argon2id } from "@noble/hashes/argon2.js";
 import { generateIdentity as ageGenerateIdentity, identityToRecipient } from "age-encryption";
 
+import { deriveArgon2id } from "#argon2id";
+
 import { aeadDecrypt, aeadEncrypt, encodeAad, fingerprint } from "./aead";
+
+import type { Argon2Params } from "./argon2-params";
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -12,17 +15,10 @@ const textDecoder = new TextDecoder();
 export const SALT_BYTES = 16;
 const KEY_BYTES = 32;
 
-/** Argon2id cost parameters for sealing the identity key at rest. */
-export interface Argon2Params {
-  time: number;
-  memory: number;
-  parallelism: number;
-}
-
-/** OWASP-recommended Argon2id defaults (~64 MiB), tuned for ~250–500 ms. */
+/** OWASP-recommended Argon2id defaults (~64 MiB). */
 export const DEFAULT_ARGON2_PARAMS: Argon2Params = { time: 3, memory: 65_536, parallelism: 1 };
 
-/** An X25519 identity: the age private key, its recipient, and a fingerprint. */
+/** An age identity: the private key, its recipient, and a fingerprint. */
 export interface Identity {
   privateKey: string;
   publicKey: string;
@@ -41,7 +37,10 @@ export interface IdentityFile {
   ct: string;
 }
 
-/** Generate a fresh X25519 identity with its recipient string and fingerprint. */
+/**
+ * Generate a fresh post-quantum hybrid age identity (ML-KEM-768 + X25519). X25519
+ * identities made by older versions keep working.
+ */
 export const generateIdentity = async (): Promise<Identity> => {
   const privateKey = await ageGenerateIdentity();
   const publicKey = await identityToRecipient(privateKey);
@@ -53,16 +52,8 @@ export const deriveRecipient = async (privateKey: string): Promise<string> =>
   identityToRecipient(privateKey);
 
 /** Argon2id(passphrase, salt) → 32-byte KEK. Shared by the identity + account-key seals. */
-export const deriveKek = (
-  passphrase: string,
-  salt: Uint8Array,
-  params: Argon2Params,
-): Uint8Array => {
-  /* eslint-disable id-length -- @noble/hashes argon2id requires fixed single-letter cost keys (t/m/p) */
-  const options = { t: params.time, m: params.memory, p: params.parallelism, dkLen: KEY_BYTES };
-  /* eslint-enable id-length */
-  return argon2id(passphrase, salt, options);
-};
+export const deriveKek = (passphrase: string, salt: Uint8Array, params: Argon2Params): Uint8Array =>
+  deriveArgon2id(passphrase, salt, params, KEY_BYTES);
 
 const sealAad = (
   header: Pick<IdentityFile, "publicKey" | "fingerprint" | "kdfParams">,
