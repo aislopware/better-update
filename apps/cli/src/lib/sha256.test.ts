@@ -94,15 +94,11 @@ describe(sha256Namespaced, () => {
     expect(jsHash).not.toBe(HELLO_WORLD_SHA256);
   });
 
-  it("produces same hash for same content type + content hash", () => {
-    const first = sha256Namespaced("application/javascript", HELLO_WORLD_SHA256);
-    const second = sha256Namespaced("application/javascript", HELLO_WORLD_SHA256);
-    expect(first).toBe(second);
-  });
-
-  it("returns base64url-encoded string", () => {
-    const result = sha256Namespaced("application/javascript", HELLO_WORLD_SHA256);
-    // Base64url: no +, /, or =
-    expect(result).toMatch(/^[A-Za-z0-9_-]+$/u);
+  // Servers store this value and compare it across CLI versions, so the format
+  // must never change. Computed with `printf '%s\\0%s' <type> <hex> | openssl`.
+  it("keeps the stored format: SHA-256 of the content type, a NUL and the hex digest", () => {
+    expect(sha256Namespaced("application/javascript", HELLO_WORLD_SHA256)).toBe(
+      "pQ30N31FLMyIBvTgSrEPfHEaIHDH4A1v-rYYIaZr4jg",
+    );
   });
 });

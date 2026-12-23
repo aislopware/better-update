@@ -8,12 +8,14 @@ import type { ManifestAssetData } from "@better-update/expo-protocol";
 import type { FileSystem } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 
+import { wrapUnlessAuthError } from "../lib/auth-errors";
 import { readRuntimeVersionMeta } from "../lib/build-profile";
 import { UpdatePublishError } from "../lib/exit-codes";
 import { runExpoExportWithSourcemapProbe } from "../lib/expo-export";
 import { runFingerprintForPlatform } from "../lib/fingerprint";
 import { formatCause } from "../lib/format-error";
 import { printHuman } from "../lib/output";
+import { noteIfInterrupted } from "../lib/run-in-order";
 import { resolveRuntimeVersion } from "../lib/runtime-version";
 import {
   assertSignedManifestBundleUrl,
@@ -38,9 +40,9 @@ import type {
   RuntimeVersionError,
 } from "../lib/exit-codes";
 import type { ExpoConfig } from "../lib/expo-config";
+import type { FingerprintRun } from "../lib/fingerprint";
 import type { GitContext } from "../lib/git-context";
 import type { OutputMode } from "../lib/output-mode";
-import type { FingerprintRun } from "../lib/runtime-version";
 import type { SignedPayload } from "../lib/signed-payloads";
 import type { ApiClientService } from "../services/api-client";
 import type { BsdiffService } from "../services/bsdiff";
@@ -140,11 +142,16 @@ const resolveRuntimeVersionAndHash = (params: {
   readonly expoConfig: ExpoConfig;
   readonly platform: Platform;
   readonly projectRoot: string;
+  readonly environmentVars: Record<string, string>;
 }) =>
   Effect.gen(function* () {
     const runtimeVersionMeta = readRuntimeVersionMeta(params.expoConfig, params.platform);
     const fingerprint = yield* Effect.cached(
-      runFingerprintForPlatform(params.projectRoot, params.platform),
+      runFingerprintForPlatform({
+        projectRoot: params.projectRoot,
+        platform: params.platform,
+        envVars: params.environmentVars,
+      }),
     );
     return yield* Effect.all(
       [
@@ -152,7 +159,6 @@ const resolveRuntimeVersionAndHash = (params: {
           raw: runtimeVersionMeta.rawRuntimeVersion,
           appVersion: runtimeVersionMeta.appVersion,
           projectRoot: params.projectRoot,
-          platform: params.platform,
           buildNumber: runtimeVersionMeta.buildNumber,
           sdkVersion: runtimeVersionMeta.sdkVersion,
           fingerprint,
@@ -260,6 +266,9 @@ export const publishPlatform = (
       platform: params.platform,
     });
     const uniqueAssets = dedupeAssetsByHash(preparedAssets);
+    // The server compares the signed manifest's assets with the request's, so
+    // both must come from this one list.
+    const manifestAssets = dedupeAssetsByKey(preparedAssets);
 
     const configStore = yield* ConfigStore;
     // serverBaseUrl routes the launch bundle to the Worker (bsdiff negotiation).
@@ -284,61 +293,54 @@ export const publishPlatform = (
     );
 
     // Render-then-sign requires the manifest id (it keys launchAsset.url + the
-    // manifest's own `id`) BEFORE signing, so we generate it client-side and the
-    // server persists THIS id (`payload.id`). Both the id and the payload come out
-    // of one branch so their presence is linked. Only allocated for the signing
-    // path; null otherwise (unsigned or file escape-hatch).
+    // manifest's own `id`) BEFORE signing, so we generate it client-side. Null
+    // when unsigned or on the file escape-hatch.
     const { codeSigning } = params;
     const rendered = codeSigning
-      ? yield* Effect.gen(function* () {
-          const id = randomUUID();
-          const payload = yield* buildSignedPayloadFromRender({
-            update: {
-              id,
-              createdAt: new Date().toISOString(),
-              runtimeVersion,
-              metadata: manifestMetadata,
-              extra: manifestExtra,
-            },
-            assets: preparedAssets.map((asset): ManifestAssetData => ({
-              key: asset.key,
-              hash: asset.hash,
-              contentChecksum: asset.contentChecksum,
-              contentType: asset.contentType,
-              fileExt: asset.fileExt,
-              isLaunch: asset.isLaunch,
-            })),
-            assetBaseUrl: assetCdnUrl,
-            serverBaseUrl,
-            projectId: params.projectId,
-            codeSigning: {
-              privateKeyPem: codeSigning.privateKeyPem,
-              certificateChainPem: codeSigning.certificateChainPem,
-              keyid: codeSigning.keyid,
-            },
-          });
-          return { id, payload } as const;
+      ? yield* buildSignedPayloadFromRender({
+          update: {
+            id: randomUUID(),
+            createdAt: new Date().toISOString(),
+            runtimeVersion,
+            metadata: manifestMetadata,
+            extra: manifestExtra,
+          },
+          assets: manifestAssets.map((asset): ManifestAssetData => ({
+            key: asset.key,
+            hash: asset.hash,
+            contentChecksum: asset.contentChecksum,
+            contentType: asset.contentType,
+            fileExt: asset.fileExt,
+            isLaunch: asset.isLaunch,
+          })),
+          assetBaseUrl: assetCdnUrl,
+          serverBaseUrl,
+          projectId: params.projectId,
+          codeSigning: {
+            privateKeyPem: codeSigning.privateKeyPem,
+            certificateChainPem: codeSigning.certificateChainPem,
+            keyid: codeSigning.keyid,
+          },
         })
       : null;
 
-    const clientUpdateId = rendered?.id;
     // The effective signed payload is the rendered one (preferred) or the
     // file-loaded one (escape hatch). They are mutually exclusive (enforced
     // upstream in update-publish.ts).
-    const effectiveSignedPayload = rendered?.payload ?? params.signedPayload;
+    const effectiveSignedPayload = rendered ?? params.signedPayload;
 
     // Gap D: a signed manifestBody is served verbatim, so its launchAsset.url
     // must already point at the Worker bundle route for patches to apply. The
     // render path passes trivially; the file path still needs the assert.
-    if (effectiveSignedPayload) {
-      yield* assertSignedManifestBundleUrl({
-        manifestBody: effectiveSignedPayload.manifestBody,
-        serverBaseUrl,
-        projectId: params.projectId,
-        platform: params.platform,
-        makeError: (message) => new UpdatePublishError({ message }),
-      });
-    }
+    const signedUpdateId = effectiveSignedPayload
+      ? yield* assertSignedManifestBundleUrl({
+          manifestBody: effectiveSignedPayload.manifestBody,
+          serverBaseUrl,
+          projectId: params.projectId,
+          platform: params.platform,
+          makeError: (message) => new UpdatePublishError({ message }),
+        })
+      : undefined;
 
     const assetRegistration = yield* api.assets
       .upload({
@@ -354,10 +356,12 @@ export const publishPlatform = (
       })
       .pipe(
         Effect.mapError(
-          (cause) =>
-            new UpdatePublishError({
-              message: `Failed to register ${params.platform} assets: ${formatCause(cause)}`,
-            }),
+          wrapUnlessAuthError(
+            (cause) =>
+              new UpdatePublishError({
+                message: `Failed to register ${params.platform} assets: ${formatCause(cause)}`,
+              }),
+          ),
         ),
       );
 
@@ -401,15 +405,15 @@ export const publishPlatform = (
           groupId: params.groupId,
           metadata: manifestMetadata,
           extra: manifestExtra,
-          assets: dedupeAssetsByKey(preparedAssets).map((asset) => ({
+          assets: manifestAssets.map((asset) => ({
             hash: asset.hash,
             key: asset.key,
             isLaunch: asset.isLaunch,
             contentChecksum: asset.contentChecksum,
           })),
-          // Bind the client-chosen id so the served row id == the signed
-          // manifest id == the bundle-route id (render+sign path only).
-          ...(clientUpdateId === undefined ? {} : { id: clientUpdateId }),
+          // The served row id == the signed manifest id == the bundle-route id,
+          // also for pre-signed files: an older server does not read it there.
+          ...(signedUpdateId === undefined ? {} : { id: signedUpdateId }),
           ...(effectiveSignedPayload
             ? {
                 manifestBody: effectiveSignedPayload.manifestBody,
@@ -427,11 +431,14 @@ export const publishPlatform = (
         },
       })
       .pipe(
+        noteIfInterrupted(`the ${params.platform} update of group ${params.groupId}`),
         Effect.mapError(
-          (cause) =>
-            new UpdatePublishError({
-              message: `Failed to publish ${params.platform} update: ${formatCause(cause)}`,
-            }),
+          wrapUnlessAuthError(
+            (cause) =>
+              new UpdatePublishError({
+                message: `Failed to publish ${params.platform} update: ${formatCause(cause)}`,
+              }),
+          ),
         ),
       );
     yield* params.onCreated(update.id);
@@ -457,6 +464,7 @@ export const publishPlatform = (
               runtimeVersion,
               platform: params.platform,
               newUpdateId: update.id,
+              newLaunchAssetHash: launchAsset.hash,
               newLaunchPath: launchAsset.path,
               workDir: params.patchWorkDir,
               baseWindow: params.patchBaseWindow,

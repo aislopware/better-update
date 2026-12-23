@@ -6,6 +6,7 @@ import { InvalidArgumentError } from "../../lib/exit-codes";
 import { printKeyValue } from "../../lib/output";
 import { optionalFlag } from "../../lib/params";
 import { runCommand } from "../../lib/run-command";
+import { NOT_DELIVERED_NOTICE, printNotDeliveredNotice } from "../../lib/webhook-notice";
 import { apiClient } from "../../services/api-client";
 
 const ALLOWED_EVENTS = ["update.published", "build.completed"] as const;
@@ -85,6 +86,11 @@ export const updateWebhookCommand = Command.make(
       ["Events", webhook.events.join(",")],
       ["Enabled", webhook.enabled ? "yes" : "no"],
     ]);
+    yield* printNotDeliveredNotice;
     return undefined;
   }, runCommand()),
-).pipe(Command.withDescription("Update webhook fields (name, url, events, enabled)"));
+).pipe(
+  Command.withDescription(
+    `Update webhook fields (name, url, events, enabled). ${NOT_DELIVERED_NOTICE}`,
+  ),
+);

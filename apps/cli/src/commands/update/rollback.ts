@@ -32,6 +32,7 @@ const buildRollbackRun = (args: RollbackParsedArgs) =>
   Effect.gen(function* () {
     const result = yield* runUpdateRollback({
       branch: args.branch,
+      branchId: undefined,
       platform: args.platform,
       environment: args.environment,
       message: args.message,

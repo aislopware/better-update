@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 
 import { toBase64Url } from "@better-update/encoding";
+import { assetHashInput } from "@better-update/expo-protocol";
 import { Effect } from "effect";
 
 import { BuildFailedError } from "./exit-codes";
@@ -75,6 +76,6 @@ export const sha256FileBase64Url = (
  * The raw content hash is still needed separately for R2 upload verification.
  */
 export const sha256Namespaced = (contentType: string, contentSha256Hex: string): string => {
-  const input = `${contentType}\0${contentSha256Hex}`;
+  const input = assetHashInput({ contentType, contentSha256Hex });
   return toBase64Url(createHash("sha256").update(input).digest());
 };

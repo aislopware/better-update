@@ -2,13 +2,12 @@ import { compact } from "@better-update/type-guards";
 import { Effect } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 
-import { drainPages } from "../../lib/drain-cursor";
 import { printHuman, printHumanKeyValue, printList } from "../../lib/output";
 import { optionalFlag, positiveIntFlag } from "../../lib/params";
 import { readProjectId } from "../../lib/project-link";
 import { runCommand } from "../../lib/run-command";
 import { apiClient } from "../../services/api-client";
-import { resolveNamedResourceId, UpdateCommandError } from "./helpers";
+import { resolveBranchId, UpdateCommandError } from "./helpers";
 
 import type { ApiClient } from "../../services/api-client";
 
@@ -40,18 +39,13 @@ export const embeddedListCommand = Command.make(
       Flag.withDescription("Filter by runtime version"),
       optionalFlag,
     ),
-    limit: positiveIntFlag("limit", { description: "Max rows", defaultValue: 20 }),
+    limit: positiveIntFlag("limit", { description: "Max rows, at most 100", defaultValue: 20 }),
   },
   Effect.fn(function* (args) {
     const { limit } = args;
     const projectId = yield* readProjectId;
     const api = yield* apiClient;
-    const branches = yield* drainPages((page) =>
-      api.branches.list({ query: { projectId, limit: 100, page } }),
-    );
-    const branchId = args.branch
-      ? yield* resolveNamedResourceId({ items: branches, kind: "Branch", name: args.branch })
-      : undefined;
+    const branchId = args.branch ? yield* resolveBranchId(api, projectId, args.branch) : undefined;
 
     const { items } = yield* api.updates.list({
       query: {
@@ -66,12 +60,11 @@ export const embeddedListCommand = Command.make(
       },
     });
 
-    const branchNames = new Map(branches.map((item) => [item.id, item.name]));
     yield* printList(
       ["Embedded ID", "Branch", "Platform", "Runtime", "Bundle size", "Created"],
       items.map((item) => [
         item.id,
-        branchNames.get(item.branchId) ?? item.branchId,
+        item.branchName ?? item.branchId,
         item.platform,
         item.runtimeVersion,
         `${String(item.totalAssetSize)} B`,
@@ -123,7 +116,7 @@ export const embeddedDeleteCommand = Command.make(
       const result = yield* api.updates.deleteGroup({ params: { groupId: update.groupId } });
       yield* printHuman(`Deleted embedded baseline ${args.id}.`);
       yield* printHuman(
-        "Note: bsdiff patches already generated against this bundle keep serving; new first-launch patches need a re-registered baseline.",
+        "Note: bsdiff patches made from this bundle are deleted with it; its devices get full bundles until the baseline is registered again and an update is published.",
       );
       return { id: args.id, groupId: update.groupId, ...result };
     },

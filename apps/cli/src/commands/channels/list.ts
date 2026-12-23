@@ -14,18 +14,21 @@ export const listCommand = Command.make(
     const projectId = yield* readProjectId;
     const api = yield* apiClient;
 
-    const [items, branches] = yield* Effect.all([
-      drainPages((page) =>
-        api.channels.list({
-          query: { projectId, limit: 100, page },
-        }),
-      ),
-      drainPages((page) =>
-        api.branches.list({
-          query: { projectId, limit: 100, page },
-        }),
-      ),
-    ]);
+    const [items, branches] = yield* Effect.all(
+      [
+        drainPages((page) =>
+          api.channels.list({
+            query: { projectId, limit: 100, page },
+          }),
+        ),
+        drainPages((page) =>
+          api.branches.list({
+            query: { projectId, limit: 100, page },
+          }),
+        ),
+      ],
+      { concurrency: "unbounded" },
+    );
 
     const branchNames = new Map(branches.map((branch) => [branch.id, branch.name]));
 

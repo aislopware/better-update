@@ -32,11 +32,11 @@ export type RevertPlan<Candidate extends RevertCandidate> =
   | { readonly _tag: "NothingToRevert" }
   /** `item` is not the newest update on its (platform, runtime) track. */
   | { readonly _tag: "NotLatest"; readonly item: Candidate; readonly latest: Candidate }
-  /** Every platform has an earlier update on its own runtime. */
+  /** Every platform has an earlier, fully released update on its own runtime. */
   | { readonly _tag: "Republish"; readonly steps: readonly RevertStep<Candidate>[] }
-  /** No platform has an earlier update on its runtime. */
+  /** No platform has one. */
   | { readonly _tag: "NoPrevious"; readonly items: readonly Candidate[] }
-  /** Some platforms have an earlier update, others do not. */
+  /** Some platforms have one, others do not. */
   | {
       readonly _tag: "Mixed";
       readonly withPrevious: readonly Platform[];
@@ -70,6 +70,10 @@ export const latestGroupItems = <Candidate extends RevertCandidate>(
  * republishing the update before it on that same track. Runtimes are never
  * mixed across platforms or groups. `updates` is the branch's updates, newest
  * first.
+ *
+ * Only a fully released update is a target: that is all the server falls back
+ * to below the newest one, while a republish goes to every device. So a pulled
+ * rollout (0%) is never put back, and one left part way is never completed.
  */
 export const planRevert = <Candidate extends RevertCandidate>(
   updates: readonly Candidate[],
@@ -86,7 +90,9 @@ export const planRevert = <Candidate extends RevertCandidate>(
     return {
       item,
       latest: track[0] ?? item,
-      previous: track.find((update) => update.groupId !== item.groupId),
+      previous: track.find(
+        (update) => update.groupId !== item.groupId && update.rolloutPercentage === 100,
+      ),
     };
   });
   const stale = tracks.find((track) => track.latest.groupId !== track.item.groupId);

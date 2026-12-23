@@ -3,6 +3,7 @@ import { Argument, Command } from "effect/cli";
 
 import { printHumanKeyValue } from "../../lib/output";
 import { runCommand } from "../../lib/run-command";
+import { NOT_DELIVERED_NOTICE, printNotDeliveredNotice } from "../../lib/webhook-notice";
 import { apiClient } from "../../services/api-client";
 
 export const viewWebhookCommand = Command.make(
@@ -23,8 +24,13 @@ export const viewWebhookCommand = Command.make(
         ["Project ID", webhook.projectId ?? "(all)"],
         ["Created", webhook.createdAt],
       ]);
+      yield* printNotDeliveredNotice;
       return webhook;
     },
     runCommand({ json: "value" }),
   ),
-).pipe(Command.withDescription("Show details for a webhook (without the secret)"));
+).pipe(
+  Command.withDescription(
+    `Show details for a webhook (without the secret). ${NOT_DELIVERED_NOTICE}`,
+  ),
+);

@@ -70,5 +70,7 @@ describe(signSparkleArchive, () => {
     const other = sparklePublicKeyBase64(parsed(Buffer.alloc(32, 1).toString("base64")));
     expect(verifySparkleSignature(other, signature, ARCHIVE)).toBe(false);
     expect(verifySparkleSignature(publicKey, "garbage", ARCHIVE)).toBe(false);
+    const shortKey = Buffer.alloc(31, 1).toString("base64");
+    expect(verifySparkleSignature(shortKey, signature, ARCHIVE)).toBe(false);
   });
 });

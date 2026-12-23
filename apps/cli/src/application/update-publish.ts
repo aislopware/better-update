@@ -1,31 +1,29 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 
+import { compact } from "@better-update/type-guards";
 import { FileSystem, Effect } from "effect";
 
 import type { ChildProcessSpawner } from "effect/process";
 
-import { pullEnvVars } from "../lib/env-exporter";
 import { UpdatePublishError } from "../lib/exit-codes";
 import { extractCodeSigningConfig, extractSlug, readExpoConfig } from "../lib/expo-config";
 import { readExpoPublicConfig } from "../lib/expo-export";
 import { formatCause } from "../lib/format-error";
 import { readGitContext } from "../lib/git-context";
 import { InteractiveMode } from "../lib/interactive-mode";
-import {
-  overlayProfileEnv,
-  readOptionalProfile,
-  announceProfileEnvironment,
-  resolveEnvironmentScope,
-} from "../lib/profile-env";
+import { printHuman } from "../lib/output";
+import { pullSelectedEnv } from "../lib/profile-env";
 import { readProjectId } from "../lib/project-link";
 import { ensureRepoClean } from "../lib/repo-clean";
 import { loadSignedPublishPayloads } from "../lib/signed-payloads";
 import { acquireBuildTempDir } from "../lib/temp-dir";
 import { resolveUpdatePlatforms } from "../lib/update-platforms";
+import { printWarn } from "../lib/warning-style";
 import { apiClient } from "../services/api-client";
 import { CliRuntime } from "../services/cli-runtime";
 import { ConfigStore } from "../services/config-store";
+import { warnOnUnmatchedRuntimes } from "./unmatched-runtime-check";
 import {
   confirmPublishPreview,
   describePublishTarget,
@@ -100,6 +98,10 @@ export interface PublishUpdatesResult {
   readonly groupId: string;
   readonly branch: string;
   readonly results: readonly PublishedPlatformResult[];
+  /** Platforms whose fingerprint runtime version no recorded build has. */
+  readonly warnings: readonly string[];
+  /** With --emit-metadata: where the file was written, null when that failed. */
+  readonly metadataFile?: string | null;
 }
 
 // Whether ANY of the file-input escape-hatch options is set. The render path
@@ -118,7 +120,7 @@ const hasAnySignedFileOption = (options: RunUpdatePublishOptions): boolean =>
 // Resolve the render+sign code-signing input from --private-key-path + the
 // app.json codeSigningCertificate/codeSigningMetadata. Returns null when no
 // private key was passed (unsigned, or file escape-hatch path).
-const resolveCodeSigning = (params: {
+export const resolveCodeSigning = (params: {
   readonly privateKeyPath: string | undefined;
   readonly anyFileOption: boolean;
   readonly projectRoot: string;
@@ -223,13 +225,12 @@ export const runUpdatePublish = (
       // Same merge the build workflow runs: server env for the resolved scope,
       // then the eas.json profile's env block on top (profile keys win). This is
       // what lets per-app config live in eas.json instead of the env store.
-      const profile = yield* readOptionalProfile(projectRoot, options.profileName);
-      const environment = resolveEnvironmentScope(options.environment, profile);
-      yield* options.environment === undefined ? announceProfileEnvironment(profile) : Effect.void;
-      const environmentVars = overlayProfileEnv(
-        yield* pullEnvVars(api, { projectId, environment }),
-        profile,
-      );
+      const { environment, envVars: environmentVars } = yield* pullSelectedEnv(api, {
+        projectRoot,
+        projectId,
+        environment: options.environment,
+        profileName: options.profileName,
+      });
 
       // Read slug from the env-resolved config so dynamic configs that derive
       // slug from env vars publish under the same identity as `expo export`.
@@ -372,22 +373,31 @@ export const runUpdatePublish = (
           }),
       });
 
-      if (options.emitMetadata) {
-        const dir = sharedExportDir ?? tempDir;
-        yield* emitMetadataFile({
-          dir,
-          groupId,
-          branch,
-          channel: options.channel,
-          message,
-          results,
-        });
-      }
+      const warnings = yield* warnOnUnmatchedRuntimes({ projectId, expoConfig, updates: results });
+
+      // The updates are live, so a file that cannot be written is only a warning:
+      // a failed command would hide their ids and invite a second publish.
+      const metadataFile = options.emitMetadata
+        ? yield* emitMetadataFile({
+            // Without --input-dir the export went to a temp dir that is deleted.
+            dir: sharedExportDir ?? path.join(projectRoot, "dist"),
+            groupId,
+            branch,
+            channel: options.channel,
+            message,
+            results,
+          }).pipe(
+            Effect.tap((file) => printHuman(`Wrote update metadata to ${file}.`)),
+            Effect.catch((error) => printWarn(error.message).pipe(Effect.as(null))),
+          )
+        : undefined;
 
       return {
         groupId,
         branch,
         results,
+        warnings,
+        ...compact({ metadataFile }),
       } as const satisfies PublishUpdatesResult;
     }),
   );

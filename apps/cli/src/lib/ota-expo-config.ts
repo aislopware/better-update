@@ -66,6 +66,26 @@ export const readOtaExpoConfig = (params: {
   });
 
 /**
+ * What a policy needs from the native files that they do not give. Expo's own
+ * defaults (`1.0.0`, `1`) are what prebuild writes; a committed native project
+ * ships its real version instead, so a default recorded here would match no device.
+ */
+const missingPolicyInput = ({
+  raw,
+  appVersion,
+  buildNumber,
+}: ResolveRuntimeVersionOptions): string | undefined => {
+  const policy = typeof raw === "object" ? raw.policy : undefined;
+  if (policy !== "appVersion" && policy !== "nativeVersion") {
+    return undefined;
+  }
+  if (appVersion === undefined) {
+    return "app version";
+  }
+  return policy === "nativeVersion" && buildNumber === undefined ? "build number" : undefined;
+};
+
+/**
  * Best-effort runtimeVersion resolution for a non-Expo project.
  *
  * Same contract as `readOtaExpoConfig`: never fails. Resolution is not a pure
@@ -83,12 +103,22 @@ export const resolveOtaRuntimeVersion = (
     readonly subject: string;
   },
 ) =>
-  params.raw === undefined
-    ? Effect.succeed(undefined)
-    : resolveRuntimeVersion(params).pipe(
-        Effect.catch((error) =>
-          printWarn(
-            `Could not resolve the OTA runtime version, so none will be recorded for this ${params.subject}: ${formatCause(error)}`,
-          ).pipe(Effect.as(undefined)),
-        ),
+  Effect.gen(function* () {
+    if (params.raw === undefined) {
+      return undefined;
+    }
+    const missing = missingPolicyInput(params);
+    if (missing !== undefined) {
+      yield* printWarn(
+        `The native project sets no literal ${missing}, which the runtimeVersion policy needs, so no OTA runtime version will be recorded for this ${params.subject}. Set it for this platform in the eas.json build profile.`,
       );
+      return undefined;
+    }
+    return yield* resolveRuntimeVersion(params).pipe(
+      Effect.catch((error) =>
+        printWarn(
+          `Could not resolve the OTA runtime version, so none will be recorded for this ${params.subject}: ${formatCause(error)}`,
+        ).pipe(Effect.as(undefined)),
+      ),
+    );
+  });

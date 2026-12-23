@@ -1,13 +1,14 @@
 import { Effect } from "effect";
 import { Argument, Command } from "effect/cli";
+import { sumBy } from "es-toolkit";
 
-import { drainPages } from "../../lib/drain-cursor";
-import { printHumanKeyValue, printHumanTable } from "../../lib/output";
+import { printHuman, printHumanKeyValue, printHumanTable } from "../../lib/output";
 import { periodFlag } from "../../lib/params";
 import { readProjectId } from "../../lib/project-link";
 import { runCommand } from "../../lib/run-command";
 import { apiClient } from "../../services/api-client";
-import { UpdateCommandError } from "./helpers";
+import { ANALYTICS_UNAVAILABLE_MESSAGE } from "../analytics/unavailable";
+import { projectGroup } from "./helpers";
 
 export const insightsCommand = Command.make(
   "insights",
@@ -20,16 +21,7 @@ export const insightsCommand = Command.make(
       const projectId = yield* readProjectId;
       const api = yield* apiClient;
 
-      const allUpdates = yield* drainPages((page) =>
-        api.updates.list({ query: { projectId, limit: 100, page } }),
-      );
-      const inGroup = allUpdates.filter((update) => update.groupId === args.groupId);
-      if (inGroup.length === 0) {
-        return yield* new UpdateCommandError({
-          message: `No updates found for group ${args.groupId}.`,
-        });
-      }
-
+      const inGroup = yield* projectGroup(api, projectId, args.groupId);
       const periodFilter = args.period ? { period: args.period } : {};
       const stats = yield* Effect.forEach(
         inGroup,
@@ -42,21 +34,17 @@ export const insightsCommand = Command.make(
         { concurrency: 4 },
       );
 
-      const totalRequests = stats.reduce((sum, stat) => sum + stat.result.totalRequests, 0);
-      const totalDevices = stats.reduce((sum, stat) => sum + stat.result.uniqueDevices, 0);
-      const totalManifest = stats.reduce(
-        (sum, stat) => sum + stat.result.byResponseType.manifest,
-        0,
-      );
-      const totalDirective = stats.reduce(
-        (sum, stat) => sum + stat.result.byResponseType.directive,
-        0,
-      );
-      const totalNoUpdate = stats.reduce(
-        (sum, stat) => sum + stat.result.byResponseType.no_update,
-        0,
-      );
+      const totalRequests = sumBy(stats, (stat) => stat.result.totalRequests);
+      const totalDevices = sumBy(stats, (stat) => stat.result.uniqueDevices);
+      const totalManifest = sumBy(stats, (stat) => stat.result.byResponseType.manifest);
+      const totalDirective = sumBy(stats, (stat) => stat.result.byResponseType.directive);
+      const totalNoUpdate = sumBy(stats, (stat) => stat.result.byResponseType.no_update);
 
+      const unavailable = stats.some((stat) => stat.result.unavailable);
+
+      if (unavailable) {
+        yield* printHuman(ANALYTICS_UNAVAILABLE_MESSAGE);
+      }
       yield* printHumanKeyValue([
         ["Group ID", args.groupId],
         ["Updates", String(inGroup.length)],
@@ -88,12 +76,14 @@ export const insightsCommand = Command.make(
           directive: totalDirective,
           no_update: totalNoUpdate,
         },
+        unavailable,
         items: stats.map(({ update, result }) => ({
           updateId: update.id,
           platform: update.platform,
           totalRequests: result.totalRequests,
           uniqueDevices: result.uniqueDevices,
           byResponseType: result.byResponseType,
+          unavailable: result.unavailable,
         })),
       };
     },

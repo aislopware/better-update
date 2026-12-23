@@ -11,9 +11,20 @@ export const promoteCommand = Command.make(
   {
     updateId: Argument.String("updateId").pipe(Argument.withDescription("Source update ID")),
     channel: Flag.String("channel").pipe(Flag.withDescription("Target channel name")),
-    "manifest-body-file": Flag.String("manifest-body-file").pipe(optionalFlag),
+    "manifest-body-file": Flag.String("manifest-body-file").pipe(
+      Flag.withDescription(
+        "Replacement manifest for a signed update. It needs an id of its own: the source's id is taken",
+      ),
+      optionalFlag,
+    ),
     "signature-file": Flag.String("signature-file").pipe(optionalFlag),
     "certificate-chain-file": Flag.String("certificate-chain-file").pipe(optionalFlag),
+    "private-key-path": Flag.String("private-key-path").pipe(
+      Flag.withDescription(
+        "Path to the RSA private key (PEM). Signs the source update's manifest again with a new id, using updates.codeSigningCertificate from your app config",
+      ),
+      optionalFlag,
+    ),
   },
   Effect.fn(
     function* (args) {
@@ -23,6 +34,7 @@ export const promoteCommand = Command.make(
         manifestBodyFile: args["manifest-body-file"],
         signatureFile: args["signature-file"],
         certificateChainFile: args["certificate-chain-file"],
+        privateKeyPath: args["private-key-path"],
       });
 
       yield* printHuman(

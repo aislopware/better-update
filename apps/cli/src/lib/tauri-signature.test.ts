@@ -61,6 +61,22 @@ describe(parseTauriPrivateKey, () => {
     expect(parseTauriPrivateKey(PRIVATE_KEY, "nope")).toMatch(/Wrong password/u);
   });
 
+  // One damaged bit in the stored opslimit or memlimit asks scrypt for minutes of work.
+  it.each([
+    { limit: "opslimit", offset: 38, bit: 27 },
+    { limit: "opslimit and memlimit", offset: 38, bit: 52, memlimitBit: 50 },
+  ])("refuses a key whose $limit is damaged (bit $bit)", ({ offset, bit, memlimitBit }) => {
+    const [comment, payload] = Buffer.from(PRIVATE_KEY, "base64").toString("utf8").split("\n");
+    const bytes = Buffer.from(payload ?? "", "base64");
+    bytes.writeBigUInt64LE(bytes.readBigUInt64LE(offset) + 2n ** BigInt(bit), offset);
+    if (memlimitBit !== undefined) {
+      bytes.writeBigUInt64LE(bytes.readBigUInt64LE(46) + 2n ** BigInt(memlimitBit), 46);
+    }
+    expect(parseTauriPrivateKey(`${comment}\n${bytes.toString("base64")}\n`, PASSWORD)).toMatch(
+      /scrypt parameters are too high/u,
+    );
+  });
+
   it("refuses something that is not a minisign secret key", () => {
     expect(parseTauriPrivateKey(PUBLIC_KEY, PASSWORD)).toMatch(/Not a Tauri updater private key/u);
     expect(parseTauriPrivateKey("not base64 at all", PASSWORD)).toMatch(/Not a Tauri/u);

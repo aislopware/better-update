@@ -79,6 +79,11 @@ export const minisignScryptParams = (opslimit: number, memlimit: number): Scrypt
 
 /** minisign rejects stronger parameters than this, so a key file cannot demand gigabytes. */
 const N_LOG2_MAX = 20;
+/**
+ * And a damaged one cannot demand hours: N · r · p is 2^18 for Tauri's own keys and 2^23
+ * at minisign's strongest limits.
+ */
+const SCRYPT_WORK_MAX = 2 ** 24;
 const SECRET_KEY_BYTES = 158;
 const KDF_SCRYPT = "Sc";
 const KDF_NONE = "\u0000\u0000";
@@ -97,10 +102,10 @@ const keyStream = (bytes: Uint8Array, kdf: string, password: string, length: num
   if (kdf !== KDF_SCRYPT) {
     return new Uint8Array(length);
   }
-  if (cost.nLog2 > N_LOG2_MAX) {
+  const workFactor = 2 ** cost.nLog2;
+  if (cost.nLog2 > N_LOG2_MAX || workFactor * cost.blockSize * cost.parallelism > SCRYPT_WORK_MAX) {
     return undefined;
   }
-  const workFactor = 2 ** cost.nLog2;
   return scryptSync(Buffer.from(password, "utf8"), bytes.subarray(6, 38), length, {
     cost: workFactor,
     blockSize: cost.blockSize,

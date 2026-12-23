@@ -1,13 +1,14 @@
+import { safeJsonParse } from "@better-update/safe-json";
 import { isRecord } from "@better-update/type-guards";
 import { FileSystem, Effect } from "effect";
 
 import type { ManifestAssetData, ManifestUpdateData } from "@better-update/expo-protocol";
 
+import { UpdatePublishError } from "./exit-codes";
 import { formatCause } from "./format-error";
 import { renderManifest, signBody } from "./manifest-signing";
 
 import type { Platform } from "./build-profile";
-import type { UpdatePublishError } from "./exit-codes";
 
 export interface SignedPayload {
   readonly manifestBody: string;
@@ -139,6 +140,8 @@ export const buildSignedPayloadFromRender = (params: {
  * THIS (server, project, manifest-id). The manifest's own `id` is the update id
  * the device reports as `expo-requested-update-id`, so it keys the bundle route.
  *
+ * Succeeds with that id: it must also be the id of the update's row.
+ *
  * OPERATIONAL CONSTRAINT: this guard checks the URL prefix against the CLI's
  * configured `serverBaseUrl`, but the deployed Worker serves and negotiates
  * patches from its own `PUBLIC_API_URL`. For signed updates these MUST be the
@@ -154,7 +157,7 @@ export const assertSignedManifestBundleUrl = <Err>(params: {
   readonly projectId: string;
   readonly platform: Platform;
   readonly makeError: (message: string) => Err;
-}): Effect.Effect<void, Err> =>
+}): Effect.Effect<string, Err> =>
   Effect.gen(function* () {
     const parsed = yield* Effect.try({
       try: (): unknown => JSON.parse(params.manifestBody),
@@ -183,7 +186,58 @@ export const assertSignedManifestBundleUrl = <Err>(params: {
         ),
       );
     }
-    return undefined;
+    return id;
+  });
+
+/**
+ * Sign the manifest of a stored update again, as a new update. A manifest's own
+ * id is the update's id, so a copy needs a new one, in `launchAsset.url` too;
+ * the new `createdAt` is what makes devices prefer the copy.
+ */
+export const resignManifest = (params: {
+  readonly manifestBody: string;
+  readonly id: string;
+  readonly createdAt: string;
+  readonly codeSigning: {
+    readonly privateKeyPem: string;
+    readonly certificateChainPem: string;
+    readonly keyid: string;
+  };
+}): Effect.Effect<SignedPayload, UpdatePublishError> =>
+  Effect.gen(function* () {
+    const manifest = safeJsonParse(params.manifestBody);
+    const launchAsset = isRecord(manifest) ? manifest["launchAsset"] : undefined;
+    const url = isRecord(launchAsset) ? launchAsset["url"] : undefined;
+    const sourceRoute = `/bundle/${isRecord(manifest) ? String(manifest["id"]) : ""}/`;
+    if (
+      !isRecord(manifest) ||
+      !isRecord(launchAsset) ||
+      typeof url !== "string" ||
+      !url.includes(sourceRoute)
+    ) {
+      return yield* new UpdatePublishError({
+        message:
+          "The manifest of this update does not point at the server's bundle route, so it cannot be signed again. Publish the update again instead.",
+      });
+    }
+    // Spreads keep the field order of the source.
+    const manifestBody = JSON.stringify({
+      ...manifest,
+      id: params.id,
+      createdAt: params.createdAt,
+      launchAsset: { ...launchAsset, url: url.replace(sourceRoute, `/bundle/${params.id}/`) },
+    });
+    const { signature } = yield* signBody({
+      bodyBytes: manifestBody,
+      privateKeyPem: params.codeSigning.privateKeyPem,
+      certificatePem: params.codeSigning.certificateChainPem,
+      keyid: params.codeSigning.keyid,
+    });
+    return {
+      manifestBody,
+      signature,
+      certificateChain: params.codeSigning.certificateChainPem,
+    } as const satisfies SignedPayload;
   });
 
 export const loadSignedPublishPayloads = <Err>(params: {

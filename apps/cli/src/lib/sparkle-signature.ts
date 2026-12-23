@@ -10,7 +10,7 @@
  * from the scalar directly — the same RFC 8032 computation, giving the same
  * signature `sign_update` would.
  */
-import { createHash } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
 
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { bytesToNumberLE, numberToBytesLE } from "@noble/curves/utils.js";
@@ -79,10 +79,33 @@ const signExpanded = (
   return Buffer.concat([commitment, numberToBytesLE(response, 32)]);
 };
 
+/** RFC 8037 key fields; `crypto` checks their lengths. */
+const jwk = (publicKey: Uint8Array) => ({
+  kty: "OKP",
+  crv: "Ed25519",
+  // eslint-disable-next-line eslint/id-length -- the JWK standard names this field
+  x: Buffer.from(publicKey).toString("base64url"),
+});
+
+/** Node's own signer: an archive can be hundreds of megabytes, which noble hashes in JavaScript. */
+const signWithSeed = (
+  key: Extract<SparklePrivateKey, { readonly kind: "seed" }>,
+  message: Uint8Array,
+): Uint8Array =>
+  sign(
+    null,
+    message,
+    createPrivateKey({
+      // eslint-disable-next-line eslint/id-length -- the JWK standard names this field
+      key: { ...jwk(key.publicKey), d: Buffer.from(key.seed).toString("base64url") },
+      format: "jwk",
+    }),
+  );
+
 /** Base64 `sparkle:edSignature` of an archive's bytes. */
 export const signSparkleArchive = (key: SparklePrivateKey, archive: Uint8Array): string =>
   Buffer.from(
-    key.kind === "seed" ? ed25519.sign(archive, key.seed) : signExpanded(key, archive),
+    key.kind === "seed" ? signWithSeed(key, archive) : signExpanded(key, archive),
   ).toString("base64");
 
 /** Whether a signature verifies against `SUPublicEDKey` — Sparkle's own check. */
@@ -92,11 +115,11 @@ export const verifySparkleSignature = (
   archive: Uint8Array,
 ): boolean => {
   try {
-    return ed25519.verify(
-      Buffer.from(signatureBase64, "base64"),
+    return verify(
+      null,
       archive,
-      Buffer.from(publicKeyBase64, "base64"),
-      { zip215: false },
+      createPublicKey({ key: jwk(Buffer.from(publicKeyBase64, "base64")), format: "jwk" }),
+      Buffer.from(signatureBase64, "base64"),
     );
   } catch {
     return false;

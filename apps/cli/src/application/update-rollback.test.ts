@@ -3,12 +3,13 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import process from "node:process";
 
+import { buildRollbackDirectiveBody } from "@better-update/expo-protocol";
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { Effect, Layer } from "effect";
 import { ChildProcessSpawner } from "effect/process";
 
-import { UpdateRollbackError } from "../lib/exit-codes";
+import { AuthRequiredError, PartialCompletionError, UpdateRollbackError } from "../lib/exit-codes";
 import { makeInteractiveModeLayer } from "../lib/interactive-mode";
 import { OutputModeLive } from "../lib/output-mode";
 import { failureError } from "../lib/test-utils";
@@ -61,13 +62,20 @@ const SERVED: readonly Existing[] = [
 const makeApi = (
   created: Record<string, unknown>[],
   served: readonly Existing[] | "fail",
+  androidFailure?: unknown,
 ): ApiClient =>
   ({
     updates: {
       create: ({ payload }: { readonly payload: Record<string, unknown> }) =>
-        Effect.sync(() => {
+        Effect.suspend(() => {
+          if (androidFailure !== undefined && payload["platform"] === "android") {
+            return Effect.fail(androidFailure);
+          }
           created.push(payload);
-          return { id: `upd_${String(payload["platform"])}` };
+          return Effect.succeed({
+            id: `upd_${String(payload["platform"])}`,
+            createdAt: `2026-06-01T00:00:0${String(created.length)}.000Z`,
+          });
         }),
       list: ({
         query,
@@ -143,6 +151,7 @@ const rollback = (
   options: Partial<Parameters<typeof runUpdateRollback>[0]>,
   onCreated?: (created: RollbackCreated) => Effect.Effect<void>,
   served: readonly Existing[] | "fail" = SERVED,
+  androidFailure?: unknown,
 ) => {
   const project = setupProject();
   const created: Record<string, unknown>[] = [];
@@ -150,6 +159,7 @@ const rollback = (
   process.chdir(project.dir);
   const effect = runUpdateRollback({
     branch: "production",
+    branchId: undefined,
     platform: "all",
     environment: "production",
     message: undefined,
@@ -163,7 +173,7 @@ const rollback = (
     onCreated,
     ...options,
   }).pipe(
-    Effect.provide(layers(project.dir, makeApi(created, served))),
+    Effect.provide(layers(project.dir, makeApi(created, served, androidFailure))),
     Effect.ensuring(
       Effect.sync(() => {
         process.chdir(originalCwd);
@@ -187,6 +197,85 @@ describe(runUpdateRollback, () => {
       ]);
     });
   });
+
+  // A date from this machine could be behind a live update that came from a
+  // machine with a fast clock, and the server would refuse the rollback.
+  it.effect("lets the server date an unsigned rollback and reports its times", () => {
+    const { effect, created } = rollback({});
+    return Effect.gen(function* () {
+      const result = yield* effect;
+      expect(created.filter((payload) => "directiveBody" in payload)).toStrictEqual([]);
+      expect(result.results.map((entry) => entry.commitTime)).toStrictEqual([
+        "2026-06-01T00:00:01.000Z",
+        "2026-06-01T00:00:02.000Z",
+      ]);
+      expect(result.commitTime).toBe("2026-06-01T00:00:02.000Z");
+    });
+  });
+
+  it.effect("sends a directive dated with --commit-time", () => {
+    const { effect, created } = rollback({
+      platform: "ios",
+      commitTime: "2026-06-01T07:00:00+07:00",
+    });
+    return Effect.gen(function* () {
+      yield* effect;
+      expect(created).toMatchObject([
+        { directiveBody: buildRollbackDirectiveBody("2026-06-01T00:00:00.000Z") },
+      ]);
+    });
+  });
+
+  // By name, the directive would go through the channel of that name, which may
+  // serve another branch.
+  it.effect("targets the branch by the caller's id, else by the id of that name", () =>
+    Effect.gen(function* () {
+      const byCaller = rollback({ platform: "ios", branchId: "br_caller" });
+      yield* byCaller.effect;
+      expect(byCaller.created).toMatchObject([{ branchId: "br_caller", branch: "production" }]);
+      const byName = rollback({ platform: "ios" });
+      yield* byName.effect;
+      expect(byName.created).toMatchObject([{ branchId: "br_example", branch: "production" }]);
+      const unknown = rollback({ platform: "ios", branch: "new-branch" });
+      yield* unknown.effect;
+      expect(unknown.created[0]).not.toHaveProperty("branchId");
+    }),
+  );
+
+  it.effect("reports the directive that is live when the next platform fails", () => {
+    const { effect, created } = rollback(
+      { environment: "staging" },
+      undefined,
+      SERVED,
+      new Error("mid-rollout"),
+    );
+    return Effect.gen(function* () {
+      const error = failureError(yield* Effect.exit(effect));
+      expect(error).toBeInstanceOf(PartialCompletionError);
+      expect(error).toMatchObject({
+        failure: { _tag: "UpdateRollbackError" },
+        data: {
+          published: [{ platform: "ios", updateId: "upd_ios", groupId: created[0]?.["groupId"] }],
+          failedPlatform: "android",
+        },
+      });
+      expect(error?.message).toContain("Failed to create android rollback: mid-rollout");
+      expect(error?.message).toContain(
+        'update rollback --branch "production" --platform android --runtime-version "2.0.0(34)" --environment "staging"',
+      );
+    });
+  });
+
+  it.effect("fails plainly when nothing is live, and never hides a refused login", () =>
+    Effect.gen(function* () {
+      const android = { platform: "android" } as const;
+      const failed = rollback(android, undefined, SERVED, new Error("offline"));
+      expect(failureError(yield* Effect.exit(failed.effect))).toBeInstanceOf(UpdateRollbackError);
+      const refused = new AuthRequiredError({ message: "Your login is no longer valid." });
+      const expired = rollback(android, undefined, SERVED, refused);
+      expect(failureError(yield* Effect.exit(expired.effect))).toBe(refused);
+    }),
+  );
 
   it.effect("refuses one --runtime-version for platforms on different runtimes", () => {
     const { effect, created } = rollback({ runtimeVersion: "2.0.0(12)" });

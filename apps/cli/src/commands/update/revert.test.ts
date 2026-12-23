@@ -99,12 +99,15 @@ const stubApi = (rows: readonly Row[], fail?: FailRepublish) => {
 /** Records each rollback-to-embedded's targets and reports every platform live. */
 const embeddedStub = () => {
   const embedded: PlatformRuntimeVersions[] = [];
+  const branchIds: string[] = [];
   const rollbackToEmbedded = (options: {
+    readonly branchId: string;
     readonly targets: PlatformRuntimeVersions;
     readonly onCreated: (created: RevertedRef) => Effect.Effect<void>;
   }) =>
     Effect.gen(function* () {
       embedded.push(options.targets);
+      branchIds.push(options.branchId);
       const platforms = (["ios", "android"] as const).filter(
         (platform) => options.targets[platform] !== undefined,
       );
@@ -116,7 +119,7 @@ const embeddedStub = () => {
       );
       return { type: "embedded" as const };
     });
-  return { embedded, rollbackToEmbedded };
+  return { embedded, branchIds, rollbackToEmbedded };
 };
 
 const config = (runtimeVersions: PlatformRuntimeVersions) => {
@@ -150,6 +153,7 @@ const branchRevert = (
     runtimeVersion: options.runtimeVersion,
     configRuntime: options.configRuntime,
     message: "revert",
+    environment: "staging",
     rollbackToEmbedded,
   }).pipe(Effect.provide(makeOutputModeLayer(false)));
   return { run, republished, embedded };
@@ -272,7 +276,7 @@ describe(revertBranchToEmbedded, () => {
   ) => {
     const { api, republished } = stubApi(rows);
     const stub = embeddedStub();
-    const { embedded } = stub;
+    const { embedded, branchIds } = stub;
     const rollbackToEmbedded = options.rollbackToEmbedded ?? stub.rollbackToEmbedded;
     const run = revertBranchToEmbedded({
       api,
@@ -283,10 +287,22 @@ describe(revertBranchToEmbedded, () => {
       runtimeVersion: options.runtimeVersion,
       configRuntime: options.configRuntime,
       message: undefined,
+      environment: "staging",
       rollbackToEmbedded,
     }).pipe(Effect.provide(makeOutputModeLayer(false)));
-    return { run, republished, embedded };
+    return { run, republished, embedded, branchIds };
   };
+
+  // By name, the directive would go to whatever the channel of that name serves.
+  it.effect("aims the directive at the id of the reverted branch", () => {
+    const { run, branchIds } = embeddedRevert([row("grp_bad", "1.0.0")], {
+      configRuntime: config({}).effect,
+    });
+    return Effect.gen(function* () {
+      yield* run;
+      expect(branchIds).toStrictEqual(["br_example"]);
+    });
+  });
 
   // The reported case: the latest update is on 5.1.9 while the checkout
   // resolves 5.1.6 (APP_VERSION unset). The directive must target 5.1.9.
@@ -382,7 +398,7 @@ describe(revertBranchToEmbedded, () => {
       const error = failureError(yield* Effect.exit(run));
       expect(error).toBeInstanceOf(PartialCompletionError);
       expect(error?.message).toContain(
-        "Finish android with: better-update update rollback --branch production --platform android --runtime-version 5.1.9(40)",
+        'Finish android with: better-update update rollback --branch "production" --platform android --runtime-version "5.1.9(40)" --environment "staging"',
       );
       expect(error?.message).not.toContain("update revert --group");
     });
@@ -411,6 +427,7 @@ describe(revertGroup, () => {
       groupId,
       platform: "all",
       message: undefined,
+      environment: "staging",
       rollbackToEmbedded,
     }).pipe(Effect.provide(makeOutputModeLayer(false)));
     return { effect, republished, embedded };
@@ -511,7 +528,9 @@ describe("revert safety: never half-done without saying so", () => {
       expect(error?.message).toContain("session expired");
       expect(error?.message).toContain("ios: new_grp_ios_prev_ios");
       expect(error?.message).toContain("Do not re-run this revert as-is");
-      expect(error?.message).toContain("update revert --group grp_bad --platform android");
+      expect(error?.message).toContain(
+        'update revert --group grp_bad --platform android --environment "staging"',
+      );
       expect(republished).toHaveLength(2);
       expect(logins).toStrictEqual([]);
     }).pipe(Effect.provide(makeInteractiveModeLayer(true)));

@@ -5,7 +5,7 @@ import nodePath from "node:path";
 import { isRecord } from "@better-update/type-guards";
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Effect, Layer } from "effect";
+import { Console, Effect, Layer } from "effect";
 
 import { makeOutputModeLayer } from "./output-mode";
 import { buildPlistXml, parsePlistXml } from "./plist";
@@ -22,6 +22,21 @@ const makeDir = (): { readonly dir: string; readonly dispose: () => void } => {
   const dir = mkdtempSync(nodePath.join(tmpdir(), "bu-update-channel-"));
   return { dir, dispose: () => rmSync(dir, { recursive: true, force: true }) };
 };
+
+/** What the effect warned about. The test console keeps logs and errors only. */
+const warningsOf = <Err, Services>(effect: Effect.Effect<void, Err, Services>) =>
+  Effect.gen(function* () {
+    const lines: string[] = [];
+    yield* effect.pipe(
+      Effect.provideService(Console.Console, {
+        ...globalThis.console,
+        warn: (line: unknown) => {
+          lines.push(String(line));
+        },
+      }),
+    );
+    return lines;
+  });
 
 const ANDROID_MANIFEST = `<manifest xmlns:android="http://schemas.android.com/apk/res/android">
   <application android:name=".MainApplication" android:label="@string/app_name">
@@ -172,22 +187,24 @@ describe(setAndroidUpdateChannel, () => {
     Effect.gen(function* () {
       const { dir, dispose } = makeDir();
       mkdirSync(nodePath.join(dir, "android"), { recursive: true });
-      const result = yield* setAndroidUpdateChannel({ projectRoot: dir, channel: "x" }).pipe(
-        Effect.result,
-        Effect.ensuring(Effect.sync(dispose)),
-      );
-      expect(result._tag).toBe("Success");
+      const warnings = yield* warningsOf(
+        setAndroidUpdateChannel({ projectRoot: dir, channel: "preview" }),
+      ).pipe(Effect.ensuring(Effect.sync(dispose)));
+      expect(warnings).toStrictEqual([
+        expect.stringContaining('update channel "preview" into the Android build'),
+      ]);
     }).pipe(Effect.provide(TestLayer)),
   );
 
   it.effect("warns instead of failing when no android project exists", () =>
     Effect.gen(function* () {
       const { dir, dispose } = makeDir();
-      const result = yield* setAndroidUpdateChannel({ projectRoot: dir, channel: "x" }).pipe(
-        Effect.result,
-        Effect.ensuring(Effect.sync(dispose)),
-      );
-      expect(result._tag).toBe("Success");
+      const warnings = yield* warningsOf(
+        setAndroidUpdateChannel({ projectRoot: dir, channel: "preview" }),
+      ).pipe(Effect.ensuring(Effect.sync(dispose)));
+      expect(warnings).toStrictEqual([
+        expect.stringContaining('update channel "preview" into the Android build'),
+      ]);
     }).pipe(Effect.provide(TestLayer)),
   );
 });
@@ -259,11 +276,12 @@ describe(setIosUpdateChannel, () => {
     Effect.gen(function* () {
       const { dir, dispose } = makeDir();
       mkdirSync(nodePath.join(dir, "ios"), { recursive: true });
-      const result = yield* setIosUpdateChannel({
-        iosDir: nodePath.join(dir, "ios"),
-        channel: "production",
-      }).pipe(Effect.result, Effect.ensuring(Effect.sync(dispose)));
-      expect(result._tag).toBe("Success");
+      const warnings = yield* warningsOf(
+        setIosUpdateChannel({ iosDir: nodePath.join(dir, "ios"), channel: "preview" }),
+      ).pipe(Effect.ensuring(Effect.sync(dispose)));
+      expect(warnings).toStrictEqual([
+        expect.stringContaining('update channel "preview" into the iOS build'),
+      ]);
     }).pipe(Effect.provide(TestLayer)),
   );
 });

@@ -1,4 +1,4 @@
-import { createVerify, generateKeyPairSync, X509Certificate } from "node:crypto";
+import { createVerify, X509Certificate } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -6,7 +6,6 @@ import path from "node:path";
 import { NodeFileSystem } from "@effect/platform-node";
 import { it } from "@effect/vitest";
 import { Effect, Exit } from "effect";
-import forge from "node-forge";
 
 import type { ManifestAssetData, ManifestUpdateData } from "@better-update/expo-protocol";
 
@@ -16,7 +15,9 @@ import {
   buildSignedPayloadFromRender,
   loadOptionalSignedPayload,
   loadSignedPublishPayloads,
+  resignManifest,
 } from "./signed-payloads";
+import { makeKeypairAndCert } from "./test-code-signing";
 import { failureError } from "./test-utils";
 
 const withSignedFiles = () => {
@@ -190,37 +191,6 @@ describe(loadSignedPublishPayloads, () => {
   );
 });
 
-// 2048-bit RSA keypair + self-signed code-signing cert so the render+sign
-// producer is exercised with real crypto end to end (the way the device
-// verifies). node:crypto emits the PEM private key; node-forge wraps the
-// matching public key in a self-signed cert.
-const makeKeypairAndCert = (): {
-  readonly privateKeyPem: string;
-  readonly certificatePem: string;
-} => {
-  const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-  const privateKeyPem = privateKey.export({ type: "pkcs1", format: "pem" });
-  const publicKeyPem = publicKey.export({ type: "spki", format: "pem" });
-
-  const cert = forge.pki.createCertificate();
-  cert.publicKey = forge.pki.publicKeyFromPem(publicKeyPem);
-  cert.serialNumber = "01";
-  cert.validity.notBefore = new Date();
-  cert.validity.notAfter = new Date();
-  cert.validity.notAfter.setFullYear(cert.validity.notBefore.getFullYear() + 1);
-  const attrs = [{ name: "commonName", value: "Better Update Code Signing" }];
-  cert.setSubject(attrs);
-  cert.setIssuer(attrs);
-  cert.setExtensions([
-    { name: "keyUsage", digitalSignature: true, keyCertSign: true },
-    { name: "basicConstraints", cA: true },
-    { name: "extKeyUsage", codeSigning: true },
-  ]);
-  cert.sign(forge.pki.privateKeyFromPem(privateKeyPem), forge.md.sha256.create());
-
-  return { privateKeyPem, certificatePem: forge.pki.certificateToPem(cert) };
-};
-
 const RENDER_UPDATE: ManifestUpdateData = {
   id: "01890c4a-0000-7000-8000-0000000000aa",
   createdAt: "2025-01-01T00:00:00.000Z",
@@ -341,13 +311,14 @@ describe(buildSignedPayloadFromRender, () => {
         // The render path passes assertSignedManifestBundleUrl trivially — the
         // same guard the file escape-hatch must pass — keeping both routes on one
         // verified shape.
-        yield* assertSignedManifestBundleUrl({
+        const id = yield* assertSignedManifestBundleUrl({
           manifestBody: payload.manifestBody,
           serverBaseUrl: RENDER_SERVER_BASE_URL,
           projectId: RENDER_PROJECT_ID,
           platform: "ios",
           makeError: (message) => new UpdatePublishError({ message }),
         });
+        expect(id).toBe(RENDER_UPDATE.id);
       }),
   );
 
@@ -374,6 +345,103 @@ describe(buildSignedPayloadFromRender, () => {
       expect(Exit.isFailure(exit)).toBe(true);
       const error = failureError(exit);
       expect(error?._tag).toBe("UpdatePublishError");
+    }),
+  );
+});
+
+describe(assertSignedManifestBundleUrl, () => {
+  const route = (projectId: string, updateId: string) =>
+    `${RENDER_SERVER_BASE_URL}/manifest/${projectId}/bundle/${updateId}/hash`;
+  const manifestWithUrl = (url: unknown) =>
+    JSON.stringify({ id: RENDER_UPDATE.id, launchAsset: { url } });
+
+  const refused: readonly (readonly [label: string, manifestBody: string, message: string])[] = [
+    [
+      "a CDN asset URL",
+      manifestWithUrl("https://cdn.example.com/assets/hash"),
+      "got https://cdn.example.com/assets/hash",
+    ],
+    [
+      "the bundle route of another project",
+      manifestWithUrl(route("proj_other", RENDER_UPDATE.id)),
+      "got https://api.example.dev/manifest/proj_other/",
+    ],
+    [
+      "the bundle route of another update id",
+      manifestWithUrl(route(RENDER_PROJECT_ID, "other-id")),
+      "/bundle/other-id/hash",
+    ],
+    ["a URL that is no string", manifestWithUrl(7), "got a non-string value"],
+    ["a body that is no JSON", "{not json", "is not valid JSON"],
+    ["a body that is no object", "[]", "must be a JSON object"],
+    [
+      "a manifest without an id",
+      JSON.stringify({ launchAsset: { url: route(RENDER_PROJECT_ID, RENDER_UPDATE.id) } }),
+      'must carry a string "id"',
+    ],
+    [
+      "a manifest without a launchAsset",
+      JSON.stringify({ id: RENDER_UPDATE.id }),
+      'must carry a string "id"',
+    ],
+  ];
+
+  it.effect.each(refused)("refuses %s", ([, manifestBody, message]) =>
+    Effect.gen(function* () {
+      const error = yield* assertSignedManifestBundleUrl({
+        manifestBody,
+        serverBaseUrl: RENDER_SERVER_BASE_URL,
+        projectId: RENDER_PROJECT_ID,
+        platform: "ios",
+        makeError: (text) => new UpdatePublishError({ message: text }),
+      }).pipe(Effect.flip);
+      expect(error).toBeInstanceOf(UpdatePublishError);
+      expect(error.message).toContain(message);
+    }),
+  );
+});
+
+describe(resignManifest, () => {
+  const newId = "01890c4a-0000-7000-8000-0000000000bb";
+  const createdAt = "2026-02-02T00:00:00.000Z";
+
+  it.effect("changes only the id, the date and the id in the bundle URL, and signs that", () =>
+    Effect.gen(function* () {
+      const { privateKeyPem, certificatePem } = makeKeypairAndCert();
+      const codeSigning = { privateKeyPem, certificateChainPem: certificatePem, keyid: "main" };
+      const render = (update: ManifestUpdateData) =>
+        buildSignedPayloadFromRender({
+          update,
+          assets: [RENDER_LAUNCH_ASSET],
+          assetBaseUrl: RENDER_SERVER_BASE_URL,
+          serverBaseUrl: RENDER_SERVER_BASE_URL,
+          projectId: RENDER_PROJECT_ID,
+          codeSigning,
+        });
+      const source = yield* render(RENDER_UPDATE);
+      const copy = yield* resignManifest({
+        manifestBody: source.manifestBody,
+        id: newId,
+        createdAt,
+        codeSigning,
+      });
+      // RSASSA-PKCS1-v1_5 is deterministic: byte-equal bodies sign alike.
+      expect(copy).toStrictEqual(yield* render({ ...RENDER_UPDATE, id: newId, createdAt }));
+    }),
+  );
+
+  it.effect("refuses a manifest whose bundle URL is not the server's bundle route", () =>
+    Effect.gen(function* () {
+      const error = yield* resignManifest({
+        manifestBody: JSON.stringify({
+          id: RENDER_UPDATE.id,
+          launchAsset: { url: "https://cdn.example.com/assets/hash" },
+        }),
+        id: newId,
+        createdAt,
+        codeSigning: { privateKeyPem: "", certificateChainPem: "", keyid: "main" },
+      }).pipe(Effect.flip);
+      expect(error.message).toContain("Publish the update again");
     }),
   );
 });

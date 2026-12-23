@@ -3,12 +3,8 @@ import path from "node:path";
 import { Effect } from "effect";
 import { Command, Flag } from "effect/cli";
 
-import {
-  extractProjectId,
-  getConfigFilePaths,
-  readExpoConfig,
-  writeExpoConfigPatch,
-} from "../../lib/expo-config";
+import { extractProjectId, getConfigFilePaths, readExpoConfig } from "../../lib/expo-config";
+import { writeExpoConfigPatch } from "../../lib/expo-config-write";
 import { printHuman, printHumanKeyValue } from "../../lib/output";
 import { optionalFlag } from "../../lib/params";
 import { runCommand } from "../../lib/run-command";
@@ -24,19 +20,26 @@ import {
   validateFallbackTimeout,
   validateRuntimePolicy,
 } from "../../lib/updates-config";
+import { printWarn } from "../../lib/warning-style";
 import { CliRuntime } from "../../services/cli-runtime";
 import { ConfigStore } from "../../services/config-store";
 
 import type { ExpoConfig } from "../../lib/expo-config";
 import type { ExpoUpdatesPatch } from "../../lib/updates-config";
 
-const renderManualHint = (patch: ExpoUpdatesPatch): string =>
-  [
+const renderManualHint = (patch: ExpoUpdatesPatch): string => {
+  const { runtimeVersion } = patch;
+  const runtimeValue =
+    typeof runtimeVersion === "string"
+      ? JSON.stringify(runtimeVersion)
+      : `{ policy: "${runtimeVersion.policy}" }`;
+  return [
     "Cannot write to a dynamic Expo config. Add these fields manually:",
     "",
-    `  runtimeVersion: { policy: "${patch.runtimeVersion.policy}" },`,
+    `  runtimeVersion: ${runtimeValue},`,
     `  updates: ${JSON.stringify(patch.updates, null, 2).replaceAll("\n", "\n  ")}`,
   ].join("\n");
+};
 
 const readExistingUpdateUrl = (config: ExpoConfig): string | undefined => {
   const url = config.updates?.url;
@@ -48,7 +51,7 @@ export const configureCommand = Command.make(
   {
     "runtime-policy": Flag.String("runtime-policy").pipe(
       Flag.withDescription(
-        `Runtime version policy: one of ${RUNTIME_POLICIES.join(", ")} (default: ${CONFIGURE_DEFAULTS.runtimePolicy})`,
+        `Runtime version policy: one of ${RUNTIME_POLICIES.join(", ")} (default: keep the runtimeVersion already set, else ${CONFIGURE_DEFAULTS.runtimePolicy})`,
       ),
       optionalFlag,
     ),
@@ -94,7 +97,7 @@ export const configureCommand = Command.make(
     ),
     force: Flag.Boolean("force").pipe(
       Flag.withDescription(
-        "Rewrite even when runtimeVersion / updates.url already exist. updates.* fields are merged with existing values (flags you pass win; fields you omit are preserved), not blindly overwritten",
+        "Rewrite even when runtimeVersion / updates.url already exist. Values are merged with the existing ones: flags you pass win, and what you omit is preserved (a runtimeVersion changes only with --runtime-policy)",
       ),
       Flag.withDefault(false),
     ),
@@ -150,6 +153,9 @@ export const configureCommand = Command.make(
       });
 
       const result = yield* writeExpoConfigPatch(projectRoot, patch);
+      if (result.lostContent !== undefined) {
+        yield* printWarn(result.lostContent);
+      }
 
       if (result.configPath === null) {
         yield* printHuman(renderManualHint(patch));

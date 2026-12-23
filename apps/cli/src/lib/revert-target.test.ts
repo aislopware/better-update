@@ -110,6 +110,37 @@ describe(planRevert, () => {
     });
     expect(planRevert(mixed, [])).toStrictEqual({ _tag: "NothingToRevert" });
   });
+
+  // 0: a bad build ended with `update rollout revert`, then a fix on top of it.
+  // A republish goes to every device, so neither may be put back.
+  it.each([0, 50])("goes past an update left at %i%%", (rolloutPercentage) => {
+    const latest = update("grp_c", "1.0.0");
+    const pulled = update("grp_b", "1.0.0", "ios", { rolloutPercentage });
+    const good = update("grp_a", "1.0.0");
+    expect(planRevert([latest, pulled, good], [latest])).toStrictEqual({
+      _tag: "Republish",
+      steps: [{ latest, previous: good }],
+    });
+    expect(planRevert([latest, pulled], [latest])).toStrictEqual({
+      _tag: "NoPrevious",
+      items: [latest],
+    });
+  });
+
+  it("never republishes a group whose other platform was pulled", () => {
+    const latest = [update("grp_c", "1.0.0", "ios"), update("grp_c", "1.0.0", "android")];
+    const branch = [
+      ...latest,
+      update("grp_b", "1.0.0", "ios", { rolloutPercentage: 0 }),
+      update("grp_b", "1.0.0", "android"),
+      update("grp_a", "1.0.0", "ios"),
+    ];
+    const plan = planRevert(branch, latest);
+    expect(plan._tag === "Republish" && republishSources(branch, plan.steps)).toMatchObject({
+      _tag: "Updates",
+      updates: [{ id: "grp_a_ios" }, { id: "grp_b_android" }],
+    });
+  });
 });
 
 describe(republishSources, () => {

@@ -3,6 +3,7 @@ import { Effect } from "effect";
 import { readRuntimeVersionMeta } from "../lib/build-profile";
 import { pullEnvVars } from "../lib/env-exporter";
 import { readExpoConfig } from "../lib/expo-config";
+import { runFingerprintForPlatform } from "../lib/fingerprint";
 import { formatCause } from "../lib/format-error";
 import { readProjectId } from "../lib/project-link";
 import { resolveRuntimeVersion } from "../lib/runtime-version";
@@ -24,15 +25,18 @@ export const resolveConfigRuntimeVersion = (params: {
   readonly config: ExpoConfig;
   readonly platform: Platform;
   readonly projectRoot: string;
+  /** The variables the config was evaluated with. */
+  readonly envVars: Readonly<Record<string, string>>;
 }) => {
-  const meta = readRuntimeVersionMeta(params.config, params.platform);
+  const { platform, projectRoot, envVars } = params;
+  const meta = readRuntimeVersionMeta(params.config, platform);
   return resolveRuntimeVersion({
     raw: meta.rawRuntimeVersion,
     appVersion: meta.appVersion,
-    projectRoot: params.projectRoot,
-    platform: params.platform,
+    projectRoot,
     buildNumber: meta.buildNumber,
     sdkVersion: meta.sdkVersion,
+    fingerprint: runFingerprintForPlatform({ projectRoot, platform, envVars }),
   });
 };
 
@@ -64,9 +68,12 @@ export const readConfigRuntimeVersions = (options: {
     const entries = yield* Effect.forEach(
       resolveUpdatePlatforms(config, options.platform),
       (platform) =>
-        resolveConfigRuntimeVersion({ config, platform, projectRoot }).pipe(
-          Effect.map((runtimeVersion) => [platform, runtimeVersion] as const),
-        ),
+        resolveConfigRuntimeVersion({
+          config,
+          platform,
+          projectRoot,
+          envVars: environmentVars,
+        }).pipe(Effect.map((runtimeVersion) => [platform, runtimeVersion] as const)),
       { concurrency: 1 },
     );
     return entries.length === 0

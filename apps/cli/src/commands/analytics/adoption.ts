@@ -1,37 +1,40 @@
 import { Effect } from "effect";
 import { Command } from "effect/cli";
 
-import { printList } from "../../lib/output";
 import { periodFlag } from "../../lib/params";
 import { readProjectId } from "../../lib/project-link";
 import { runCommand } from "../../lib/run-command";
 import { apiClient } from "../../services/api-client";
-import { emptyMessage } from "./unavailable";
+import { reportTable } from "./unavailable";
 
 export const adoptionCommand = Command.make(
   "adoption",
   {
     period: periodFlag,
   },
-  Effect.fn(function* (args) {
-    const projectId = yield* readProjectId;
-    const api = yield* apiClient;
+  Effect.fn(
+    function* (args) {
+      const projectId = yield* readProjectId;
+      const api = yield* apiClient;
 
-    const periodFilter = args.period ? { period: args.period } : {};
+      const periodFilter = args.period ? { period: args.period } : {};
 
-    const result = yield* api.analytics.adoption({
-      query: { projectId, ...periodFilter },
-    });
+      const result = yield* api.analytics.adoption({
+        query: { projectId, ...periodFilter },
+      });
 
-    yield* printList(
-      ["Update ID", "Devices", "First Seen", "Last Seen"],
-      result.updates.map((update) => [
-        update.updateId,
-        String(update.devices),
-        update.firstSeen,
-        update.lastSeen,
-      ]),
-      emptyMessage(result.unavailable, "No adoption data found."),
-    );
-  }, runCommand()),
+      return yield* reportTable({
+        headers: ["Update ID", "Devices", "First Seen", "Last Seen"],
+        rows: result.updates.map((update) => [
+          update.updateId,
+          String(update.devices),
+          update.firstSeen,
+          update.lastSeen,
+        ]),
+        whenEmpty: "No adoption data found.",
+        unavailable: result.unavailable,
+      });
+    },
+    runCommand({ json: "value" }),
+  ),
 ).pipe(Command.withDescription("Show update adoption across devices"));

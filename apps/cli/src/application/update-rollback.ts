@@ -1,23 +1,23 @@
 import { randomUUID } from "node:crypto";
-import path from "node:path";
 
-import { buildRollbackDirectiveBody } from "@better-update/expo-protocol";
-import { isRecord } from "@better-update/type-guards";
-import { FileSystem, Effect } from "effect";
+import { Effect } from "effect";
 
+import type { FileSystem } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 
+import { wrapUnlessAuthError } from "../lib/auth-errors";
 import { pullEnvVars } from "../lib/env-exporter";
-import { UpdateRollbackError } from "../lib/exit-codes";
-import { extractCodeSigningConfig, extractSlug, readExpoConfig } from "../lib/expo-config";
+import { PartialCompletionError, UpdateRollbackError } from "../lib/exit-codes";
+import { extractSlug, readExpoConfig } from "../lib/expo-config";
 import { formatCause } from "../lib/format-error";
-import { signDirectiveBody } from "../lib/manifest-signing";
 import { readProjectId } from "../lib/project-link";
 import { runtimeOverrideConflict } from "../lib/revert-target";
+import { noteIfInterrupted, runInOrder } from "../lib/run-in-order";
 import { resolveUpdatePlatforms } from "../lib/update-platforms";
 import { apiClient } from "../services/api-client";
 import { CliRuntime } from "../services/cli-runtime";
 import { resolveConfigRuntimeVersion } from "./config-runtime-versions";
+import { resolveRollbackDirective } from "./rollback-directive";
 import { confirmRollbackTargets } from "./rollback-target-check";
 
 import type { Platform } from "../lib/build-profile";
@@ -29,7 +29,6 @@ import type {
   ProjectNotLinkedError,
   RuntimeVersionError,
 } from "../lib/exit-codes";
-import type { ExpoConfig } from "../lib/expo-config";
 import type { OutputMode } from "../lib/output-mode";
 import type { PromptServices } from "../lib/prompts";
 import type { PlatformRuntimeVersions } from "../lib/revert-target";
@@ -37,17 +36,20 @@ import type { UpdatePlatformOption } from "../lib/update-platforms";
 import type { ApiClientService } from "../services/api-client";
 import type { DeviceUnlockMemo } from "../services/device-unlock-memo";
 import type { IdentityStore } from "../services/identity-store";
+import type { RollbackDirectiveOptions } from "./rollback-directive";
 import type { RollbackTarget } from "./rollback-target-check";
 
 interface CreateRollbackParams {
   readonly branch: string;
+  readonly branchId: string | undefined;
   readonly projectId: string;
   readonly projectSlug: string;
   readonly runtimeVersion: string;
   readonly platform: Platform;
   readonly message: string;
   readonly groupId: string;
-  readonly directiveBody: string;
+  /** `undefined` lets the server date and render an unsigned rollback. */
+  readonly directiveBody: string | undefined;
   readonly signature: string | undefined;
   readonly certificateChain: string | undefined;
 }
@@ -56,22 +58,19 @@ export interface RollbackResultItem {
   readonly platform: Platform;
   readonly updateId: string;
   readonly runtimeVersion: string;
+  /** When the directive is dated: devices only follow it when that is newer than what they run. */
+  readonly commitTime: string;
 }
 
-export interface RunUpdateRollbackOptions {
+export interface RunUpdateRollbackOptions extends RollbackDirectiveOptions {
   readonly branch: string;
+  // The branch's id when the caller already resolved it, else looked up here. The
+  // name alone goes through the channel of that name, which may be missing or
+  // serve another branch.
+  readonly branchId: string | undefined;
   readonly platform: UpdatePlatformOption;
   readonly environment: string;
   readonly message: string | undefined;
-  readonly commitTime: string | undefined;
-  readonly directiveBodyFile: string | undefined;
-  readonly signatureFile: string | undefined;
-  readonly certificateChainFile: string | undefined;
-  // Auto-sign path: RSA private key (PEM) that signs the rendered rollback
-  // directive, reading the certificate from `updates.codeSigningCertificate` in
-  // app.json (parity with `update publish --private-key-path`). Mutually
-  // exclusive with the --*-file escape hatch above.
-  readonly privateKeyPath: string | undefined;
   // Runtime version to roll back instead of the config's (`--runtime-version`).
   // Refused across platforms that resolve different runtimes (`nativeVersion`).
   readonly runtimeVersion: string | undefined;
@@ -79,7 +78,8 @@ export interface RunUpdateRollbackOptions {
   // `update revert` passes the reverted updates' own platforms and runtimes.
   readonly targets: PlatformRuntimeVersions | undefined;
   // Called as each platform's directive is created (it is live from then on),
-  // so a caller can report it if a later platform fails.
+  // so a caller that has more steps can report it if a later one fails. Without
+  // it, a rollback that stops half-way fails with a PartialCompletionError.
   readonly onCreated: ((created: RollbackCreated) => Effect.Effect<void>) | undefined;
 }
 
@@ -93,197 +93,12 @@ export interface RollbackCreated {
 export interface UpdateRollbackResult {
   readonly groupId: string;
   readonly branch: string;
+  /** The latest of the results' own times, which can differ per platform. */
   readonly commitTime: string;
   readonly results: readonly RollbackResultItem[];
   /** Targets the branch had no update on: their directive changes nothing for devices elsewhere. */
   readonly warnings: readonly string[];
 }
-
-interface SignedRollbackPayload {
-  readonly directiveBody: string;
-  readonly signature: string;
-  readonly certificateChain: string;
-}
-
-// Both native expo-updates clients parse the directive `commitTime` with a
-// STRICT fixed-format parser: Android `parseDateString` only accepts
-// `yyyy-MM-dd'T'HH:mm:ss.SSS'X'` / `...'Z'` (mandatory 3 ms digits + a literal
-// timezone) and THROWS otherwise, which propagates out of `UpdateDirective`
-// parsing and aborts the whole update load; iOS uses `yyyy-MM-dd'T'HH:mm:ss.SSSZZZZZ`.
-// `Date.parse` is far more permissive (accepts no-ms, date-only, RFC-2822,
-// numeric offsets), so a value that the CLI accepts can brick the rollback
-// on-device. Canonicalize the GENERATED directive's commitTime to the strict
-// `YYYY-MM-DDTHH:mm:ss.SSSZ` form before it is rendered + (optionally) signed.
-const resolveCommitTime = (input: string | undefined): Effect.Effect<string, UpdateRollbackError> =>
-  Effect.gen(function* () {
-    const raw = input ?? new Date().toISOString();
-    const parsed = Date.parse(raw);
-    if (Number.isNaN(parsed)) {
-      return yield* new UpdateRollbackError({
-        message: "commitTime must be a valid ISO 8601 timestamp.",
-      });
-    }
-    // Re-stamp through the canonical ISO form (always ms + trailing Z, UTC) so
-    // the served directive carries a commitTime both native clients can parse.
-    return new Date(parsed).toISOString();
-  });
-
-const extractDirectiveCommitTime = (
-  directiveBody: string,
-): Effect.Effect<string, UpdateRollbackError> =>
-  Effect.gen(function* () {
-    const directive = yield* Effect.try({
-      try: (): unknown => JSON.parse(directiveBody),
-      catch: () =>
-        new UpdateRollbackError({
-          message: "directiveBody must be valid JSON.",
-        }),
-    });
-
-    if (!isRecord(directive)) {
-      return yield* new UpdateRollbackError({
-        message: "directiveBody must decode to a JSON object.",
-      });
-    }
-
-    if (directive["type"] !== "rollBackToEmbedded") {
-      return yield* new UpdateRollbackError({
-        message: 'directiveBody.type must be "rollBackToEmbedded".',
-      });
-    }
-
-    const { parameters } = directive;
-    if (!isRecord(parameters)) {
-      return yield* new UpdateRollbackError({
-        message: "directiveBody.parameters must be an object.",
-      });
-    }
-
-    const { commitTime } = parameters;
-    if (typeof commitTime !== "string" || Number.isNaN(Date.parse(commitTime))) {
-      return yield* new UpdateRollbackError({
-        message: "directiveBody.parameters.commitTime must be a valid ISO 8601 timestamp.",
-      });
-    }
-
-    // The signed directive bytes are served verbatim (re-stamping would break
-    // the supplied signature), so we cannot canonicalize them here — we can only
-    // REJECT a non-canonical value. Both native clients only parse the strict
-    // `YYYY-MM-DDTHH:mm:ss.SSSZ` form (3 ms digits + literal Z; numeric offsets
-    // are rejected even with full ms), so require the commitTime to round-trip
-    // through that exact form. The publisher must sign canonical-format bytes.
-    if (new Date(Date.parse(commitTime)).toISOString() !== commitTime) {
-      return yield* new UpdateRollbackError({
-        message:
-          "directiveBody.parameters.commitTime must be canonical ISO 8601 with milliseconds and a trailing Z (e.g. 2026-05-06T14:00:00.000Z). The expo-updates client cannot parse other forms (no milliseconds, numeric timezone offsets), so the signed rollback would be rejected on-device.",
-      });
-    }
-
-    return commitTime;
-  });
-
-const loadOptionalSignedRollbackPayload = (
-  options: RunUpdateRollbackOptions,
-): Effect.Effect<SignedRollbackPayload | null, UpdateRollbackError, FileSystem.FileSystem> =>
-  Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const hasAnySigningInput =
-      options.directiveBodyFile !== undefined ||
-      options.signatureFile !== undefined ||
-      options.certificateChainFile !== undefined;
-
-    if (!hasAnySigningInput) {
-      return null;
-    }
-
-    if (!options.directiveBodyFile || !options.signatureFile || !options.certificateChainFile) {
-      return yield* new UpdateRollbackError({
-        message:
-          "Signed rollback requires --directive-body-file, --signature-file, and --certificate-chain-file together.",
-      });
-    }
-
-    const [directiveBody, signature, certificateChain] = yield* Effect.all(
-      [
-        fileSystem.readFileString(options.directiveBodyFile),
-        fileSystem.readFileString(options.signatureFile),
-        fileSystem.readFileString(options.certificateChainFile),
-      ],
-      { concurrency: "unbounded" },
-    ).pipe(
-      Effect.mapError(
-        (cause) =>
-          new UpdateRollbackError({
-            message: `Failed to read signed rollback inputs: ${formatCause(cause)}`,
-          }),
-      ),
-    );
-
-    return {
-      directiveBody,
-      signature: signature.trim(),
-      certificateChain: certificateChain.trimEnd(),
-    } satisfies SignedRollbackPayload;
-  });
-
-// Auto-sign path (parity with `update publish --private-key-path`): read the
-// code-signing config from app.json, load the RSA private key + certificate
-// chain, then render + code-sign the rollback directive in-process. The directive
-// body is platform-independent (it only carries `commitTime`), so a single signed
-// triple is shared by every rolled-back platform — exactly like the file payload.
-//
-// Signs the bare directive body only; no `extra.signingInfo` project-binding is
-// injected, which is correct for the DEVELOPMENT / self-signed certs self-hosted
-// projects generate (no `expoProjectInformation` extension → the device skips the
-// project-info cross-check). Matches the manifest signer's scope.
-const buildAutoSignedRollback = (params: {
-  readonly privateKeyPath: string;
-  readonly expoConfig: ExpoConfig;
-  readonly projectRoot: string;
-  readonly commitTime: string;
-}): Effect.Effect<SignedRollbackPayload, UpdateRollbackError, FileSystem.FileSystem> =>
-  Effect.gen(function* () {
-    const codeSigning = yield* extractCodeSigningConfig(params.expoConfig).pipe(
-      Effect.mapError((cause) => new UpdateRollbackError({ message: cause.message })),
-    );
-    if (codeSigning === undefined) {
-      return yield* new UpdateRollbackError({
-        message:
-          "--private-key-path was provided but updates.codeSigningCertificate is not set in your Expo config. Add the certificate path to app.json.",
-      });
-    }
-
-    const fileSystem = yield* FileSystem.FileSystem;
-    const certificateAbsolutePath = path.resolve(params.projectRoot, codeSigning.certificatePath);
-    const [privateKeyPem, certificateChainPem] = yield* Effect.all(
-      [
-        fileSystem.readFileString(params.privateKeyPath),
-        fileSystem.readFileString(certificateAbsolutePath),
-      ],
-      { concurrency: "unbounded" },
-    ).pipe(
-      Effect.mapError(
-        (cause) =>
-          new UpdateRollbackError({
-            message: `Failed to read code-signing key/certificate: ${formatCause(cause)}`,
-          }),
-      ),
-    );
-
-    const directiveBody = buildRollbackDirectiveBody(params.commitTime);
-    const { signature } = yield* signDirectiveBody({
-      bodyBytes: directiveBody,
-      privateKeyPem,
-      certificatePem: certificateChainPem,
-      keyid: codeSigning.keyid,
-    });
-
-    return {
-      directiveBody,
-      signature,
-      certificateChain: certificateChainPem,
-    } satisfies SignedRollbackPayload;
-  });
 
 const createRollbackForPlatform = (
   params: CreateRollbackParams,
@@ -293,7 +108,9 @@ const createRollbackForPlatform = (
     const update = yield* api.updates
       .create({
         payload: {
+          // The name goes along for a server that does not know `branchId`.
           branch: params.branch,
+          ...(params.branchId === undefined ? {} : { branchId: params.branchId }),
           // Same contract as publish: projectId decides the target, slug is only
           // a fallback for servers predating the field.
           projectId: params.projectId,
@@ -305,17 +122,20 @@ const createRollbackForPlatform = (
           metadata: {},
           assets: [],
           isRollback: true,
-          directiveBody: params.directiveBody,
+          ...(params.directiveBody === undefined ? {} : { directiveBody: params.directiveBody }),
           ...(params.signature ? { signature: params.signature } : {}),
           ...(params.certificateChain ? { certificateChain: params.certificateChain } : {}),
         },
       })
       .pipe(
+        noteIfInterrupted(`the ${params.platform} rollback of group ${params.groupId}`),
         Effect.mapError(
-          (cause) =>
-            new UpdateRollbackError({
-              message: `Failed to create ${params.platform} rollback: ${formatCause(cause)}`,
-            }),
+          wrapUnlessAuthError(
+            (cause) =>
+              new UpdateRollbackError({
+                message: `Failed to create ${params.platform} rollback: ${formatCause(cause)}`,
+              }),
+          ),
         ),
       );
 
@@ -323,8 +143,37 @@ const createRollbackForPlatform = (
       platform: params.platform,
       updateId: update.id,
       runtimeVersion: params.runtimeVersion,
+      commitTime: update.createdAt,
     } as const satisfies RollbackResultItem;
   });
+
+const liveLines = (live: readonly RollbackCreated[]) => [
+  "These rollback directives were already published (they are live):",
+  ...live.map((entry) => `  ${entry.platform}: ${entry.updateId} (group ${entry.groupId})`),
+];
+
+/** Each directive is served as soon as it is created, so say which ones exist. */
+const partialRollbackError = (params: {
+  readonly branch: string;
+  readonly environment: string;
+  readonly live: readonly RollbackCreated[];
+  readonly failed: RollbackTarget;
+  readonly signed: boolean;
+  readonly failure: unknown;
+}): PartialCompletionError => {
+  const { platform, runtimeVersion } = params.failed;
+  const detail = [
+    `Rolling back ${platform} failed.`,
+    ...liveLines(params.live),
+    `Finish ${platform} with: better-update update rollback --branch "${params.branch}" --platform ${platform} --runtime-version "${runtimeVersion}" --environment "${params.environment}"${params.signed ? " and the signing options of this run" : ""}`,
+  ].join("\n");
+  return new PartialCompletionError({
+    message: `${formatCause(params.failure)}\n${detail}`,
+    failure: params.failure,
+    data: { published: params.live, failedPlatform: platform },
+    detail,
+  });
+};
 
 export const runUpdateRollback = (
   options: RunUpdateRollbackOptions,
@@ -336,6 +185,7 @@ export const runUpdateRollback = (
   | EnvExportError
   | RuntimeVersionError
   | InteractiveProhibitedError
+  | PartialCompletionError
   | UpdateRollbackError,
   | ApiClientService
   | CliRuntime
@@ -390,7 +240,12 @@ export const runUpdateRollback = (
             yield* Effect.forEach(
               platforms,
               (platform) =>
-                resolveConfigRuntimeVersion({ config, platform, projectRoot }).pipe(
+                resolveConfigRuntimeVersion({
+                  config,
+                  platform,
+                  projectRoot,
+                  envVars: environmentVars,
+                }).pipe(
                   Effect.map((runtimeVersion): string | undefined => runtimeVersion),
                   Effect.orElseSucceed(() => undefined),
                   Effect.map((runtimeVersion) => ({ platform, runtimeVersion })),
@@ -402,42 +257,7 @@ export const runUpdateRollback = (
       return yield* new UpdateRollbackError({ message: overrideConflict });
     }
 
-    const fileSignedPayload = yield* loadOptionalSignedRollbackPayload(options);
-    // --private-key-path (auto-sign) and the --*-file escape hatch both produce a
-    // signed triple; accepting both at once is ambiguous, so reject it up front.
-    if (options.privateKeyPath !== undefined && fileSignedPayload !== null) {
-      return yield* new UpdateRollbackError({
-        message:
-          "--private-key-path cannot be combined with the --directive-body-file/--signature-file/--certificate-chain-file options. Use one signing path or the other.",
-      });
-    }
-    const commitTime = fileSignedPayload
-      ? yield* Effect.gen(function* () {
-          const directiveCommitTime = yield* extractDirectiveCommitTime(
-            fileSignedPayload.directiveBody,
-          );
-          if (options.commitTime && options.commitTime !== directiveCommitTime) {
-            return yield* new UpdateRollbackError({
-              message: "commitTime must match directiveBody.parameters.commitTime in signed mode.",
-            });
-          }
-          return directiveCommitTime;
-        })
-      : yield* resolveCommitTime(options.commitTime);
-    // Effective signed payload: the file escape-hatch, else the in-process
-    // auto-sign (rendered + signed once over the platform-independent directive),
-    // else null (unsigned). The per-platform create below falls back to a fresh
-    // unsigned directive body when this is null.
-    const signedPayload =
-      fileSignedPayload ??
-      (options.privateKeyPath === undefined
-        ? null
-        : yield* buildAutoSignedRollback({
-            privateKeyPath: options.privateKeyPath,
-            expoConfig: config,
-            projectRoot,
-            commitTime,
-          }));
+    const directive = yield* resolveRollbackDirective({ options, expoConfig: config, projectRoot });
     const groupId = randomUUID();
     const message = options.message ?? "Rollback to embedded via better-update CLI";
 
@@ -450,49 +270,72 @@ export const runUpdateRollback = (
           const runtimeVersion =
             targets?.[platform] ??
             options.runtimeVersion ??
-            (yield* resolveConfigRuntimeVersion({ config, platform, projectRoot }));
+            (yield* resolveConfigRuntimeVersion({
+              config,
+              platform,
+              projectRoot,
+              envVars: environmentVars,
+            }));
           return { platform, runtimeVersion } satisfies RollbackTarget;
         }),
       { concurrency: 1 },
     );
     // Exact targets come from the branch's own updates; a configured one may not.
-    const warnings =
+    const { branchId, warnings } =
       targets === undefined
         ? yield* confirmRollbackTargets({
             projectId,
             branch: options.branch,
             targets: rollbackTargets,
           })
-        : [];
+        : { branchId: undefined, warnings: [] };
 
-    const results = yield* Effect.forEach(
-      rollbackTargets,
-      ({ platform, runtimeVersion }) =>
+    const createOne =
+      (onCreated: (created: RollbackCreated) => Effect.Effect<void>) =>
+      ({ platform, runtimeVersion }: RollbackTarget) =>
         Effect.gen(function* () {
           const created = yield* createRollbackForPlatform({
             branch: options.branch,
+            branchId: options.branchId ?? branchId,
             projectId,
             projectSlug,
             runtimeVersion,
             platform,
             message,
             groupId,
-            directiveBody: signedPayload?.directiveBody ?? buildRollbackDirectiveBody(commitTime),
-            signature: signedPayload?.signature,
-            certificateChain: signedPayload?.certificateChain,
+            directiveBody: directive?.directiveBody,
+            signature: directive?.signature,
+            certificateChain: directive?.certificateChain,
           });
-          yield* options.onCreated === undefined
-            ? Effect.void
-            : options.onCreated({ platform, updateId: created.updateId, groupId });
+          yield* onCreated({ platform, updateId: created.updateId, groupId });
           return created;
-        }),
-      { concurrency: 1 },
-    );
+        });
+    const results =
+      options.onCreated === undefined
+        ? yield* runInOrder({
+            items: rollbackTargets,
+            runOne: (target, markLive: (live: RollbackCreated) => Effect.Effect<void>) =>
+              createOne(markLive)(target),
+            onPartial: ({ live, failedItem, error }) =>
+              partialRollbackError({
+                branch: options.branch,
+                environment: options.environment,
+                live,
+                failed: failedItem,
+                signed: directive?.signature !== undefined,
+                failure: error,
+              }),
+            describeLive: (live) => ["Rollback interrupted.", ...liveLines(live)].join("\n"),
+          })
+        : yield* Effect.forEach(rollbackTargets, createOne(options.onCreated), { concurrency: 1 });
 
     return {
       groupId,
       branch: options.branch,
-      commitTime,
+      commitTime: results.reduce(
+        (latest, item) => (item.commitTime > latest ? item.commitTime : latest),
+        "",
+      ),
       results,
       warnings,
     } as const satisfies UpdateRollbackResult;

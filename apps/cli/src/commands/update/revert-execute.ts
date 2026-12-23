@@ -7,7 +7,7 @@ import { PartialCompletionError } from "../../lib/exit-codes";
 import { formatCause } from "../../lib/format-error";
 import { printHuman, printHumanTable } from "../../lib/output";
 import { describeRuntimeVersions, midRollout, signedSteps } from "../../lib/revert-target";
-import { runInOrder } from "../../lib/run-in-order";
+import { noteIfInterrupted, runInOrder } from "../../lib/run-in-order";
 import { UpdateCommandError } from "./helpers";
 
 import type { Platform } from "../../lib/build-profile";
@@ -23,8 +23,10 @@ export interface RevertedRef {
 
 /** Publishes rollback-to-embedded directives; reports each one as it is created. */
 export type RollbackToEmbedded<Value, Err, R> = (options: {
+  readonly branchId: string;
   readonly branchName: string;
   readonly targets: PlatformRuntimeVersions;
+  readonly environment: string;
   readonly message: string;
   readonly onCreated: (created: RevertedRef) => Effect.Effect<void>;
 }) => Effect.Effect<Value, Err, R>;
@@ -48,11 +50,13 @@ interface FinishHint {
  * `update rollback` on the same runtime: re-running a branch revert would
  * re-plan the remaining platform and could republish its previous update.
  */
-const finishHint = (
-  actions: readonly RevertAction<Update>[],
-  latest: readonly Update[],
-  branchName: string,
-): FinishHint => {
+const finishHint = (params: {
+  readonly actions: readonly RevertAction<Update>[];
+  readonly latest: readonly Update[];
+  readonly branchName: string;
+  readonly environment: string;
+}): FinishHint => {
+  const { actions, latest, branchName, environment } = params;
   const directives = actions.flatMap((action) =>
     action._tag === "RollBackToEmbedded" ? [action.targets] : [],
   );
@@ -64,7 +68,7 @@ const finishHint = (
       rerun:
         "Do not re-run this revert as-is: it would plan again from the branch's updates rather than finish the directives above.",
       finish: (platform) =>
-        `better-update update rollback --branch ${branchName} --platform ${platform} --runtime-version ${targets[platform] ?? "<version>"}`,
+        `better-update update rollback --branch "${branchName}" --platform ${platform} --runtime-version "${targets[platform] ?? "<version>"}" --environment "${environment}"`,
     };
   }
   const [first] = latest;
@@ -72,7 +76,7 @@ const finishHint = (
     rerun:
       "Do not re-run this revert as-is: the update(s) above are now the newest on their runtime version, so a second run would revert them and put back the update you are undoing.",
     finish: (platform) =>
-      `better-update update revert --group ${first?.groupId ?? "<groupId>"} --platform ${platform}`,
+      `better-update update revert --group ${first?.groupId ?? "<groupId>"} --platform ${platform} --environment "${environment}"`,
   };
 };
 
@@ -151,23 +155,26 @@ export const executeRevert = <Value, Err, R>(params: {
   readonly latest: readonly Update[];
   readonly branchId: string;
   readonly branchName: string;
+  readonly environment: string;
   readonly message: string | undefined;
   readonly rollbackToEmbedded: RollbackToEmbedded<Value, Err, R>;
 }) =>
   Effect.gen(function* () {
-    const { api, branchId, branchName, message, latest } = params;
+    const { api, branchId, branchName, environment, message, latest } = params;
     yield* refuseUnsafe(latest, params.steps);
-    const hint = finishHint(params.actions, latest, branchName);
+    const hint = finishHint(params);
     const republish = (action: Exclude<RevertAction<Update>, { _tag: "RollBackToEmbedded" }>) =>
-      api.updates.republish({
-        payload: {
-          ...(action._tag === "RepublishGroup"
-            ? { sourceGroupId: action.groupId }
-            : { sourceUpdateId: action.update.id }),
-          destinationBranchId: branchId,
-          ...compact({ message }),
-        },
-      });
+      api.updates
+        .republish({
+          payload: {
+            ...(action._tag === "RepublishGroup"
+              ? { sourceGroupId: action.groupId }
+              : { sourceUpdateId: action.update.id }),
+            destinationBranchId: branchId,
+            ...compact({ message }),
+          },
+        })
+        .pipe(noteIfInterrupted(`the update(s) republished onto branch "${branchName}"`));
     type Done =
       | { readonly _tag: "Republished"; readonly updates: readonly Update[] }
       | { readonly _tag: "Embedded"; readonly value: Value };
@@ -178,8 +185,10 @@ export const executeRevert = <Value, Err, R>(params: {
       action._tag === "RollBackToEmbedded"
         ? params
             .rollbackToEmbedded({
+              branchId,
               branchName,
               targets: action.targets,
+              environment,
               message: message ?? "Roll back to embedded",
               onCreated: markLive,
             })

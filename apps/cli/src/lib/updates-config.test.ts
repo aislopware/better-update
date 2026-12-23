@@ -6,7 +6,8 @@ import { it } from "@effect/vitest";
 import { Effect, Exit } from "effect";
 
 import { InvalidArgumentError } from "./exit-codes";
-import { readExpoConfig, writeExpoConfigPatch } from "./expo-config";
+import { readExpoConfig } from "./expo-config";
+import { writeExpoConfigPatch } from "./expo-config-write";
 import { failureError } from "./test-utils";
 import {
   buildUpdatesPatch,
@@ -154,6 +155,20 @@ describe(buildUpdatesPatch, () => {
       existing: { disableAntiBrickingMeasures: true },
     });
     expect(patch.updates.disableAntiBrickingMeasures).toBe(false);
+  });
+
+  it("keeps a pinned runtimeVersion unless a policy is passed", () => {
+    const input = { manifestUrl: baseInput.manifestUrl, existing: { runtimeVersion: "1.0.0" } };
+    const kept = buildUpdatesPatch({ ...input, enableBsdiffPatchSupport: true });
+    expect(kept.runtimeVersion).toBe("1.0.0");
+    expect(describeUpdatesPatch(kept)[0]).toStrictEqual(["runtimeVersion", "1.0.0"]);
+
+    const replaced = buildUpdatesPatch({ ...input, runtimePolicy: "fingerprint" });
+    expect(replaced.runtimeVersion).toStrictEqual({ policy: "fingerprint" });
+    expect(describeUpdatesPatch(replaced)[0]).toStrictEqual([
+      "runtimeVersion.policy",
+      "fingerprint",
+    ]);
   });
 
   it("omits requestHeaders when not provided", () => {
@@ -349,9 +364,14 @@ describe(extractExistingUpdatesConfig, () => {
     });
   });
 
-  it("drops unrecognized enum values and a string runtimeVersion (not a policy)", () => {
+  it("reads a string runtimeVersion as a pinned version, not a policy", () => {
+    const existing = extractExistingUpdatesConfig({ runtimeVersion: "1.0.0" });
+    expect(existing).toStrictEqual({ runtimeVersion: "1.0.0" });
+  });
+
+  it("drops unrecognized enum values", () => {
     const config: ExpoConfig = {
-      runtimeVersion: "1.0.0",
+      runtimeVersion: { policy: "someday" },
       updates: { checkAutomatically: "ALWAYS_MAYBE" },
     };
     const existing = extractExistingUpdatesConfig(config);

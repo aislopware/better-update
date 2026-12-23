@@ -1,4 +1,9 @@
-import { formatPatchesCell } from "./publish";
+import { NodeServices } from "@effect/platform-node";
+import { it } from "@effect/vitest";
+import { Effect } from "effect";
+import { Command } from "effect/cli";
+
+import { formatPatchesCell, publishCommand } from "./publish";
 
 import type { PatchPhaseResult } from "../../application/update-patch-phase";
 
@@ -33,4 +38,26 @@ describe(formatPatchesCell, () => {
   it("renders an em dash when the patch phase was skipped entirely", () => {
     expect(formatPatchesCell(null)).toBe("—");
   });
+});
+
+/** Only parses: reaching the handler would be the bug. */
+const parse = Command.runWith(
+  publishCommand.pipe(Command.withHandler(() => Effect.die(new Error("published")))),
+  { version: "0.0.0" },
+);
+
+describe("update publish --rollout-percentage", () => {
+  // An unset CI variable: read as "not passed", the release would go to everyone.
+  it.effect.each(["", "0", "150", "10%", "1.5"])("refuses %j before publishing", (value) =>
+    Effect.gen(function* () {
+      const error = yield* parse(["--rollout-percentage", value]).pipe(
+        Effect.provide(NodeServices.layer),
+        Effect.flip,
+      );
+      expect(error).toMatchObject({
+        _tag: "ShowHelp",
+        errors: [{ message: expect.stringContaining("--rollout-percentage") }],
+      });
+    }),
+  );
 });

@@ -13,18 +13,22 @@ export const deleteWebhookCommand = Command.make(
     id: Argument.String("id").pipe(Argument.withDescription("Webhook ID")),
     yes: yesFlag(),
   },
-  Effect.fn(function* (args) {
-    if (!args.yes) {
-      const confirmed = yield* promptConfirm(`Delete webhook ${args.id}?`, {
-        initialValue: false,
-      });
-      if (!confirmed) {
-        yield* printHuman("Cancelled.");
-        return;
+  Effect.fn(
+    function* (args) {
+      if (!args.yes) {
+        const confirmed = yield* promptConfirm(`Delete webhook ${args.id}?`, {
+          initialValue: false,
+        });
+        if (!confirmed) {
+          yield* printHuman("Cancelled.");
+          return { id: args.id, deleted: false };
+        }
       }
-    }
-    const api = yield* apiClient;
-    yield* api.webhooks.delete({ params: { id: args.id } });
-    yield* printHuman(`Deleted webhook ${args.id}.`);
-  }, runCommand()),
+      const api = yield* apiClient;
+      yield* api.webhooks.delete({ params: { id: args.id } });
+      yield* printHuman(`Deleted webhook ${args.id}.`);
+      return { id: args.id, deleted: true };
+    },
+    runCommand({ json: "value" }),
+  ),
 ).pipe(Command.withDescription("Delete a webhook subscription"));

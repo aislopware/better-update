@@ -1,12 +1,15 @@
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { patchR2Key } from "@better-update/expo-protocol";
 import { NodeServices } from "@effect/platform-node";
-import { Data, Effect, Layer } from "effect";
+import { Data, Effect, Fiber, Layer } from "effect";
+import { TestClock } from "effect/testing";
 
 import { makeOutputModeLayer } from "../lib/output-mode";
+import { sha256Namespaced } from "../lib/sha256";
 import { ApiClientService } from "../services/api-client";
 import { BsdiffService } from "../services/bsdiff";
 import { ConfigStore } from "../services/config-store";
@@ -80,12 +83,18 @@ const configLayer = Layer.succeed(ConfigStore, {
 
 interface Recorder {
   readonly downloads: DownloadToFileInput[];
-  readonly diffs: { baseFilePath: string; newFilePath: string; outPath: string }[];
+  readonly diffs: { baseFilePath: string; newBundle: string; outPath: string }[];
   readonly uploads: UploadPatchInput[];
   readonly listParams: ListPatchBasesUrlParams[];
 }
 
-const makeFakes = (recorder: Recorder, opts?: { failBase?: string }) => {
+interface FakeOptions {
+  readonly failBase?: string;
+  readonly patchBytes?: number;
+  readonly onDownload?: () => Promise<void>;
+}
+
+const makeFakes = (recorder: Recorder, opts?: FakeOptions) => {
   const downloader = Layer.succeed(PresignedDownloadClient, {
     downloadToFile: (input: DownloadToFileInput) =>
       Effect.gen(function* () {
@@ -93,6 +102,7 @@ const makeFakes = (recorder: Recorder, opts?: { failBase?: string }) => {
         yield* Effect.promise(async () =>
           writeFile(input.outPath, Buffer.from(`base:${input.url}`)),
         );
+        yield* Effect.promise(async () => opts?.onDownload?.());
         return { byteSize: 10 };
       }),
   });
@@ -100,10 +110,16 @@ const makeFakes = (recorder: Recorder, opts?: { failBase?: string }) => {
   const bsdiff = Layer.succeed(BsdiffService, {
     diff: (input) =>
       Effect.gen(function* () {
-        recorder.diffs.push(input);
+        recorder.diffs.push({
+          ...input,
+          newBundle: yield* Effect.promise(async () => readFile(input.newFilePath, "utf8")),
+        });
         // Write a stub BSDIFF40-magic file so sha256File can size it.
         yield* Effect.promise(async () =>
-          writeFile(input.outPath, Buffer.concat([Buffer.from("BSDIFF40"), Buffer.alloc(32)])),
+          writeFile(
+            input.outPath,
+            Buffer.concat([Buffer.from("BSDIFF40"), Buffer.alloc((opts?.patchBytes ?? 40) - 8)]),
+          ),
         );
       }),
   });
@@ -138,7 +154,7 @@ const run = async (
   recorder: Recorder,
   bases: readonly ReturnType<typeof candidate>[],
   input: Parameters<typeof runPatchPhase>[0],
-  opts?: { failBase?: string },
+  opts?: FakeOptions,
 ) =>
   runPatchPhase(input).pipe(
     Effect.provide(
@@ -153,16 +169,23 @@ const run = async (
     Effect.runPromise,
   );
 
-const baseInput = async () => {
+const baseInput = async (bundle = Buffer.from("new bundle bytes ".repeat(100))) => {
   const dir = await mkdtemp(path.join(tmpdir(), "patch-phase-"));
+  onTestFinished(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
   const newLaunch = path.join(dir, "new.bundle");
-  await writeFile(newLaunch, Buffer.from("new bundle bytes"));
+  await writeFile(newLaunch, bundle);
   return {
     projectId: "proj_1",
     branch: "main",
     runtimeVersion: "1.0.0",
     platform: "ios" as const,
     newUpdateId: "new-update",
+    newLaunchAssetHash: sha256Namespaced(
+      "application/javascript",
+      createHash("sha256").update(bundle).digest("hex"),
+    ),
     newLaunchPath: newLaunch,
     workDir: path.join(dir, "work"),
     baseWindow: 10,
@@ -216,6 +239,89 @@ describe(runPatchPhase, () => {
     expect(recorder.uploads.map((entry) => entry.fromUpdateId)).toStrictEqual(["b2"]);
   });
 
+  it("diffs the published bundle even when its file is rewritten meanwhile", async () => {
+    const recorder: Recorder = { downloads: [], diffs: [], uploads: [], listParams: [] };
+    const bases = [candidate({ updateId: "b1", createdAt: "2026-01-03T00:00:00.000Z" })];
+    const input = await baseInput(Buffer.from("published ".repeat(100)));
+    const result = await run(recorder, bases, input, {
+      onDownload: async () => writeFile(input.newLaunchPath, "another export"),
+    });
+
+    expect(recorder.diffs.map((diff) => diff.newBundle)).toStrictEqual(["published ".repeat(100)]);
+    expect(result.uploaded).toBe(1);
+  });
+
+  it("makes no patch once the bundle file is no longer the published one", async () => {
+    const recorder: Recorder = { downloads: [], diffs: [], uploads: [], listParams: [] };
+    const bases = [candidate({ updateId: "b1", createdAt: "2026-01-03T00:00:00.000Z" })];
+    const input = await baseInput();
+    await writeFile(input.newLaunchPath, "another export");
+    const result = await run(recorder, bases, input);
+
+    expect(result).toMatchObject({ attempted: 1, uploaded: 0, skipped: 1 });
+    expect(recorder.downloads).toHaveLength(0);
+    expect(recorder.uploads).toHaveLength(0);
+  });
+
+  it.each([
+    { patchBytes: 1050, uploaded: 0 },
+    { patchBytes: 880, uploaded: 0 },
+    { patchBytes: 870, uploaded: 1 },
+  ])("a $patchBytes byte patch of a 1000 byte bundle", async ({ patchBytes, uploaded }) => {
+    const recorder: Recorder = { downloads: [], diffs: [], uploads: [], listParams: [] };
+    const bases = [candidate({ updateId: "b1", createdAt: "2026-01-03T00:00:00.000Z" })];
+    const input = await baseInput(Buffer.alloc(1000, 1));
+    const result = await run(recorder, bases, input, { patchBytes });
+
+    expect(result).toMatchObject({ attempted: 1, uploaded, skipped: 1 - uploaded });
+    expect(recorder.uploads).toHaveLength(uploaded);
+  });
+
+  it("does no work for a base that already has the new bundle", async () => {
+    const recorder: Recorder = { downloads: [], diffs: [], uploads: [], listParams: [] };
+    const bases = [candidate({ updateId: "b1", createdAt: "2026-01-03T00:00:00.000Z" })];
+    const result = await run(recorder, bases, {
+      ...(await baseInput()),
+      newLaunchAssetHash: "hash-b1",
+    });
+    expect(result.attempted).toBe(0);
+    expect(recorder.downloads).toHaveLength(0);
+  });
+
+  it("gives up on a base lookup that gets no answer: the update is live already", async () => {
+    const recorder: Recorder = { downloads: [], diffs: [], uploads: [], listParams: [] };
+    const asked = Promise.withResolvers<true>();
+    const listPatchBases = () =>
+      Effect.sync(() => {
+        asked.resolve(true);
+      }).pipe(Effect.andThen(Effect.never));
+    const silentApi = Layer.succeed(ApiClientService, {
+      get: Effect.succeed({ updates: { listPatchBases } }),
+    } as unknown as typeof ApiClientService.Service);
+    const result = await Effect.gen(function* () {
+      const phase = yield* Effect.forkChild(
+        runPatchPhase(yield* Effect.promise(async () => baseInput())),
+      );
+      yield* Effect.promise(async () => asked.promise);
+      yield* TestClock.adjust("15 seconds");
+      return yield* Fiber.join(phase);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          silentApi,
+          configLayer,
+          makeFakes(recorder),
+          makeOutputModeLayer(false),
+          NodeServices.layer,
+          TestClock.layer(),
+        ),
+      ),
+      Effect.runPromise,
+    );
+    expect(result.attempted).toBe(0);
+    expect(recorder.downloads).toHaveLength(0);
+  });
+
   it("returns zero work when there are no bases", async () => {
     const recorder: Recorder = { downloads: [], diffs: [], uploads: [], listParams: [] };
     const result = await run(recorder, [], await baseInput());
@@ -260,24 +366,20 @@ describe(runPatchPhase, () => {
     expect(params?.limit).toBe(1);
   });
 
+  it("asks for one row more than the window, for the update just published", async () => {
+    const recorder: Recorder = { downloads: [], diffs: [], uploads: [], listParams: [] };
+    const input = { ...(await baseInput()), baseWindow: 3 };
+    await run(recorder, [], input);
+
+    const [params] = recorder.listParams;
+    expect(params?.limit).toBe(4);
+  });
+
   it("sizes the new bundle and surfaces totalPatchBytes + best savings%", async () => {
     // The bsdiff stub writes a 40-byte patch (8-byte magic + 32 padding). Make
     // the new launch bundle 1000 bytes so the patch yields a real, large saving:
     // 1 - 40/1000 = 0.96 → 96%.
-    const dir = await mkdtemp(path.join(tmpdir(), "patch-phase-savings-"));
-    const newLaunch = path.join(dir, "new.bundle");
-    await writeFile(newLaunch, Buffer.alloc(1000, 1));
-    const input = {
-      projectId: "proj_1",
-      branch: "main",
-      runtimeVersion: "1.0.0",
-      platform: "ios" as const,
-      newUpdateId: "new-update",
-      newLaunchPath: newLaunch,
-      workDir: path.join(dir, "work"),
-      baseWindow: 10,
-      concurrency: 2,
-    };
+    const input = await baseInput(Buffer.alloc(1000, 1));
     const recorder: Recorder = { downloads: [], diffs: [], uploads: [], listParams: [] };
     const bases = [
       candidate({ updateId: "b1", createdAt: "2026-01-03T00:00:00.000Z" }),

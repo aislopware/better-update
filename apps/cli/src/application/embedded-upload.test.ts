@@ -8,9 +8,10 @@ import { it } from "@effect/vitest";
 import { Effect, Exit, Layer } from "effect";
 import { ChildProcessSpawner } from "effect/process";
 
-import { UpdatePublishError } from "../lib/exit-codes";
+import { AuthRequiredError, UpdatePublishError } from "../lib/exit-codes";
 import { makeInteractiveModeLayer } from "../lib/interactive-mode";
 import { OutputModeLive } from "../lib/output-mode";
+import { scriptedSpawner, stubSpawner } from "../lib/test-spawner";
 import { failureError } from "../lib/test-utils";
 import { ApiClientService } from "../services/api-client";
 import { CliRuntime } from "../services/cli-runtime";
@@ -117,13 +118,6 @@ const makeAssetUploaderLayer = (recorder: { uploads: UploadUpdateAssetInput[] })
       }),
   });
 
-// `readExpoPublicConfig` shells `bunx expo config --json` and JSON-parses the
-// stdout, so the stub returns "{}". Git commands tolerate any stdout (catchAll),
-// and runtime-version is resolved from the static app config (no fingerprint).
-const stubCommandExecutorLayer = Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, {
-  string: () => Effect.succeed("{}"),
-} as unknown as ChildProcessSpawner.ChildProcessSpawner["Service"]);
-
 const stubVaultLayer = Layer.mergeAll(
   makeInteractiveModeLayer(false),
   OutputModeLive,
@@ -143,15 +137,18 @@ const makeCliRuntimeLayer = (cwd: string) =>
     getEnv: (name: string) => Effect.sync(() => process.env[name]),
     homeDirectory: Effect.succeed(cwd),
     userName: Effect.succeed("test"),
-    commandEnvironment: () => Effect.succeed({}),
+    commandEnvironment: (overrides = {}) => Effect.succeed(overrides),
     setExitCode: () => Effect.void,
   });
 
+// `readExpoPublicConfig` shells `bunx expo config --json` and JSON-parses the
+// stdout, so the default spawner prints "{}". Git commands tolerate any stdout.
 const run = (
   project: ProjectFixture,
   api: ApiClient,
   uploadRecorder: { uploads: UploadUpdateAssetInput[] },
   options: Parameters<typeof runEmbeddedUpload>[0],
+  spawner = stubSpawner("{}"),
 ) => {
   const originalCwd = process.cwd();
   process.chdir(project.dir);
@@ -162,7 +159,7 @@ const run = (
         makeAssetUploaderLayer(uploadRecorder),
         makeCliRuntimeLayer(project.dir),
         NodeServices.layer,
-        stubCommandExecutorLayer,
+        Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
         stubVaultLayer,
       ),
     ),
@@ -187,7 +184,8 @@ const baseOptions = (overrides: Partial<Parameters<typeof runEmbeddedUpload>[0]>
   channel: undefined,
   runtimeVersion: undefined,
   message: undefined,
-  environment: "production",
+  environment: undefined,
+  profileName: undefined,
   auto: true,
   ...overrides,
 });
@@ -274,6 +272,49 @@ describe(runEmbeddedUpload, () => {
     }),
   );
 
+  it.effect("--profile applies its env block to the fingerprint runtime version", () =>
+    Effect.gen(function* () {
+      const project = setupProject({
+        appJson: { expo: { ...baseAppJson.expo, runtimeVersion: { policy: "fingerprint" } } },
+      });
+      writeFileSync(
+        path.join(project.dir, "eas.json"),
+        JSON.stringify({
+          build: { staging: { environment: "preview", env: { APP_VARIANT: "staging" } } },
+        }),
+      );
+      const recorder: ApiRecorder = {};
+      yield* run(
+        project,
+        makeApi(recorder),
+        { uploads: [] },
+        baseOptions({ profileName: "staging" }),
+        scriptedSpawner(({ env }) => ({
+          stdout: JSON.stringify({ hash: `hash-${env["APP_VARIANT"] ?? "unset"}` }),
+        })),
+      );
+      expect(recorder.createPayload?.["runtimeVersion"]).toBe("hash-staging");
+      expect(recorder.createPayload?.["extra"]).toMatchObject({ environment: "preview" });
+    }),
+  );
+
+  it.effect("a refused login keeps its own error", () =>
+    Effect.gen(function* () {
+      const refused = new AuthRequiredError({ message: "Your login is no longer valid." });
+      const api = makeApi({});
+      const error = yield* run(
+        setupProject({}),
+        {
+          ...api,
+          updates: { ...api.updates, create: () => Effect.fail(refused) },
+        } as unknown as ApiClient,
+        { uploads: [] },
+        baseOptions(),
+      ).pipe(Effect.flip);
+      expect(error).toBe(refused);
+    }),
+  );
+
   it.effect("fails with UpdatePublishError when the bundle file is missing", () =>
     Effect.gen(function* () {
       const project = setupProject({ createBundle: false });
@@ -291,6 +332,19 @@ describe(runEmbeddedUpload, () => {
         expect((err as UpdatePublishError).message).toContain("Embedded bundle not found");
       }
       // No registration happens when the bundle is absent.
+      expect(recorder.uploadPayload).toBeUndefined();
+    }),
+  );
+
+  it.effect("names an empty bundle before it registers an asset", () =>
+    Effect.gen(function* () {
+      const project = setupProject({ bundleBytes: Buffer.alloc(0) });
+      const recorder: ApiRecorder = {};
+      const error = yield* run(project, makeApi(recorder), { uploads: [] }, baseOptions()).pipe(
+        Effect.flip,
+      );
+      expect(error).toBeInstanceOf(UpdatePublishError);
+      expect(error.message).toContain(`${project.bundlePath} is empty`);
       expect(recorder.uploadPayload).toBeUndefined();
     }),
   );

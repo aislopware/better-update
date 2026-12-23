@@ -80,6 +80,7 @@ const targetsWithoutUpdates = (params: {
       { concurrency: 1 },
     );
     return {
+      branchId: branch?.id,
       warnings: warnings.filter((warning): warning is string => warning !== undefined),
       ask: true,
     };
@@ -88,6 +89,7 @@ const targetsWithoutUpdates = (params: {
     // emergency rollback.
     Effect.catch((error) =>
       Effect.succeed({
+        branchId: undefined,
         warnings: [
           `could not check the branch's updates before rolling back (${formatCause(error)}); publishing without the check.`,
         ],
@@ -99,7 +101,8 @@ const targetsWithoutUpdates = (params: {
 /**
  * Warn about targets the branch has no update on; interactively, ask before
  * publishing. Non-interactive runs (scripts, CI) warn and go ahead, and the
- * warnings ride on the JSON result.
+ * warnings ride on the JSON result. Also returns the branch's id when it was
+ * found, so the directive goes to the branch that was checked.
  */
 export const confirmRollbackTargets = (params: {
   readonly projectId: string;
@@ -107,16 +110,16 @@ export const confirmRollbackTargets = (params: {
   readonly targets: readonly RollbackTarget[];
 }) =>
   Effect.gen(function* () {
-    const { warnings, ask } = yield* targetsWithoutUpdates(params);
+    const { branchId, warnings, ask } = yield* targetsWithoutUpdates(params);
     if (warnings.length === 0) {
-      return warnings;
+      return { branchId, warnings };
     }
     yield* Effect.forEach(warnings, printWarn, { discard: true });
     const mode = yield* InteractiveMode;
     // No TTY (cron, a Makefile without CI set): nobody can answer, so go ahead
     // as a non-interactive run would rather than wait on a prompt.
     if (!ask || !mode.allow || !process.stdin.isTTY) {
-      return warnings;
+      return { branchId, warnings };
     }
     const proceed = yield* promptConfirm("Publish the rollback anyway?", { initialValue: false });
     if (!proceed) {
@@ -124,5 +127,5 @@ export const confirmRollbackTargets = (params: {
         message: "Rollback cancelled; nothing was published.",
       });
     }
-    return warnings;
+    return { branchId, warnings };
   });

@@ -1,8 +1,9 @@
 import path from "node:path";
 
 import { compact } from "@better-update/type-guards";
-import { FileSystem, Console, Effect } from "effect";
+import { FileSystem, Effect } from "effect";
 
+import { wrapUnlessAuthError } from "../lib/auth-errors";
 import { drainPages } from "../lib/drain-cursor";
 import { UpdatePublishError } from "../lib/exit-codes";
 import { formatCause } from "../lib/format-error";
@@ -31,10 +32,12 @@ export const resolveChannelToBranch = (
       client.channels.list({ query: { projectId, limit: 100, page } }),
     ).pipe(
       Effect.mapError(
-        (cause) =>
-          new UpdatePublishError({
-            message: `Failed to list channels: ${formatCause(cause)}`,
-          }),
+        wrapUnlessAuthError(
+          (cause) =>
+            new UpdatePublishError({
+              message: `Failed to list channels: ${formatCause(cause)}`,
+            }),
+        ),
       ),
     );
     const match = channels.find((channel) => channel.name === channelName);
@@ -42,19 +45,25 @@ export const resolveChannelToBranch = (
       // EAS parity: a missing channel is provisioned on first publish. Falling
       // through with the channel's name lets the server create a branch of the
       // same name and link the channel to it atomically.
-      yield* Console.log(
+      yield* printHuman(
         `Channel "${channelName}" does not exist yet; it will be created and linked to a new branch "${channelName}".`,
       );
       return channelName;
     }
+    if (match.branchName !== undefined) {
+      return match.branchName;
+    }
+    // Servers that predate `branchName` on a channel need the branch list.
     const branches = yield* drainPages((page) =>
       client.branches.list({ query: { projectId, limit: 100, page } }),
     ).pipe(
       Effect.mapError(
-        (cause) =>
-          new UpdatePublishError({
-            message: `Failed to list branches: ${formatCause(cause)}`,
-          }),
+        wrapUnlessAuthError(
+          (cause) =>
+            new UpdatePublishError({
+              message: `Failed to list branches: ${formatCause(cause)}`,
+            }),
+        ),
       ),
     );
     const branch = branches.find((entry) => entry.id === match.branchId);
@@ -90,10 +99,12 @@ export const promptForBranch = (client: Effect.Success<typeof apiClient>, projec
       client.branches.list({ query: { projectId, limit: 100, page } }),
     ).pipe(
       Effect.mapError(
-        (cause) =>
-          new UpdatePublishError({
-            message: `Failed to list branches: ${formatCause(cause)}`,
-          }),
+        wrapUnlessAuthError(
+          (cause) =>
+            new UpdatePublishError({
+              message: `Failed to list branches: ${formatCause(cause)}`,
+            }),
+        ),
       ),
     );
 
@@ -261,15 +272,15 @@ export const confirmPublishPreview = (preview: {
   readonly environment: string;
 }) =>
   Effect.gen(function* () {
-    yield* Console.log("");
+    yield* printHuman("");
     // Project first: it is the one field a wrong link silently changes, and the
     // only one the user can check against the dashboard at a glance.
-    yield* Console.log(`Project:     ${formatPublishTarget(preview.target)}`);
-    yield* Console.log(`Branch:      ${preview.branch}`);
-    yield* Console.log(`Platforms:   ${[...preview.platforms].join(", ")}`);
-    yield* Console.log(`Environment: ${preview.environment}`);
-    yield* Console.log(`Message:     ${preview.message}`);
-    yield* Console.log("");
+    yield* printHuman(`Project:     ${formatPublishTarget(preview.target)}`);
+    yield* printHuman(`Branch:      ${preview.branch}`);
+    yield* printHuman(`Platforms:   ${[...preview.platforms].join(", ")}`);
+    yield* printHuman(`Environment: ${preview.environment}`);
+    yield* printHuman(`Message:     ${preview.message}`);
+    yield* printHuman("");
     return yield* promptConfirm("Proceed with publish?", { initialValue: true });
   });
 
@@ -311,4 +322,5 @@ export const emitMetadataFile = (input: {
           }),
       ),
     );
+    return filePath;
   });

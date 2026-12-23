@@ -65,7 +65,8 @@ export const validateRuntimePolicy = (
   value: string | undefined,
 ): Effect.Effect<RuntimePolicy | undefined, InvalidArgumentError> => {
   if (value === undefined) {
-    // @effect-diagnostics-next-line effect/effectSucceedWithVoid:off -- undefined is a load-bearing success value (RuntimePolicy | undefined); Effect.void breaks exactOptionalPropertyTypes
+    // undefined is a load-bearing success value (RuntimePolicy | undefined); Effect.void breaks
+    // exactOptionalPropertyTypes
     return Effect.succeed(undefined);
   }
   return isRuntimePolicy(value)
@@ -85,7 +86,8 @@ export const validateCheckAutomatically = (
   value: string | undefined,
 ): Effect.Effect<CheckAutomatically | undefined, InvalidArgumentError> => {
   if (value === undefined) {
-    // @effect-diagnostics-next-line effect/effectSucceedWithVoid:off -- undefined is a load-bearing success value (CheckAutomatically | undefined); Effect.void breaks exactOptionalPropertyTypes
+    // undefined is a load-bearing success value (CheckAutomatically | undefined); Effect.void
+    // breaks exactOptionalPropertyTypes
     return Effect.succeed(undefined);
   }
   return isCheckAutomatically(value)
@@ -106,7 +108,8 @@ export const validateFallbackTimeout = (
   value: number | string | undefined,
 ): Effect.Effect<number | undefined, InvalidArgumentError> => {
   if (value === undefined) {
-    // @effect-diagnostics-next-line effect/effectSucceedWithVoid:off -- undefined is a load-bearing success value (number | undefined); Effect.void breaks exactOptionalPropertyTypes
+    // undefined is a load-bearing success value (number | undefined); Effect.void breaks
+    // exactOptionalPropertyTypes
     return Effect.succeed(undefined);
   }
   const parsed = typeof value === "number" ? value : Number(value);
@@ -127,6 +130,8 @@ export const validateFallbackTimeout = (
  * matching flag, so `--force` merges with (rather than clobbers) prior values.
  */
 export interface ExistingUpdatesConfig {
+  /** A pinned version. Set only when `runtimeVersion` is a string, not a policy. */
+  readonly runtimeVersion?: string | undefined;
   readonly runtimePolicy?: RuntimePolicy | undefined;
   readonly enabled?: boolean | undefined;
   readonly checkAutomatically?: CheckAutomatically | undefined;
@@ -163,7 +168,7 @@ export interface UpdatesConfigInput {
 }
 
 export interface ExpoUpdatesPatch {
-  readonly runtimeVersion: { readonly policy: RuntimePolicy };
+  readonly runtimeVersion: string | { readonly policy: RuntimePolicy };
   readonly updates: {
     readonly url: string;
     readonly enabled: boolean;
@@ -201,13 +206,18 @@ const resolveField = <T>(explicit: T | undefined, existing: T | undefined, fallb
 export const buildUpdatesPatch = (input: UpdatesConfigInput): ExpoUpdatesPatch => {
   const existing = input.existing ?? {};
   return {
-    runtimeVersion: {
-      policy: resolveField(
-        input.runtimePolicy,
-        existing.runtimePolicy,
-        CONFIGURE_DEFAULTS.runtimePolicy,
-      ),
-    },
+    // A pinned version stays unless a policy was asked for: installed apps only
+    // take updates published for the runtime they were built with.
+    runtimeVersion:
+      input.runtimePolicy === undefined && existing.runtimeVersion !== undefined
+        ? existing.runtimeVersion
+        : {
+            policy: resolveField(
+              input.runtimePolicy,
+              existing.runtimePolicy,
+              CONFIGURE_DEFAULTS.runtimePolicy,
+            ),
+          },
     updates: {
       url: input.manifestUrl,
       enabled: resolveField(input.enabled, existing.enabled, CONFIGURE_DEFAULTS.enabled),
@@ -257,13 +267,14 @@ const extractExistingRuntimePolicy = (
  * Read the existing expo-updates surface from a resolved Expo config into the
  * shape `buildUpdatesPatch` preserves. Only values matching the documented
  * enums are carried over; anything unrecognized falls through to `undefined`
- * so the default applies. A string `runtimeVersion` (an explicit version, not a
- * policy) is treated as "no policy set".
+ * so the default applies.
  */
 export const extractExistingUpdatesConfig = (config: ExpoConfig): ExistingUpdatesConfig => {
-  const { updates } = config;
+  const { updates, runtimeVersion } = config;
   return compact({
-    runtimePolicy: extractExistingRuntimePolicy(config.runtimeVersion),
+    runtimeVersion:
+      typeof runtimeVersion === "string" && runtimeVersion.length > 0 ? runtimeVersion : undefined,
+    runtimePolicy: extractExistingRuntimePolicy(runtimeVersion),
     enabled: typeof updates?.enabled === "boolean" ? updates.enabled : undefined,
     checkAutomatically:
       updates?.checkAutomatically !== undefined && isCheckAutomatically(updates.checkAutomatically)
@@ -291,9 +302,11 @@ export const extractExistingUpdatesConfig = (config: ExpoConfig): ExistingUpdate
 export const describeUpdatesPatch = (
   patch: ExpoUpdatesPatch,
 ): readonly (readonly [string, string])[] => {
-  const { updates } = patch;
+  const { updates, runtimeVersion } = patch;
   const rows: (readonly [string, string])[] = [
-    ["runtimeVersion.policy", patch.runtimeVersion.policy],
+    typeof runtimeVersion === "string"
+      ? ["runtimeVersion", runtimeVersion]
+      : ["runtimeVersion.policy", runtimeVersion.policy],
     ["updates.url", updates.url],
     ["updates.enabled", String(updates.enabled)],
     ["updates.checkAutomatically", updates.checkAutomatically],
@@ -335,12 +348,14 @@ export const parseRequestHeaders = (
   raw: string | readonly string[] | undefined,
 ): Effect.Effect<Record<string, string> | undefined, InvalidArgumentError> => {
   if (raw === undefined) {
-    // @effect-diagnostics-next-line effect/effectSucceedWithVoid:off -- undefined is a load-bearing success value (Record<string, string> | undefined); Effect.void breaks exactOptionalPropertyTypes
+    // undefined is a load-bearing success value (Record<string, string> | undefined); Effect.void
+    // breaks exactOptionalPropertyTypes
     return Effect.succeed(undefined);
   }
   const entries = toEntries(raw);
   if (entries.length === 0) {
-    // @effect-diagnostics-next-line effect/effectSucceedWithVoid:off -- undefined is a load-bearing success value (Record<string, string> | undefined); Effect.void breaks exactOptionalPropertyTypes
+    // undefined is a load-bearing success value (Record<string, string> | undefined); Effect.void
+    // breaks exactOptionalPropertyTypes
     return Effect.succeed(undefined);
   }
   return Effect.gen(function* () {

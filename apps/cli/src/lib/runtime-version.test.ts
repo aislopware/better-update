@@ -3,18 +3,17 @@ import { FileSystem, Effect, Exit, Layer } from "effect";
 import { systemError } from "effect/PlatformError";
 import { ChildProcessSpawner } from "effect/process";
 
+import { CliRuntime } from "../services/cli-runtime";
 import { RuntimeVersionError } from "./exit-codes";
+import { FingerprintError } from "./fingerprint";
 import { resolveRuntimeVersion } from "./runtime-version";
+import { stubSpawner } from "./test-spawner";
 import { failureError } from "./test-utils";
 
-import type { Platform, RawRuntimeVersion } from "./build-profile";
+import type { RawRuntimeVersion } from "./build-profile";
+import type { FingerprintRun } from "./fingerprint";
 
 // ── helpers ───────────────────────────────────────────────────────
-
-const makeStubExecutor = (stdout: string): ChildProcessSpawner.ChildProcessSpawner["Service"] =>
-  ({
-    string: () => Effect.succeed(stdout),
-  }) as unknown as ChildProcessSpawner.ChildProcessSpawner["Service"];
 
 /**
  * Minimal FileSystem stub exposing only `readFileString`, the single method
@@ -40,18 +39,19 @@ const makeStubFileSystem = (files: Record<string, string>): FileSystem.FileSyste
     },
   });
 
-const provideStubs = (stdout: string, files: Record<string, string> = {}) =>
+const provideStubs = (files: Record<string, string> = {}) =>
   Effect.provide(
     Layer.mergeAll(
-      Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, makeStubExecutor(stdout)),
+      Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, stubSpawner("")),
       Layer.succeed(FileSystem.FileSystem, makeStubFileSystem(files)),
+      Layer.succeed(CliRuntime, {} as unknown as CliRuntime["Service"]),
     ),
   );
 
 interface Overrides {
   readonly raw: RawRuntimeVersion | undefined;
   readonly appVersion?: string | undefined;
-  readonly platform?: Platform;
+  readonly fingerprint?: FingerprintRun;
   readonly buildNumber?: string | undefined;
   readonly sdkVersion?: string | undefined;
 }
@@ -61,9 +61,9 @@ const resolve = (overrides: Overrides) =>
     raw: overrides.raw,
     appVersion: overrides.appVersion,
     projectRoot: ".",
-    platform: overrides.platform ?? "ios",
     buildNumber: overrides.buildNumber,
     sdkVersion: overrides.sdkVersion,
+    fingerprint: overrides.fingerprint ?? Effect.die(new Error("the policy needs no fingerprint")),
   });
 
 // ── tests ─────────────────────────────────────────────────────────
@@ -71,7 +71,7 @@ const resolve = (overrides: Overrides) =>
 describe(resolveRuntimeVersion, () => {
   it.effect("returns literal string as-is", () =>
     Effect.gen(function* () {
-      const result = yield* resolve({ raw: "1.2.3", appVersion: "9.9.9" }).pipe(provideStubs(""));
+      const result = yield* resolve({ raw: "1.2.3", appVersion: "9.9.9" }).pipe(provideStubs());
       expect(result).toBe("1.2.3");
     }),
   );
@@ -79,7 +79,7 @@ describe(resolveRuntimeVersion, () => {
   it.effect('resolves {policy:"appVersion"} to appVersion', () =>
     Effect.gen(function* () {
       const result = yield* resolve({ raw: { policy: "appVersion" }, appVersion: "2.5.0" }).pipe(
-        provideStubs(""),
+        provideStubs(),
       );
       expect(result).toBe("2.5.0");
     }),
@@ -88,35 +88,22 @@ describe(resolveRuntimeVersion, () => {
   it.effect('policy "appVersion" defaults to 1.0.0 when expo.version is missing (EAS parity)', () =>
     Effect.gen(function* () {
       const result = yield* resolve({ raw: { policy: "appVersion" }, appVersion: undefined }).pipe(
-        provideStubs(""),
+        provideStubs(),
       );
       expect(result).toBe("1.0.0");
     }),
   );
 
-  // ── nativeVersion (per-platform) ─────────────────────────────────
+  // ── nativeVersion ────────────────────────────────────────────────
 
-  it.effect('resolves {policy:"nativeVersion"} ios -> "version(buildNumber)"', () =>
+  it.effect('resolves {policy:"nativeVersion"} -> "version(buildNumber)"', () =>
     Effect.gen(function* () {
       const result = yield* resolve({
         raw: { policy: "nativeVersion" },
         appVersion: "1.0.0",
-        platform: "ios",
         buildNumber: "3",
-      }).pipe(provideStubs(""));
+      }).pipe(provideStubs());
       expect(result).toBe("1.0.0(3)");
-    }),
-  );
-
-  it.effect('resolves {policy:"nativeVersion"} android -> "version(versionCode)"', () =>
-    Effect.gen(function* () {
-      const result = yield* resolve({
-        raw: { policy: "nativeVersion" },
-        appVersion: "1.0.0",
-        platform: "android",
-        buildNumber: "4",
-      }).pipe(provideStubs(""));
-      expect(result).toBe("1.0.0(4)");
     }),
   );
 
@@ -126,37 +113,20 @@ describe(resolveRuntimeVersion, () => {
         raw: { policy: "nativeVersion" },
         appVersion: undefined,
         buildNumber: "3",
-      }).pipe(provideStubs(""));
+      }).pipe(provideStubs());
       expect(result).toBe("1.0.0(3)");
     }),
   );
 
-  it.effect(
-    "nativeVersion defaults buildNumber to 1 when ios.buildNumber missing (EAS parity)",
-    () =>
-      Effect.gen(function* () {
-        const result = yield* resolve({
-          raw: { policy: "nativeVersion" },
-          appVersion: "2.0.0",
-          platform: "ios",
-          buildNumber: undefined,
-        }).pipe(provideStubs(""));
-        expect(result).toBe("2.0.0(1)");
-      }),
-  );
-
-  it.effect(
-    "nativeVersion defaults versionCode to 1 when android.versionCode missing (EAS parity)",
-    () =>
-      Effect.gen(function* () {
-        const result = yield* resolve({
-          raw: { policy: "nativeVersion" },
-          appVersion: "2.0.0",
-          platform: "android",
-          buildNumber: undefined,
-        }).pipe(provideStubs(""));
-        expect(result).toBe("2.0.0(1)");
-      }),
+  it.effect("nativeVersion defaults buildNumber to 1 when it is missing (EAS parity)", () =>
+    Effect.gen(function* () {
+      const result = yield* resolve({
+        raw: { policy: "nativeVersion" },
+        appVersion: "2.0.0",
+        buildNumber: undefined,
+      }).pipe(provideStubs());
+      expect(result).toBe("2.0.0(1)");
+    }),
   );
 
   it.effect("nativeVersion defaults both version and buildNumber when both missing", () =>
@@ -165,7 +135,7 @@ describe(resolveRuntimeVersion, () => {
         raw: { policy: "nativeVersion" },
         appVersion: undefined,
         buildNumber: undefined,
-      }).pipe(provideStubs(""));
+      }).pipe(provideStubs());
       expect(result).toBe("1.0.0(1)");
     }),
   );
@@ -180,7 +150,7 @@ describe(resolveRuntimeVersion, () => {
       const result = yield* resolve({
         raw: { policy: "sdkVersion" },
         sdkVersion: "52.0.0",
-      }).pipe(provideStubs(""));
+      }).pipe(provideStubs());
       expect(result).toBe("exposdk:52.0.0");
     }),
   );
@@ -195,7 +165,7 @@ describe(resolveRuntimeVersion, () => {
         const result = yield* resolve({
           raw: { policy: "sdkVersion" },
           sdkVersion: undefined,
-        }).pipe(provideStubs("", { "node_modules/expo/package.json": '{"version":"52.0.11"}' }));
+        }).pipe(provideStubs({ "node_modules/expo/package.json": '{"version":"52.0.11"}' }));
         expect(result).toBe("exposdk:52.0.0");
       }),
   );
@@ -205,7 +175,7 @@ describe(resolveRuntimeVersion, () => {
       const exit = yield* resolve({
         raw: { policy: "sdkVersion" },
         sdkVersion: undefined,
-      }).pipe(provideStubs("", {}), Effect.exit);
+      }).pipe(provideStubs(), Effect.exit);
       expect(Exit.isFailure(exit)).toBe(true);
       if (Exit.isFailure(exit)) {
         const error = failureError(exit);
@@ -217,51 +187,24 @@ describe(resolveRuntimeVersion, () => {
 
   // ── fingerprint ──────────────────────────────────────────────────
 
-  it.effect('resolves {policy:"fingerprint"} via CommandExecutor JSON hash', () =>
+  it.effect('resolves {policy:"fingerprint"} to the hash of the supplied run', () =>
     Effect.gen(function* () {
-      const result = yield* resolve({ raw: { policy: "fingerprint" } }).pipe(
-        provideStubs('{"hash":"abc123","sources":[]}'),
-      );
+      const result = yield* resolve({
+        raw: { policy: "fingerprint" },
+        fingerprint: Effect.succeed({ hash: "abc123", sources: [] }),
+      }).pipe(provideStubs());
       expect(result).toBe("abc123");
     }),
   );
 
-  it.effect("fails when fingerprint stdout is not JSON", () =>
+  it.effect("fails with RuntimeVersionError when the fingerprint run fails", () =>
     Effect.gen(function* () {
-      const exit = yield* resolve({ raw: { policy: "fingerprint" } }).pipe(
-        provideStubs("not-json"),
-        Effect.exit,
-      );
-      expect(Exit.isFailure(exit)).toBe(true);
-      if (Exit.isFailure(exit)) {
-        const error = failureError(exit);
-        expect(error).toBeInstanceOf(RuntimeVersionError);
-      }
-    }),
-  );
-
-  it.effect("fails when fingerprint JSON has no hash field", () =>
-    Effect.gen(function* () {
-      const exit = yield* resolve({ raw: { policy: "fingerprint" } }).pipe(
-        provideStubs('{"sources":[]}'),
-        Effect.exit,
-      );
-      expect(Exit.isFailure(exit)).toBe(true);
-    }),
-  );
-
-  it.effect("resolves the fingerprint policy from a supplied run instead of spawning", () =>
-    Effect.gen(function* () {
-      const result = yield* resolveRuntimeVersion({
+      const error = yield* resolve({
         raw: { policy: "fingerprint" },
-        appVersion: undefined,
-        projectRoot: "/project",
-        platform: "ios",
-        buildNumber: undefined,
-        sdkVersion: undefined,
-        fingerprint: Effect.succeed({ hash: "memoized", sources: [] }),
-      }).pipe(provideStubs('{"hash":"spawned","sources":[]}'));
-      expect(result).toBe("memoized");
+        fingerprint: Effect.fail(new FingerprintError({ message: "no hash" })),
+      }).pipe(provideStubs(), Effect.flip);
+      expect(error).toBeInstanceOf(RuntimeVersionError);
+      expect(error.message).toBe("no hash");
     }),
   );
 
@@ -278,11 +221,10 @@ describe(resolveRuntimeVersion, () => {
         raw: { policy: "fingerprint" },
         appVersion: undefined,
         projectRoot: "/project",
-        platform: "android",
         buildNumber: undefined,
         sdkVersion: undefined,
         fingerprint,
-      }).pipe(provideStubs(""));
+      }).pipe(provideStubs());
       const recorded = yield* fingerprint;
       expect([runtimeVersion, recorded.hash, runs]).toStrictEqual(["h1", "h1", 1]);
     }),
@@ -292,7 +234,7 @@ describe(resolveRuntimeVersion, () => {
 
   it.effect("fails on an unknown policy and lists the valid policies", () =>
     Effect.gen(function* () {
-      const exit = yield* resolve({ raw: { policy: "bogus" } }).pipe(provideStubs(""), Effect.exit);
+      const exit = yield* resolve({ raw: { policy: "bogus" } }).pipe(provideStubs(), Effect.exit);
       expect(Exit.isFailure(exit)).toBe(true);
       if (Exit.isFailure(exit)) {
         const error = failureError(exit);
@@ -306,7 +248,7 @@ describe(resolveRuntimeVersion, () => {
   it.effect("fails when runtimeVersion is missing entirely", () =>
     Effect.gen(function* () {
       const exit = yield* resolve({ raw: undefined, appVersion: "1.0.0" }).pipe(
-        provideStubs(""),
+        provideStubs(),
         Effect.exit,
       );
       expect(Exit.isFailure(exit)).toBe(true);

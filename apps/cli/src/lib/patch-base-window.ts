@@ -7,6 +7,8 @@ import type { PatchBaseCandidate } from "@better-update/api";
 export interface SelectBaseWindowParams {
   /** The update just created; never patched against itself. */
   readonly newUpdateId: string;
+  /** Launch-asset hash of that update; a recent base that has it needs no patch. */
+  readonly newLaunchAssetHash: string;
   /** Max number of *recent* (non-embedded) bases to diff against. */
   readonly maxRecent: number;
 }
@@ -33,6 +35,9 @@ const byCreatedAtDesc = (left: PatchBaseCandidate, right: PatchBaseCandidate): n
  * Rules (all pure + deterministic):
  *  - drop any candidate equal to `newUpdateId` (a self-patch is meaningless),
  *  - drop any candidate missing a launch-asset hash (nothing to fetch/diff),
+ *  - drop any non-embedded candidate with the new update's own bundle: its
+ *    launch asset has the same key, so a device on it downloads nothing. An
+ *    embedded bundle is stored under another key and is still downloaded,
  *  - dedup by `updateId` (the server merges recent + embedded; ids can overlap),
  *  - sort newest-first by `createdAt` (tie-break on `updateId`),
  *  - keep at most `maxRecent` *non-embedded* bases,
@@ -61,7 +66,12 @@ export const selectBaseWindow = (
 
   const sorted = [...eligible].toSorted(byCreatedAtDesc);
   const embedded = sorted.filter((candidate) => candidate.isEmbedded);
-  const recent = sorted.filter((candidate) => !candidate.isEmbedded).slice(0, maxRecent);
+  const recent = sorted
+    .filter(
+      (candidate) =>
+        !candidate.isEmbedded && candidate.launchAssetHash !== params.newLaunchAssetHash,
+    )
+    .slice(0, maxRecent);
 
   // Recent first, then any embedded baseline not already in the recent slice.
   const recentIds = new Set(recent.map((candidate) => candidate.updateId.toLowerCase()));

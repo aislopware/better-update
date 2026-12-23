@@ -4,11 +4,12 @@ import { uniqBy } from "es-toolkit";
 
 import type { FileSystem } from "effect";
 
+import { UpdatePublishError } from "../lib/exit-codes";
 import { readExpoExportAssets } from "../lib/expo-export";
 import { sha256File, sha256Namespaced } from "../lib/sha256";
 
 import type { Platform } from "../lib/build-profile";
-import type { BuildFailedError, UpdatePublishError } from "../lib/exit-codes";
+import type { BuildFailedError } from "../lib/exit-codes";
 
 export interface PreparedAsset {
   readonly path: string;
@@ -48,8 +49,17 @@ export const preparePlatformAssets = ({
     return yield* Effect.forEach(
       exportedAssets,
       (asset) =>
-        sha256File(asset.path).pipe(
-          Effect.map(({ sha256: contentSha256Hex, byteSize }): PreparedAsset => ({
+        Effect.gen(function* () {
+          const { sha256: contentSha256Hex, byteSize } = yield* sha256File(asset.path);
+          // The server reads a size of 0 as "not uploaded yet", so the publish
+          // would fail at its last step without naming the file. The export
+          // renames assets to their hash: the extension is the usable clue.
+          if (byteSize === 0) {
+            return yield* new UpdatePublishError({
+              message: `An empty file cannot be published, and the export has an empty .${asset.fileExt} asset (${asset.path}). Give that file content or stop bundling it.`,
+            });
+          }
+          return {
             path: asset.path,
             key: asset.key,
             fileExt: asset.fileExt,
@@ -58,8 +68,8 @@ export const preparePlatformAssets = ({
             hash: sha256Namespaced(asset.contentType, contentSha256Hex),
             contentChecksum: toBase64Url(fromHex(contentSha256Hex)),
             byteSize,
-          })),
-        ),
+          } satisfies PreparedAsset;
+        }),
       { concurrency: 4 },
     );
   });

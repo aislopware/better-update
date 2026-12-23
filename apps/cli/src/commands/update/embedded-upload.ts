@@ -34,8 +34,16 @@ export const embeddedUploadCommand = Command.make(
       optionalFlag,
     ),
     environment: Flag.String("environment").pipe(
-      Flag.withDescription("Env vars scope"),
-      Flag.withDefault("production"),
+      Flag.withDescription(
+        "Env vars scope (defaults to --profile's environment (resolved like EAS when it sets none), else production)",
+      ),
+      optionalFlag,
+    ),
+    profile: Flag.String("profile").pipe(
+      Flag.withDescription(
+        "eas.json build profile the native build used: its environment picks the env scope and its env block overlays the server vars, as in `update publish`",
+      ),
+      optionalFlag,
     ),
     auto: Flag.Boolean("auto").pipe(
       Flag.withDescription(
@@ -55,6 +63,7 @@ export const embeddedUploadCommand = Command.make(
         runtimeVersion: args["runtime-version"],
         message: args.message,
         environment: args.environment,
+        profileName: args.profile,
         auto: args.auto,
       });
 

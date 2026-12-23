@@ -73,6 +73,7 @@ describe("project probes", () => {
     mkdirSync(path.dirname(path.join(root, relative)), { recursive: true });
     writeFileSync(path.join(root, relative), content);
   };
+
   afterEach(() => {
     roots.splice(0).forEach((root) => rmSync(root, { recursive: true, force: true }));
   });

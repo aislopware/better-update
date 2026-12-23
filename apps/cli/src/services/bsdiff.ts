@@ -1,9 +1,13 @@
+import { execFile } from "node:child_process";
 import { open } from "node:fs/promises";
+import { promisify } from "node:util";
 
 import { BSDIFF40_MAGIC, hasBsdiff40Magic } from "@better-update/bsdiff/magic";
+import { isRecord } from "@better-update/type-guards";
 import { Context, Effect, Layer } from "effect";
 
 import { BsdiffError } from "../lib/exit-codes";
+import { selfCommand } from "../lib/standalone";
 
 // bsdiff producer port. The on-device bspatch that expo-updates 56 applies is
 // the classic Colin Percival bsdiff-4.x / BSDIFF40 format: an 8-byte "BSDIFF40"
@@ -12,11 +16,11 @@ import { BsdiffError } from "../lib/exit-codes";
 // qbsdiff crate) emits that same format; its output applies byte-identically
 // through expo's vendored bspatch.c (proven via the conformance round-trip gate).
 //
-// The binding is a native addon, isolated behind this port and loaded lazily at
-// first `diff` call (not at layer init) — callers depend only on the Tag, so the
-// binding source can change without touching them. We migrated off the legacy
-// NAN/V8 `bsdiff-node` addon because it segfaults under bun (exit 133); napi-rs
-// N-API is ABI-stable and loads cleanly under bun.
+// The binding is a native addon, isolated behind this port and loaded only in
+// the child process of a `diff` call (not at layer init) — callers depend only
+// on the Tag, so the binding source can change without touching them. We
+// migrated off the legacy NAN/V8 `bsdiff-node` addon because it segfaults under
+// bun (exit 133); napi-rs N-API is ABI-stable and loads cleanly under bun.
 //
 // MANDATORY pre-ship gate (tracked in followups, NOT covered by unit tests):
 // round-trip a real Hermes base+new pair through @better-update/bsdiff, apply
@@ -44,13 +48,13 @@ export class BsdiffService extends Context.Service<
 >()("cli/BsdiffService") {}
 
 interface BsdiffBinding {
-  readonly diffSync: (oldFile: string, newFile: string, patchFile: string) => unknown;
+  readonly diff: (oldFile: string, newFile: string, patchFile: string) => Promise<unknown>;
 }
 
 const isBsdiffBinding = (value: unknown): value is BsdiffBinding =>
   typeof value === "object" &&
   value !== null &&
-  typeof (value as { diffSync?: unknown }).diffSync === "function";
+  typeof (value as { diff?: unknown }).diff === "function";
 
 /**
  * Load the napi-rs addon. A plain `require` so `bun build --compile` embeds the
@@ -72,7 +76,7 @@ export const loadBsdiffBinding: Effect.Effect<BsdiffBinding, BsdiffError> = Effe
     });
     if (!isBsdiffBinding(loaded)) {
       return yield* new BsdiffError({
-        message: "@better-update/bsdiff loaded but does not expose a diffSync function.",
+        message: "@better-update/bsdiff loaded but does not expose a diff function.",
       });
     }
     return loaded;
@@ -96,29 +100,117 @@ const readMagic = (filePath: string, length: number): Effect.Effect<string, Bsdi
       new BsdiffError({ message: `Failed to read produced patch ${filePath}: ${String(cause)}` }),
   });
 
-export const BsdiffServiceLive = Layer.succeed(BsdiffService, {
-  diff: (input: BsdiffDiffInput) =>
-    Effect.gen(function* () {
-      const binding = yield* loadBsdiffBinding;
+/** The hidden first argument that makes this CLI run {@link runBsdiffChild} and exit. */
+export const BSDIFF_CHILD_FLAG = "__bsdiff";
 
-      // diffSync(oldFile, newFile, patchFile): old=base, new=target.
-      yield* Effect.try({
-        try: () => binding.diffSync(input.baseFilePath, input.newFilePath, input.outPath),
-        catch: (cause) =>
-          new BsdiffError({
-            message: `bsdiff failed to compute a patch (base=${input.baseFilePath}, new=${input.newFilePath}): ${String(cause)}`,
-          }),
-      });
+/** What the child process does: the one diff its arguments name. */
+export const runBsdiffChild = ([
+  baseFilePath = "",
+  newFilePath = "",
+  outPath = "",
+]: readonly string[]): Effect.Effect<void, BsdiffError> =>
+  Effect.gen(function* () {
+    const binding = yield* loadBsdiffBinding;
+    // diff(oldFile, newFile, patchFile): old=base, new=target.
+    yield* Effect.tryPromise({
+      try: async () => binding.diff(baseFilePath, newFilePath, outPath),
+      catch: (cause) =>
+        new BsdiffError({ message: cause instanceof Error ? cause.message : String(cause) }),
+    });
+  });
 
-      // Cheap self-check: a valid producer must emit the BSDIFF40 magic the
-      // on-device bspatch hard-checks with memcmp. A mismatch means the addon
-      // produced an incompatible format and the patch would fail to apply.
-      const magic = yield* readMagic(input.outPath, BSDIFF40_MAGIC.length);
-      if (!hasBsdiff40Magic(Buffer.from(magic, "latin1"))) {
-        return yield* new BsdiffError({
-          message: `Produced patch is not a BSDIFF40 stream (got magic ${JSON.stringify(magic)}); refusing to upload an unapplyable patch.`,
+/**
+ * Longer than any real bundle needs: 40 MB takes seconds. qbsdiff can fall into a search
+ * of many minutes, when the new bundle has a long run of one byte (a silent clip inlined
+ * as base64) that a few other bytes break in the old one.
+ */
+const DIFF_TIMEOUT_MS = 60_000;
+
+/** The parts of `process` this needs, so a test can pass its own. */
+interface DiffProcess {
+  readonly ppid: number;
+  readonly exit: (code: number) => unknown;
+}
+
+const PARENT_CHECK_MS = 1000;
+
+/**
+ * End the child process when nobody waits for it any more. The parent ends it at its own
+ * time limit, but a parent that is killed outright cannot. Windows keeps reporting the
+ * old parent, so there it takes until the time limit has passed.
+ */
+export const endAbandonedDiff = (host: DiffProcess): void => {
+  const parent = host.ppid;
+  const end = () => {
+    host.exit(1);
+  };
+  setTimeout(end, DIFF_TIMEOUT_MS + PARENT_CHECK_MS).unref();
+  setInterval(() => {
+    if (host.ppid !== parent) {
+      end();
+    }
+  }, PARENT_CHECK_MS).unref();
+};
+
+const execFileAsync = promisify(execFile);
+
+/** What a failed child process wrote to stderr, else why it could not run. */
+const childOutput = (cause: unknown): string => {
+  const stderr = isRecord(cause) && typeof cause["stderr"] === "string" && cause["stderr"].trim();
+  return stderr || String(cause);
+};
+
+/**
+ * Diff in a process of its own. The addon works on a thread that nothing can stop, and
+ * the CLI cannot exit before that thread is done, so only a process can be given up on.
+ */
+export const makeBsdiffServiceLive = (options: {
+  /** How to start the process, given {@link runBsdiffChild}'s arguments. */
+  readonly childCommand: (paths: readonly string[]) => {
+    readonly command: string;
+    readonly args: readonly string[];
+  };
+  readonly timeoutMs: number;
+}) =>
+  Layer.succeed(BsdiffService, {
+    diff: (input: BsdiffDiffInput) =>
+      Effect.gen(function* () {
+        const { command, args } = options.childCommand([
+          input.baseFilePath,
+          input.newFilePath,
+          input.outPath,
+        ]);
+        yield* Effect.tryPromise({
+          try: async (signal) =>
+            execFileAsync(command, args, {
+              signal,
+              timeout: options.timeoutMs,
+              killSignal: "SIGKILL",
+              windowsHide: true,
+            }),
+          catch: (cause) =>
+            new BsdiffError({
+              message:
+                isRecord(cause) && cause["killed"] === true
+                  ? `bsdiff did not finish within ${String(options.timeoutMs / 1000)} seconds.`
+                  : `bsdiff failed to compute a patch (base=${input.baseFilePath}, new=${input.newFilePath}): ${childOutput(cause)}`,
+            }),
         });
-      }
-      return undefined;
-    }),
+
+        // Cheap self-check: a valid producer must emit the BSDIFF40 magic the
+        // on-device bspatch hard-checks with memcmp. A mismatch means the addon
+        // produced an incompatible format and the patch would fail to apply.
+        const magic = yield* readMagic(input.outPath, BSDIFF40_MAGIC.length);
+        if (!hasBsdiff40Magic(Buffer.from(magic, "latin1"))) {
+          return yield* new BsdiffError({
+            message: `Produced patch is not a BSDIFF40 stream (got magic ${JSON.stringify(magic)}); refusing to upload an unapplyable patch.`,
+          });
+        }
+        return undefined;
+      }),
+  });
+
+export const BsdiffServiceLive = makeBsdiffServiceLive({
+  childCommand: (paths) => selfCommand([BSDIFF_CHILD_FLAG, ...paths]),
+  timeoutMs: DIFF_TIMEOUT_MS,
 });

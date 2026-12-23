@@ -42,7 +42,7 @@ const describeTargets = (targets: PlatformRuntimeVersions) =>
   }).join(", ");
 
 const mixedMessage = (plan: Extract<RevertPlan<Update>, { _tag: "Mixed" }>, subject: string) =>
-  `${subject}: ${plan.withPrevious.join(", ")} has an earlier update on its runtime version but ${plan.withoutPrevious.join(", ")} does not. Revert them one at a time with --platform.`;
+  `${subject}: ${plan.withPrevious.join(", ")} has an earlier update at 100% rollout on its runtime version but ${plan.withoutPrevious.join(", ")} does not. Revert them one at a time with --platform.`;
 
 /**
  * The runtime(s) a branch revert targets. `--runtime-version` wins. Otherwise
@@ -96,6 +96,8 @@ export const revertBranchToPublished = <Value, Err, R, ConfigR>(params: {
   readonly platform: PlatformOption;
   readonly runtimeVersion: string | undefined;
   readonly configRuntime: Effect.Effect<ConfigRuntimeResolution, never, ConfigR>;
+  /** Env vars scope of an embedded rollback, repeated in the command that finishes one. */
+  readonly environment: string;
   readonly message: string | undefined;
   readonly rollbackToEmbedded: RollbackToEmbedded<Value, Err, R>;
 }) =>
@@ -120,7 +122,7 @@ export const revertBranchToPublished = <Value, Err, R, ConfigR>(params: {
     if (plan._tag !== "Republish") {
       const forRuntime = onRuntime === undefined ? "" : ` for runtime version ${onRuntime}`;
       return yield* new UpdateCommandError({
-        message: `Branch "${branchName}" does not have a previous update group${forRuntime} to revert to. Use --type embedded to publish a rollback-to-embedded directive instead.`,
+        message: `Branch "${branchName}" does not have a previous update group${forRuntime} at 100% rollout to revert to. Use --type embedded to publish a rollback-to-embedded directive instead.`,
       });
     }
     yield* printHuman(
@@ -134,6 +136,7 @@ export const revertBranchToPublished = <Value, Err, R, ConfigR>(params: {
       branchId,
       branchName,
       message: params.message,
+      environment: params.environment,
       rollbackToEmbedded: params.rollbackToEmbedded,
     });
   });
@@ -153,6 +156,8 @@ export const revertBranchToEmbedded = <Value, Err, R, ConfigR>(params: {
   readonly platform: PlatformOption;
   readonly runtimeVersion: string | undefined;
   readonly configRuntime: Effect.Effect<ConfigRuntimeResolution, never, ConfigR>;
+  /** Env vars scope of an embedded rollback, repeated in the command that finishes one. */
+  readonly environment: string;
   readonly message: string | undefined;
   readonly rollbackToEmbedded: RollbackToEmbedded<Value, Err, R>;
 }) =>
@@ -200,6 +205,7 @@ export const revertBranchToEmbedded = <Value, Err, R, ConfigR>(params: {
       branchId,
       branchName,
       message: params.message ?? "Rollback to embedded via better-update CLI",
+      environment: params.environment,
       rollbackToEmbedded: params.rollbackToEmbedded,
     });
   });
@@ -216,6 +222,8 @@ export const revertGroup = <Value, Err, R>(params: {
   readonly projectId: string;
   readonly groupId: string;
   readonly platform: PlatformOption;
+  /** Env vars scope of an embedded rollback, repeated in the command that finishes one. */
+  readonly environment: string;
   readonly message: string | undefined;
   readonly rollbackToEmbedded: RollbackToEmbedded<Value, Err, R>;
 }) =>
@@ -253,7 +261,7 @@ export const revertGroup = <Value, Err, R>(params: {
     if (plan._tag !== "Republish") {
       const targets = runtimeVersionsOf(items);
       yield* printHuman(
-        `No previous update group on branch "${branch.name}" for runtime version ${describeRuntimeVersions(targets)}; publishing a rollback-to-embedded directive instead.`,
+        `No previous update group at 100% rollout on branch "${branch.name}" for runtime version ${describeRuntimeVersions(targets)}; publishing a rollback-to-embedded directive instead.`,
       );
       return yield* executeRevert({
         api,
@@ -263,6 +271,7 @@ export const revertGroup = <Value, Err, R>(params: {
         branchId: branch.id,
         branchName: branch.name,
         message,
+        environment: params.environment,
         rollbackToEmbedded: params.rollbackToEmbedded,
       });
     }
@@ -279,6 +288,7 @@ export const revertGroup = <Value, Err, R>(params: {
       branchId: branch.id,
       branchName: branch.name,
       message: message ?? defaultMessage,
+      environment: params.environment,
       rollbackToEmbedded: params.rollbackToEmbedded,
     });
   });

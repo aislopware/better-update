@@ -4,9 +4,8 @@ import { Command, Flag } from "effect/cli";
 
 import { formatSavingsPct } from "../../application/update-patch-phase";
 import { runUpdatePublish } from "../../application/update-publish";
-import { parseRolloutPercentage } from "../../lib/cli-schemas";
 import { printHuman, printHumanTable } from "../../lib/output";
-import { optionalFlag, optionalNonNegativeIntFlag } from "../../lib/params";
+import { optionalFlag, optionalNonNegativeIntFlag, rolloutPercentageFlag } from "../../lib/params";
 import { runCommand } from "../../lib/run-command";
 
 import type { PatchPhaseResult } from "../../application/update-patch-phase";
@@ -66,10 +65,7 @@ export const publishCommand = Command.make(
       Flag.withDescription("Drop existing assets before upload"),
       Flag.withDefault(false),
     ),
-    "rollout-percentage": Flag.String("rollout-percentage").pipe(
-      Flag.withDescription("Initial rollout percentage (1-100)"),
-      optionalFlag,
-    ),
+    "rollout-percentage": rolloutPercentageFlag("Initial rollout percentage (1-100)"),
     "input-dir": Flag.String("input-dir").pipe(
       Flag.withDescription(
         "Path to a pre-bundled Expo export directory (skips re-running expo export)",
@@ -84,7 +80,7 @@ export const publishCommand = Command.make(
     ),
     "emit-metadata": Flag.Boolean("emit-metadata").pipe(
       Flag.withDescription(
-        "Write eas-update-metadata.json into the export directory after publish",
+        "Write eas-update-metadata.json after publish, into --input-dir or else into dist/",
       ),
       Flag.withDefault(false),
     ),
@@ -116,7 +112,7 @@ export const publishCommand = Command.make(
       optionalFlag,
     ),
     "allow-dirty": Flag.Boolean("allow-dirty").pipe(
-      Flag.withDescription("Proceed even with uncommitted git changes"),
+      Flag.withDescription("Proceed even with uncommitted changes, or when git cannot tell"),
       Flag.withDefault(false),
     ),
     "patch-base-window": optionalNonNegativeIntFlag(
@@ -132,10 +128,6 @@ export const publishCommand = Command.make(
   },
   Effect.fn(
     function* (args) {
-      const rolloutPercentage = args["rollout-percentage"]
-        ? yield* parseRolloutPercentage(args["rollout-percentage"], "rollout-percentage")
-        : undefined;
-
       const patchBaseWindow = args["patch-base-window"] ?? DEFAULT_PATCH_BASE_WINDOW;
 
       const result = yield* runUpdatePublish({
@@ -148,7 +140,7 @@ export const publishCommand = Command.make(
         profileName: args.profile,
         clear: args.clear,
         allowDirty: args["allow-dirty"],
-        rolloutPercentage,
+        rolloutPercentage: args["rollout-percentage"],
         inputDir: args["input-dir"],
         skipBundler: args["skip-bundler"],
         emitMetadata: args["emit-metadata"],

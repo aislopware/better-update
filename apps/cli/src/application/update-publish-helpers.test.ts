@@ -1,8 +1,8 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Effect, Exit, Layer } from "effect";
+import { Console, Effect, Exit, Layer } from "effect";
 
-import { UpdatePublishError } from "../lib/exit-codes";
+import { AuthRequiredError, UpdatePublishError } from "../lib/exit-codes";
 import { makeInteractiveModeLayer } from "../lib/interactive-mode";
 import { makeOutputModeLayer } from "../lib/output-mode";
 import { failureError } from "../lib/test-utils";
@@ -51,7 +51,7 @@ const paged =
   };
 
 const makeApi = (
-  channels: readonly { name: string; branchId: string }[] = [],
+  channels: readonly { name: string; branchId: string; branchName?: string }[] = [],
   branches: readonly { id: string; name: string }[] = [],
 ): ApiClient =>
   ({
@@ -73,12 +73,29 @@ const baseInput = (
   ...overrides,
 });
 
-const resolve = (input: ResolveBranchAndMessageInput, allowInteractive = false) =>
+const resolve = (input: ResolveBranchAndMessageInput, json = false) =>
   resolveBranchAndMessage(input).pipe(
-    Effect.provide(Layer.mergeAll(NodeServices.layer, makeInteractiveModeLayer(allowInteractive))),
+    Effect.provide(
+      Layer.mergeAll(
+        NodeServices.layer,
+        makeInteractiveModeLayer(false),
+        makeOutputModeLayer(json),
+      ),
+    ),
   );
 
 describe(resolveBranchAndMessage, () => {
+  it.effect("a refused login keeps its own error, for exit 3 and the login prompt", () =>
+    Effect.gen(function* () {
+      const refused = new AuthRequiredError({ message: "Your login is no longer valid." });
+      const client = {
+        channels: { list: () => Effect.fail(refused) },
+      } as unknown as ApiClient;
+      const exit = yield* Effect.exit(resolve(baseInput({ client, channelArg: "production" })));
+      expect(failureError(exit)).toBe(refused);
+    }),
+  );
+
   it.effect("--auto derives branch from git ref and message from the latest commit subject", () =>
     Effect.gen(function* () {
       const resolved = yield* resolve(
@@ -196,6 +213,31 @@ describe(resolveBranchAndMessage, () => {
       // the channel name through instead of failing.
       const resolved = yield* resolve(baseInput({ channelArg: "canary", client: makeApi() }));
       expect(resolved.branch).toBe("canary");
+    }),
+  );
+
+  it.effect("names the new channel's branch in human mode and leaves --json stdout alone", () =>
+    Effect.gen(function* () {
+      const stdout: unknown[] = [];
+      const recording = { ...globalThis.console, log: (line: unknown) => stdout.push(line) };
+      const input = baseInput({ channelArg: "canary", client: makeApi() });
+      yield* resolve(input, true).pipe(Effect.provideService(Console.Console, recording));
+      expect(stdout).toStrictEqual([]);
+      yield* resolve(input).pipe(Effect.provideService(Console.Console, recording));
+      expect(stdout).toStrictEqual([
+        expect.stringContaining('Channel "canary" does not exist yet'),
+      ]);
+    }),
+  );
+
+  it.effect("takes the branch name from the channel without listing branches", () =>
+    Effect.gen(function* () {
+      const client = {
+        ...makeApi([{ name: "production", branchId: "br_1", branchName: "main" }]),
+        branches: { list: () => Effect.die(new Error("branches.list was called")) },
+      } as unknown as ApiClient;
+      const resolved = yield* resolve(baseInput({ channelArg: "production", client }));
+      expect(resolved.branch).toBe("main");
     }),
   );
 

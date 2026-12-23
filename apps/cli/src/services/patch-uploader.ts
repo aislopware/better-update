@@ -1,11 +1,13 @@
 import { Context, Effect, Layer } from "effect";
 
+import { wrapUnlessAuthError } from "../lib/auth-errors";
 import { PatchUploadError } from "../lib/exit-codes";
 import { formatCause } from "../lib/format-error";
 import { ApiClientService } from "./api-client";
 import { PresignedUploadClient } from "./presigned-upload";
 
 import type { Platform } from "../lib/build-profile";
+import type { AuthRequiredError } from "../lib/exit-codes";
 
 export interface UploadPatchInput {
   readonly projectId: string;
@@ -33,7 +35,7 @@ export class PatchUploader extends Context.Service<
   {
     readonly uploadPatch: (
       input: UploadPatchInput,
-    ) => Effect.Effect<UploadPatchResult, PatchUploadError>;
+    ) => Effect.Effect<UploadPatchResult, AuthRequiredError | PatchUploadError>;
   }
 >()("cli/PatchUploader") {}
 
@@ -46,14 +48,7 @@ export const PatchUploaderLive = Layer.effect(
     return {
       uploadPatch: (input: UploadPatchInput) =>
         Effect.gen(function* () {
-          const api = yield* apiService.get.pipe(
-            Effect.mapError(
-              (cause) =>
-                new PatchUploadError({
-                  message: `Patch upload requires authentication: ${formatCause(cause)}`,
-                }),
-            ),
-          );
+          const api = yield* apiService.get;
 
           const presign = yield* api.assets
             .patchUpload({
@@ -67,10 +62,12 @@ export const PatchUploaderLive = Layer.effect(
             })
             .pipe(
               Effect.mapError(
-                (cause) =>
-                  new PatchUploadError({
-                    message: `Failed to presign patch upload (${input.fromUpdateId} -> ${input.toUpdateId}): ${formatCause(cause)}`,
-                  }),
+                wrapUnlessAuthError(
+                  (cause) =>
+                    new PatchUploadError({
+                      message: `Failed to presign patch upload (${input.fromUpdateId} -> ${input.toUpdateId}): ${formatCause(cause)}`,
+                    }),
+                ),
               ),
             );
 

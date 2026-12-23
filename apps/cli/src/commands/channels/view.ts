@@ -18,18 +18,21 @@ export const viewCommand = Command.make(
       const projectId = yield* readProjectId;
       const api = yield* apiClient;
 
-      const [channels, branches] = yield* Effect.all([
-        drainPages((page) =>
-          api.channels.list({
-            query: { projectId, limit: 100, page },
-          }),
-        ),
-        drainPages((page) =>
-          api.branches.list({
-            query: { projectId, limit: 100, page },
-          }),
-        ),
-      ]);
+      const [channels, branches] = yield* Effect.all(
+        [
+          drainPages((page) =>
+            api.channels.list({
+              query: { projectId, limit: 100, page },
+            }),
+          ),
+          drainPages((page) =>
+            api.branches.list({
+              query: { projectId, limit: 100, page },
+            }),
+          ),
+        ],
+        { concurrency: "unbounded" },
+      );
 
       const channel =
         channels.find((entry) => entry.id === args.target) ??

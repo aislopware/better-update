@@ -7,7 +7,7 @@ import { ChildProcess } from "effect/process";
 import type { ChildProcessSpawner } from "effect/process";
 
 import { CliRuntime } from "../services/cli-runtime";
-import { runExitCode, runText } from "./child-process";
+import { runStreaming, runText, runTextOrFail } from "./child-process";
 import { BuildFailedError, UpdatePublishError } from "./exit-codes";
 import { printWarn } from "./warning-style";
 
@@ -106,16 +106,12 @@ const inferContentType = (fileExt: string, isLaunch: boolean): string => {
 const makeBunxCommand = (...args: readonly string[]): ChildProcess.Command =>
   ChildProcess.make("bunx", args);
 
-// v4 takes stdio configuration at construction time (there is no `Command.stdout`
-// setter), so a streamed-to-the-terminal command is built by its own maker.
-const makeStreamingBunxCommand = (...args: readonly string[]): ChildProcess.Command =>
-  ChildProcess.make("bunx", args, { stdout: "inherit", stderr: "inherit" });
-
-const runCommand = (
-  cmd: ChildProcess.Command,
+const runStreamingBunx = (
+  args: readonly string[],
+  options: { readonly cwd: string; readonly env: Readonly<Record<string, string>> },
   step: string,
-): Effect.Effect<void, BuildFailedError, ChildProcessSpawner.ChildProcessSpawner> =>
-  runExitCode(cmd).pipe(
+): Effect.Effect<void, BuildFailedError, ChildProcessSpawner.ChildProcessSpawner | OutputMode> =>
+  runStreaming("bunx", args, options).pipe(
     Effect.mapError(
       (cause) =>
         new BuildFailedError({
@@ -148,7 +144,7 @@ export const readExpoPublicConfig = ({
   Effect.gen(function* () {
     const runtime = yield* CliRuntime;
     const commandEnv = yield* runtime.commandEnvironment(envVars);
-    const stdout = yield* runText(
+    const stdout = yield* runTextOrFail(
       makeBunxCommand("expo", "config", "--type", "public", "--json").pipe(
         ChildProcess.setCwd(projectRoot),
         ChildProcess.setEnv(commandEnv),
@@ -157,7 +153,7 @@ export const readExpoPublicConfig = ({
       Effect.mapError(
         (cause) =>
           new UpdatePublishError({
-            message: `Failed to read Expo public config: ${String(cause)}`,
+            message: `Failed to read Expo public config: ${cause.message}`,
           }),
       ),
     );
@@ -191,7 +187,7 @@ export const runExpoExport = ({
 }: RunExpoExportOptions): Effect.Effect<
   void,
   BuildFailedError,
-  CliRuntime | ChildProcessSpawner.ChildProcessSpawner
+  CliRuntime | ChildProcessSpawner.ChildProcessSpawner | OutputMode
 > =>
   Effect.gen(function* () {
     const runtime = yield* CliRuntime;
@@ -215,11 +211,9 @@ export const runExpoExport = ({
       args.push("--source-maps");
     }
 
-    return yield* runCommand(
-      makeStreamingBunxCommand(...args).pipe(
-        ChildProcess.setCwd(projectRoot),
-        ChildProcess.setEnv(commandEnv),
-      ),
+    return yield* runStreamingBunx(
+      args,
+      { cwd: projectRoot, env: commandEnv },
       `expo export ${platform}`,
     );
   });

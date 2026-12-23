@@ -1,16 +1,24 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { FileSystem, Effect, Exit, Layer } from "effect";
+import { Effect, Exit, Layer } from "effect";
 import { ChildProcessSpawner } from "effect/process";
 
-import { FingerprintMismatchError } from "../../lib/exit-codes";
+import { AuthRequiredError, FingerprintMismatchError } from "../../lib/exit-codes";
 import { FingerprintError } from "../../lib/fingerprint";
+import { makeInteractiveModeLayer } from "../../lib/interactive-mode";
 import { makeOutputModeLayer } from "../../lib/output-mode";
+import { scriptedSpawner, stubSpawner } from "../../lib/test-spawner";
 import { failureError } from "../../lib/test-utils";
 import { ApiClientService } from "../../services/api-client";
 import { CliRuntime } from "../../services/cli-runtime";
+import { DeviceUnlockMemoLive } from "../../services/device-unlock-memo";
+import { IdentityStore } from "../../services/identity-store";
 import { runCompare } from "./compare";
 
-import type { FingerprintSource } from "../../lib/fingerprint";
 import type { ApiClient } from "../../services/api-client";
 
 // ── stubs ─────────────────────────────────────────────────────────
@@ -18,18 +26,35 @@ import type { ApiClient } from "../../services/api-client";
 interface StubApiOptions {
   readonly builds?: Record<string, string | null>;
   readonly updates?: Record<string, string | null>;
+  /** Platform of every record. */
+  readonly platform?: string;
+  /** Fail every lookup with this instead. */
+  readonly failure?: Error;
 }
 
 const makeStubApiClient = (options: StubApiOptions): ApiClient =>
   ({
     builds: {
       get: ({ params }: { readonly params: { readonly id: string } }) =>
-        Effect.succeed({ id: params.id, fingerprintHash: options.builds?.[params.id] ?? null }),
+        options.failure === undefined
+          ? Effect.succeed({
+              id: params.id,
+              fingerprintHash: options.builds?.[params.id] ?? null,
+              platform: options.platform ?? "ios",
+            })
+          : Effect.fail(options.failure),
     },
     updates: {
       get: ({ params }: { readonly params: { readonly id: string } }) =>
-        Effect.succeed({ id: params.id, fingerprintHash: options.updates?.[params.id] ?? null }),
+        options.failure === undefined
+          ? Effect.succeed({
+              id: params.id,
+              fingerprintHash: options.updates?.[params.id] ?? null,
+              platform: options.platform ?? "ios",
+            })
+          : Effect.fail(options.failure),
     },
+    "env-vars": { export: () => Effect.succeed({ items: [] }) },
   }) as unknown as ApiClient;
 
 const apiLayer = (options: StubApiOptions): Layer.Layer<ApiClientService> =>
@@ -43,35 +68,46 @@ const apiLayer = (options: StubApiOptions): Layer.Layer<ApiClientService> =>
 const cliRuntimeLayer = (cwd = "/project"): Layer.Layer<CliRuntime> =>
   Layer.succeed(CliRuntime, {
     cwd: Effect.succeed(cwd),
+    getEnv: () => Effect.succeed(undefined),
+    commandEnvironment: (overrides = {}) => Effect.succeed(overrides),
   } as unknown as CliRuntime["Service"]);
 
-const localFingerprint = (hash: string, sources: readonly FingerprintSource[] = []) =>
-  JSON.stringify({ hash, sources });
+const localFingerprint = (hash: string) => stubSpawner(JSON.stringify({ hash, sources: [] }));
 
-const executorLayer = (stdout: string): Layer.Layer<ChildProcessSpawner.ChildProcessSpawner> =>
-  Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, {
-    string: () => Effect.succeed(stdout),
-  } as unknown as ChildProcessSpawner.ChildProcessSpawner["Service"]);
+/** Hashes to the platform and the variable `@expo/fingerprint` was started with. */
+const describingFingerprint = scriptedSpawner(({ args, env }) => {
+  const flag = args.indexOf("--platform");
+  const platform = flag === -1 ? "combined" : args[flag + 1];
+  const variant = env["APP_VARIANT"];
+  return {
+    stdout: JSON.stringify({
+      hash: variant === undefined ? platform : `${platform}-${variant}`,
+      sources: [],
+    }),
+  };
+});
 
-// `--platform` routes the local fingerprint through `runFingerprintForPlatform`,
-// which probes the filesystem for native markers; a noop FS resolves the
-// workflow to "managed" without touching disk.
-const fileSystemLayer: Layer.Layer<FileSystem.FileSystem> = Layer.succeed(
-  FileSystem.FileSystem,
-  FileSystem.makeNoop({}),
-);
-
-// The merged stub layer provides every service runCompare requires
-// (ApiClientService | CliRuntime | CommandExecutor | FileSystem | OutputMode), so
-// providing it collapses the residual requirement to `never` with no cast.
-const provide = (options: StubApiOptions, stdout: string) =>
+// The merged stub layer provides every service runCompare requires, so providing it
+// collapses the residual requirement to `never` with no cast.
+const provide = (
+  options: StubApiOptions,
+  spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
+  cwd?: string,
+) =>
   Effect.provide(
     Layer.mergeAll(
+      NodeServices.layer,
       apiLayer(options),
-      cliRuntimeLayer(),
-      executorLayer(stdout),
-      fileSystemLayer,
+      cliRuntimeLayer(cwd),
+      Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      makeInteractiveModeLayer(false),
       makeOutputModeLayer(false),
+      DeviceUnlockMemoLive,
+      Layer.succeed(IdentityStore, {
+        load: Effect.sync(() => null),
+        save: () => Effect.void,
+        clear: Effect.void,
+      }),
     ),
   );
 
@@ -82,6 +118,8 @@ const EMPTY_ARGS = {
   "build-id": [],
   "update-id": [],
   platform: undefined,
+  environment: undefined,
+  profile: undefined,
 } as const;
 
 describe(runCompare, () => {
@@ -110,7 +148,7 @@ describe(runCompare, () => {
       if (Exit.isFailure(exit)) {
         const error = failureError(exit);
         expect(error).toBeInstanceOf(FingerprintMismatchError);
-        expect(error!.message).toContain("Source-level diff unavailable");
+        expect(error!.message).toContain("Only the hashes are recorded");
       }
     }),
   );
@@ -127,6 +165,30 @@ describe(runCompare, () => {
         expect(error).toBeInstanceOf(FingerprintError);
         expect(error!.message).toContain("no recorded fingerprint hash");
       }
+    }),
+  );
+
+  it.effect.each([{ flag: "build-id" }, { flag: "update-id" }])(
+    "a refused login while resolving --$flag keeps its own error",
+    ({ flag }) =>
+      Effect.gen(function* () {
+        const refused = new AuthRequiredError({ message: "Your login is no longer valid." });
+        const error = yield* runCompare({ ...EMPTY_ARGS, [flag]: ["a", "b"] }).pipe(
+          provide({ failure: refused }, localFingerprint("local")),
+          Effect.flip,
+        );
+        expect(error).toBe(refused);
+      }),
+  );
+
+  it.effect("any other lookup failure -> FingerprintError naming the id", () =>
+    Effect.gen(function* () {
+      const error = yield* runCompare({ ...EMPTY_ARGS, "build-id": ["b1", "b2"] }).pipe(
+        provide({ failure: new Error("not found") }, localFingerprint("local")),
+        Effect.flip,
+      );
+      expect(error).toBeInstanceOf(FingerprintError);
+      expect(error.message).toContain("Failed to fetch build b1");
     }),
   );
 
@@ -153,18 +215,69 @@ describe(runCompare, () => {
     }),
   );
 
-  it.effect("--platform labels the local side and still matches a per-platform hash", () =>
+  it.effect("a record is compared with the local hash of its own platform", () =>
     Effect.gen(function* () {
-      // The stub executor returns the same stdout regardless of the per-platform
-      // flags, so the local hash matches; the label reflects the platform so the
-      // verdict reads like a per-platform comparison.
-      const result = yield* runCompare({
-        ...EMPTY_ARGS,
-        "build-id": ["b1"],
-        platform: "ios",
-      }).pipe(provide({ builds: { b1: "ph" } }, localFingerprint("ph")));
-      expect(result.matched).toBe(true);
-      expect(result.side2.label).toBe("local project (ios)");
+      const result = yield* runCompare({ ...EMPTY_ARGS, "build-id": ["b1"] }).pipe(
+        provide({ builds: { b1: "android" }, platform: "android" }, describingFingerprint),
+      );
+      expect(result).toStrictEqual({
+        side1: { label: "build b1", hash: "android" },
+        side2: { label: "local project (android)", hash: "android" },
+        matched: true,
+      });
+    }),
+  );
+
+  it.effect("a bare hash is compared with the combined one, as `generate` prints it", () =>
+    Effect.gen(function* () {
+      const result = yield* runCompare({ ...EMPTY_ARGS, hash: "combined" }).pipe(
+        provide({}, describingFingerprint),
+      );
+      expect(result.side2.label).toBe("local project");
+    }),
+  );
+
+  it.effect.each([
+    { recorded: "android", platform: "ios", reason: "--platform ios does not match" },
+    { recorded: "macos", platform: undefined, reason: "is a macos build" },
+  ] as const)(
+    "refuses a $recorded record with --platform $platform",
+    ({ recorded, platform, reason }) =>
+      Effect.gen(function* () {
+        const error = yield* runCompare({ ...EMPTY_ARGS, "build-id": ["b1"], platform }).pipe(
+          provide({ builds: { b1: "h" }, platform: recorded }, describingFingerprint),
+          Effect.flip,
+        );
+        expect(error).toBeInstanceOf(FingerprintError);
+        expect(error.message).toContain(reason);
+      }),
+  );
+
+  it.effect("--profile hashes the local project with the profile's variables", () =>
+    Effect.gen(function* () {
+      const dir = mkdtempSync(path.join(tmpdir(), "fingerprint-compare-"));
+      writeFileSync(
+        path.join(dir, "eas.json"),
+        JSON.stringify({
+          projectId: "proj_example",
+          build: { staging: { env: { APP_VARIANT: "staging" } } },
+        }),
+      );
+      const compare = (profile: string | undefined) =>
+        runCompare({ ...EMPTY_ARGS, "build-id": ["b1"], profile }).pipe(
+          provide({ builds: { b1: "ios-staging" } }, describingFingerprint, dir),
+        );
+      yield* Effect.gen(function* () {
+        expect((yield* compare("staging")).matched).toBe(true);
+        const mismatch = yield* compare(undefined).pipe(Effect.flip);
+        expect(mismatch.message).toContain("pass --environment or --profile");
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            rmSync(dir, { recursive: true, force: true });
+          }),
+        ),
+      );
     }),
   );
 
@@ -197,26 +310,6 @@ describe(runCompare, () => {
       if (Exit.isFailure(exit)) {
         expect(failureError(exit)).toBeInstanceOf(FingerprintError);
       }
-    }),
-  );
-
-  it.effect("single id vs local stays hash-level even when the local side exposes sources", () =>
-    Effect.gen(function* () {
-      // The server side (a build id) never carries sources, so a single-id
-      // comparison against a local checkout is hash-level regardless of the
-      // local sources. The JSON payload reports that only the local side has
-      // sources, and no `diff` is produced.
-      const sources: readonly FingerprintSource[] = [
-        { type: "contents", id: "expoConfig", reasons: ["expoConfig"], hash: "x" },
-      ];
-      const result = yield* runCompare({
-        ...EMPTY_ARGS,
-        "build-id": ["b1"],
-      }).pipe(provide({ builds: { b1: "match" } }, localFingerprint("match", sources)));
-      expect(result.matched).toBe(true);
-      expect("diff" in result).toBe(false);
-      expect(result.side1.hasSources).toBe(false);
-      expect(result.side2.hasSources).toBe(true);
     }),
   );
 });

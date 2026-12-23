@@ -6,6 +6,7 @@ import { InvalidArgumentError } from "../../lib/exit-codes";
 import { printHumanKeyValue } from "../../lib/output";
 import { optionalFlag } from "../../lib/params";
 import { runCommand } from "../../lib/run-command";
+import { NOT_DELIVERED_NOTICE, printNotDeliveredNotice } from "../../lib/webhook-notice";
 import { apiClient } from "../../services/api-client";
 
 const ALLOWED_EVENTS = ["update.published", "build.completed"] as const;
@@ -32,7 +33,9 @@ export const createWebhookCommand = Command.make(
   "create",
   {
     name: Flag.String("name").pipe(Flag.withDescription("Display name")),
-    url: Flag.String("url").pipe(Flag.withDescription("HTTPS URL to POST events to")),
+    url: Flag.String("url").pipe(
+      Flag.withDescription("URL to store for future event delivery (http or https)"),
+    ),
     events: Flag.String("events").pipe(
       Flag.withDescription(
         "Comma-separated event names. Allowed: update.published, build.completed",
@@ -70,12 +73,13 @@ export const createWebhookCommand = Command.make(
         ["Events", webhook.events.join(",")],
         ["Secret (save now!)", webhook.secret],
       ]);
+      yield* printNotDeliveredNotice;
       return webhook;
     },
     runCommand({ json: "value" }),
   ),
 ).pipe(
   Command.withDescription(
-    "Create a webhook subscription. The signing secret is returned ONCE — store it now.",
+    `Create a webhook subscription. The signing secret is returned ONCE — store it now. ${NOT_DELIVERED_NOTICE}`,
   ),
 );

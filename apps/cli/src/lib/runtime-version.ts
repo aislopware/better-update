@@ -5,34 +5,26 @@ import type { ChildProcessSpawner } from "effect/process";
 
 import { RuntimeVersionError } from "./exit-codes";
 import { resolveInstalledExpoSdkVersion } from "./expo-config";
-import { runFingerprintForPlatform } from "./fingerprint";
 
-import type { Platform, RawRuntimeVersion } from "./build-profile";
-import type { FingerprintError, FingerprintResult } from "./fingerprint";
-
-/** A per-platform `@expo/fingerprint` run, usually memoized with `Effect.cached`. */
-export type FingerprintRun = Effect.Effect<
-  FingerprintResult,
-  FingerprintError,
-  ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem
->;
+import type { CliRuntime } from "../services/cli-runtime";
+import type { RawRuntimeVersion } from "./build-profile";
+import type { FingerprintRun } from "./fingerprint";
 
 export interface ResolveRuntimeVersionOptions {
   readonly raw: RawRuntimeVersion | undefined;
   readonly appVersion: string | undefined;
   readonly projectRoot: string;
-  readonly platform: Platform;
   /** Per-platform native version: ios.buildNumber / String(android.versionCode). */
   readonly buildNumber: string | undefined;
   /** `expo.sdkVersion` from the resolved config; falls back to the installed expo. */
   readonly sdkVersion: string | undefined;
   /**
-   * The `fingerprint`-policy hash source. Callers that also record the hash
-   * (build, upload, publish) pass one memoized run here so `@expo/fingerprint`
-   * runs once per platform instead of twice. Defaults to a fresh run against
-   * `projectRoot`.
+   * The `fingerprint`-policy hash source: a `runFingerprintForPlatform` with the
+   * environment the app config is evaluated in. Callers that also record the
+   * hash (build, upload, publish) pass one memoized run here so
+   * `@expo/fingerprint` runs once per platform instead of twice.
    */
-  readonly fingerprint?: FingerprintRun;
+  readonly fingerprint: FingerprintRun;
 }
 
 /**
@@ -67,14 +59,13 @@ export const resolveRuntimeVersion = ({
   raw,
   appVersion,
   projectRoot,
-  platform,
   buildNumber,
   sdkVersion,
-  fingerprint = runFingerprintForPlatform(projectRoot, platform),
+  fingerprint,
 }: ResolveRuntimeVersionOptions): Effect.Effect<
   string,
   RuntimeVersionError,
-  ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem
+  ChildProcessSpawner.ChildProcessSpawner | CliRuntime | FileSystem.FileSystem
 > =>
   Effect.gen(function* () {
     if (typeof raw === "string") {
@@ -113,7 +104,7 @@ export const resolveRuntimeVersion = ({
       // Per-platform fingerprint (matching EAS) — the hash IS the runtimeVersion
       // the device matches against, so a combined-platform hash would never be
       // delivered. `runFingerprintForPlatform` threads `--platform` + the managed
-      // `--ignore-path` filters (the default `fingerprint` run).
+      // `--ignore-path` filters.
       return yield* fingerprint.pipe(
         Effect.map((result) => result.hash),
         Effect.mapError((cause) => new RuntimeVersionError({ message: cause.message })),

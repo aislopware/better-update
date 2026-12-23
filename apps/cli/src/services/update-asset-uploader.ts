@@ -1,9 +1,12 @@
 import { Context, Effect, Layer } from "effect";
 
+import { wrapUnlessAuthError } from "../lib/auth-errors";
 import { UpdatePublishError } from "../lib/exit-codes";
 import { formatCause } from "../lib/format-error";
 import { ApiClientService } from "./api-client";
 import { PresignedUploadClient } from "./presigned-upload";
+
+import type { AuthRequiredError } from "../lib/exit-codes";
 
 export interface UploadUpdateAssetInput {
   readonly path: string;
@@ -19,7 +22,7 @@ export class UpdateAssetUploader extends Context.Service<
   {
     readonly uploadAssetBinary: (
       input: UploadUpdateAssetInput,
-    ) => Effect.Effect<void, UpdatePublishError>;
+    ) => Effect.Effect<void, AuthRequiredError | UpdatePublishError>;
   }
 >()("cli/UpdateAssetUploader") {}
 
@@ -32,14 +35,7 @@ export const UpdateAssetUploaderLive = Layer.effect(
     return {
       uploadAssetBinary: (asset: UploadUpdateAssetInput) =>
         Effect.gen(function* () {
-          const api = yield* apiService.get.pipe(
-            Effect.mapError(
-              (cause) =>
-                new UpdatePublishError({
-                  message: `Asset upload requires authentication: ${formatCause(cause)}`,
-                }),
-            ),
-          );
+          const api = yield* apiService.get;
 
           yield* presignedUploadClient
             .putToPresignedUrl({
@@ -60,10 +56,12 @@ export const UpdateAssetUploaderLive = Layer.effect(
 
           yield* api.assets.finalize({ params: { hash: asset.hash } }).pipe(
             Effect.mapError(
-              (cause) =>
-                new UpdatePublishError({
-                  message: `Asset finalize failed for ${asset.hash}: ${formatCause(cause)}`,
-                }),
+              wrapUnlessAuthError(
+                (cause) =>
+                  new UpdatePublishError({
+                    message: `Asset finalize failed for ${asset.hash}: ${formatCause(cause)}`,
+                  }),
+              ),
             ),
           );
         }),

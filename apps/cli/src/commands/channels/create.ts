@@ -11,7 +11,9 @@ import { resolveNamedResourceId } from "./helpers";
 export const createCommand = Command.make(
   "create",
   {
-    name: Flag.String("name").pipe(Flag.withDescription("Channel name")),
+    name: Flag.String("name").pipe(
+      Flag.withDescription("Channel name, without surrounding whitespace or control characters"),
+    ),
     branch: Flag.String("branch").pipe(Flag.withDescription("Initial branch name")),
   },
   Effect.fn(function* (args) {

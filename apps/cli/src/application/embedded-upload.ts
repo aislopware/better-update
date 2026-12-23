@@ -4,14 +4,16 @@ import path from "node:path";
 import { fromHex, toBase64Url } from "@better-update/encoding";
 import { FileSystem, Effect } from "effect";
 
+import { wrapUnlessAuthError } from "../lib/auth-errors";
 import { readRuntimeVersionMeta } from "../lib/build-profile";
 import { warnIfEmbeddedPatchUnsupported } from "../lib/embedded-patch-support";
-import { pullEnvVars } from "../lib/env-exporter";
 import { UpdatePublishError } from "../lib/exit-codes";
 import { extractSlug, readExpoConfig } from "../lib/expo-config";
 import { readExpoPublicConfig } from "../lib/expo-export";
+import { runFingerprintForPlatform } from "../lib/fingerprint";
 import { formatCause } from "../lib/format-error";
 import { readGitContext } from "../lib/git-context";
+import { pullSelectedEnv } from "../lib/profile-env";
 import { readProjectId } from "../lib/project-link";
 import { resolveRuntimeVersion } from "../lib/runtime-version";
 import { sha256File, sha256Namespaced } from "../lib/sha256";
@@ -64,7 +66,10 @@ export interface RunEmbeddedUploadOptions {
   readonly embeddedId: string;
   readonly runtimeVersion: string | undefined;
   readonly message: string | undefined;
-  readonly environment: string;
+  /** Explicit --environment; undefined defers to the profile's, then "production". */
+  readonly environment: string | undefined;
+  /** eas.json build profile the native build used; its `env` block applies as in `update publish`. */
+  readonly profileName: string | undefined;
   readonly auto: boolean;
 }
 
@@ -83,6 +88,32 @@ interface PreparedLaunchAsset {
   readonly key: string;
   readonly reused: boolean;
 }
+
+const BUNDLE_HINT =
+  "Pass --bundle <path> pointing at the launch bundle baked into the native build.";
+
+/** Fail before anything is registered when there is no bundle to upload. */
+const requireBundle = (bundlePath: string) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    if (!(yield* fs.exists(bundlePath))) {
+      return yield* new UpdatePublishError({
+        message: `Embedded bundle not found at ${bundlePath}. ${BUNDLE_HINT}`,
+      });
+    }
+    // The server reads a size of 0 as "not uploaded yet", so the last step would
+    // fail without naming the file.
+    const { size } = yield* fs.stat(bundlePath);
+    if (Number(size) === 0) {
+      return yield* new UpdatePublishError({
+        message: `The embedded bundle at ${bundlePath} is empty. ${BUNDLE_HINT}`,
+      });
+    }
+  }).pipe(
+    Effect.catchTag("PlatformError", (cause) =>
+      Effect.fail(new UpdatePublishError({ message: formatCause(cause) })),
+    ),
+  );
 
 /**
  * Hash the embedded launch bundle, register it, and PUT its bytes to
@@ -115,10 +146,12 @@ const prepareEmbeddedLaunchAsset = ({
       })
       .pipe(
         Effect.mapError(
-          (cause) =>
-            new UpdatePublishError({
-              message: `Failed to register embedded launch asset: ${formatCause(cause)}`,
-            }),
+          wrapUnlessAuthError(
+            (cause) =>
+              new UpdatePublishError({
+                message: `Failed to register embedded launch asset: ${formatCause(cause)}`,
+              }),
+          ),
         ),
       );
 
@@ -163,17 +196,9 @@ export const runEmbeddedUpload = (options: RunEmbeddedUploadOptions) =>
     const projectRoot = yield* runtime.cwd;
     const api = yield* apiClient;
     const assetUploader = yield* UpdateAssetUploader;
-    const fs = yield* FileSystem.FileSystem;
 
     const bundlePath = path.resolve(projectRoot, options.bundlePath);
-    const bundleExists = yield* fs
-      .exists(bundlePath)
-      .pipe(Effect.mapError((cause) => new UpdatePublishError({ message: formatCause(cause) })));
-    if (!bundleExists) {
-      return yield* new UpdatePublishError({
-        message: `Embedded bundle not found at ${bundlePath}. Pass --bundle <path> pointing at the launch bundle baked into the native build.`,
-      });
-    }
+    yield* requireBundle(bundlePath);
 
     yield* warnIfEmbeddedPatchUnsupported({
       projectRoot,
@@ -185,13 +210,15 @@ export const runEmbeddedUpload = (options: RunEmbeddedUploadOptions) =>
     // baseline lands in the project every other command reports.
     const projectId = yield* readProjectId;
 
-    const environmentVars = yield* pullEnvVars(api, {
+    const { environment, envVars } = yield* pullSelectedEnv(api, {
+      projectRoot,
       projectId,
       environment: options.environment,
+      profileName: options.profileName,
     });
-    const expoConfig = yield* readExpoConfig(projectRoot, environmentVars);
+    const expoConfig = yield* readExpoConfig(projectRoot, envVars);
     const slug = yield* extractSlug(expoConfig);
-    const expoClientConfig = yield* readExpoPublicConfig({ projectRoot, envVars: environmentVars });
+    const expoClientConfig = yield* readExpoPublicConfig({ projectRoot, envVars });
 
     const runtimeVersionMeta = readRuntimeVersionMeta(expoConfig, options.platform);
     const runtimeVersion =
@@ -200,9 +227,13 @@ export const runEmbeddedUpload = (options: RunEmbeddedUploadOptions) =>
         raw: runtimeVersionMeta.rawRuntimeVersion,
         appVersion: runtimeVersionMeta.appVersion,
         projectRoot,
-        platform: options.platform,
         buildNumber: runtimeVersionMeta.buildNumber,
         sdkVersion: runtimeVersionMeta.sdkVersion,
+        fingerprint: runFingerprintForPlatform({
+          projectRoot,
+          platform: options.platform,
+          envVars,
+        }),
       }));
 
     const gitCtx = yield* readGitContext(projectRoot);
@@ -247,7 +278,7 @@ export const runEmbeddedUpload = (options: RunEmbeddedUploadOptions) =>
           extra: {
             expoClient: expoClientConfig,
             eas: { projectId },
-            environment: options.environment,
+            environment,
           },
           assets: [
             {
@@ -262,10 +293,12 @@ export const runEmbeddedUpload = (options: RunEmbeddedUploadOptions) =>
       })
       .pipe(
         Effect.mapError(
-          (cause) =>
-            new UpdatePublishError({
-              message: `Failed to register embedded update: ${formatCause(cause)}`,
-            }),
+          wrapUnlessAuthError(
+            (cause) =>
+              new UpdatePublishError({
+                message: `Failed to register embedded update: ${formatCause(cause)}`,
+              }),
+          ),
         ),
       );
 
