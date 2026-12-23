@@ -14,6 +14,7 @@ const PROMPTING_COMMAND = ["login", "--api-key"] as const;
 
 describe("global flags: --json / --non-interactive / --interactive / CI", () => {
   let cli: CliSandbox;
+
   beforeAll(() => {
     cli = makeCliSandbox();
   });

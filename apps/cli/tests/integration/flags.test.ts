@@ -4,6 +4,7 @@ import type { CliSandbox } from "./helpers/cli";
 
 describe("flag semantics: negation, repetition, typed values, required flags", () => {
   let cli: CliSandbox;
+
   beforeAll(() => {
     cli = makeCliSandbox();
   });

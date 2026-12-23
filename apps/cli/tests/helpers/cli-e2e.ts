@@ -40,6 +40,15 @@ const BUNDLE_MARKER_FILE = "bundle-marker.js";
  */
 const USER_AUTH_ENV: Readonly<Record<string, string>> = { BETTER_UPDATE_ROBOT: "" };
 
+/**
+ * `spawnSync` blocks the test worker, so vitest's own timeout cannot stop a CLI
+ * that hangs. Below the 120 s test timeout; the slow project sets a longer one.
+ */
+const COMMAND_TIMEOUT_MS = Number(process.env["BETTER_UPDATE_E2E_COMMAND_TIMEOUT_MS"] ?? 110_000);
+
+/** The end of a stream for an error message; null when the CLI never started. */
+const tail = (stream: string | null): string => stream?.slice(-2000) ?? "";
+
 export interface SetupCliE2EOptions {
   /** Use an existing directory as the CLI project root instead of creating a temp dir. */
   readonly projectDir?: string;
@@ -95,11 +104,12 @@ export interface SetupCliE2EOptions {
  * an older one would never apply. Publishes in a flow are stamped at the current
  * wall clock, so a fixed future literal silently goes stale once real time
  * passes it (which is exactly how the rollback/signed-promote e2e tests broke).
- * Derive the value from `Date.now()` instead. Pass `offsetDays` to order several
- * values relative to each other (e.g. a source < its replacement).
+ * Derive the value from `Date.now()` instead. Pass `offsetHours` to order several
+ * values relative to each other (e.g. a source < its replacement); the server
+ * refuses a commitTime more than 24 hours ahead of its clock.
  */
-export const futureCommitTime = (offsetDays = 1): string =>
-  new Date(Date.now() + offsetDays * 24 * 60 * 60 * 1000).toISOString();
+export const futureCommitTime = (offsetHours = 1): string =>
+  new Date(Date.now() + offsetHours * 60 * 60 * 1000).toISOString();
 
 const defaultAppJsonTemplate = {
   expo: {
@@ -466,13 +476,24 @@ export const setupCliE2E = (testId: string, options: SetupCliE2EOptions): CliE2E
         ...extraEnv,
       },
       encoding: "utf8",
+      // A native build streams its whole log to stdout, far past the 1 MiB default.
+      maxBuffer: 64 * 1024 * 1024,
+      timeout: COMMAND_TIMEOUT_MS,
+      killSignal: "SIGKILL",
     });
+    // Killed or never started: that is no exit code of the CLI's own.
+    if (result.status === null) {
+      const shownArgs = args.filter((_, index) => !args[index - 1]?.includes("password"));
+      throw new Error(
+        [
+          `better-update ${shownArgs.join(" ")}: ${result.error?.message ?? `killed by ${String(result.signal)}`}`,
+          `stdout: ${tail(result.stdout)}`,
+          `stderr: ${tail(result.stderr)}`,
+        ].join("\n"),
+      );
+    }
 
-    return {
-      stdout: result.stdout,
-      stderr: result.stderr,
-      exitCode: result.status ?? 1,
-    };
+    return { stdout: result.stdout, stderr: result.stderr, exitCode: result.status };
   };
 
   const runCli = (...args: readonly string[]): CliCommandResult => runCliWithEnv({}, ...args);
@@ -605,14 +626,10 @@ export const setupCliE2E = (testId: string, options: SetupCliE2EOptions): CliE2E
         state.originalAppJson = readFileSync(appJsonPath, "utf8");
       }
       // Fixture dirs live outside the workspace glob so a root `bun install`
-      // does not touch them. Install per-fixture deps on demand so `expo
-      // export` can resolve react-native + the bundler config.
-      if (!existsSync(path.join(state.projectDir, "node_modules"))) {
-        execSync("bun install --frozen-lockfile", {
-          cwd: state.projectDir,
-          stdio: "pipe",
-        });
-      }
+      // does not touch them. Always install what the fixture's lock says, so
+      // `expo export` resolves its deps and a bumped lock is never tested
+      // against an old install.
+      execSync("bun install --frozen-lockfile", { cwd: state.projectDir, stdio: "pipe" });
     } else {
       state.projectDir = mkdtempSync(path.join(os.tmpdir(), "better-update-cli-project-"));
     }
@@ -627,21 +644,6 @@ export const setupCliE2E = (testId: string, options: SetupCliE2EOptions): CliE2E
     });
     expect(signUpResponse.status).toBe(200);
     state.cookies = parseCookies(signUpResponse);
-
-    // better-auth's `bearer` plugin returns the raw session token here; the
-    // server accepts it as `Authorization: Bearer <token>` and resolves a real
-    // user session (auth/middleware `resolveFromBearer`). Persist it the way
-    // `better-update login` does so `cliAuth: "user"` / `userAuthEnv` calls run
-    // as this org's owner. Written before `set-active`, but the token addresses
-    // the session ROW — the active organization set below applies to it too.
-    const sessionToken = signUpResponse.headers.get("set-auth-token");
-    expect(sessionToken).toStrictEqual(expect.any(String));
-    const authDir = path.join(state.homeDir, ".better-update");
-    mkdirSync(authDir, { recursive: true });
-    writeFileSync(
-      path.join(authDir, "auth.json"),
-      `${JSON.stringify({ token: sessionToken }, null, 2)}\n`,
-    );
 
     const createOrgResponse = await post(
       "/api/auth/organization/create",
@@ -660,6 +662,28 @@ export const setupCliE2E = (testId: string, options: SetupCliE2EOptions): CliE2E
     );
     expect(setActiveResponse.status).toBe(200);
     state.cookies = parseCookies(setActiveResponse) || state.cookies;
+
+    // The handoff of `better-update login`: the server takes no browser session
+    // as a bearer token. After `set-active`, because the CLI login starts in the
+    // organization the browser has open. Lets `cliAuth: "user"` / `userAuthEnv`
+    // calls run as this org's owner.
+    const handoffResponse = await get("/api/auth/one-time-token/generate", {
+      cookie: state.cookies,
+    });
+    expect(handoffResponse.status).toBe(200);
+    const handoffBody = await handoffResponse.json();
+    const verifyResponse = await post("/api/auth/one-time-token/verify", {
+      token: handoffBody.token,
+    });
+    expect(verifyResponse.status).toBe(200);
+    const sessionToken = verifyResponse.headers.get("set-auth-token");
+    expect(sessionToken).toStrictEqual(expect.any(String));
+    const authDir = path.join(state.homeDir, ".better-update");
+    mkdirSync(authDir, { recursive: true });
+    writeFileSync(
+      path.join(authDir, "auth.json"),
+      `${JSON.stringify({ token: sessionToken }, null, 2)}\n`,
+    );
 
     const createProjectResponse = await post(
       "/api/projects",

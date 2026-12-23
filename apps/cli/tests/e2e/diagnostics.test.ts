@@ -199,18 +199,19 @@ describe("diagnostics: whoami / doctor / logout / projects list / audit-logs lis
     expect(items.some((entry) => entry["Action"] === "project.create")).toBe(true);
   });
 
-  // logout clears only the on-disk AuthStore token, but runCli re-injects
-  // BETTER_UPDATE_TOKEN on EVERY invocation — so logout has no cross-test effect.
-  // Run it LAST anyway to avoid any confusion.
+  // MUST stay last: it ends the owner's login, which `userAuthEnv` runs on.
+  // `runCli` is not affected, because the robot token comes from the environment.
   it("logout (human) clears the token", () => {
+    expect(cli.runCliWithEnv(cli.userAuthEnv, "whoami").exitCode).toBe(0);
     const result = cli.runCli("logout");
     expect(result.exitCode).toBe(0);
+    expect(cli.runCliWithEnv(cli.userAuthEnv, "whoami").exitCode).toBe(3);
     expect(result.stdout).toContain("Logged out. Auth token removed.");
     // No --all flag → the Apple session line is NOT printed.
     expect(result.stdout).not.toContain("Cleared Apple Developer session.");
   });
 
-  it("logout --json emits the logout envelope", () => {
+  it("logout --json emits the logout envelope, also when already logged out", () => {
     const result = cli.runCli("--json", "logout");
     expect(result.exitCode).toBe(0);
     const envelope = parseEnvelope(result.stdout);

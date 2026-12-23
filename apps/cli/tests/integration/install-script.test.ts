@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -16,7 +17,7 @@ import path from "node:path";
 // with PATH limited to the tools each case allows.
 const INSTALL_SH = path.resolve(import.meta.dirname, "../../../../install.sh");
 
-// uname is stubbed to Darwin/arm64, so the asset name is fixed on every host.
+// uname is stubbed to Darwin/arm64 by default, so the asset name does not depend on the host.
 const ASSET = "better-update-darwin-arm64";
 const BINARY = "#!/bin/sh\necho better-update 1.2.3\n";
 
@@ -26,6 +27,7 @@ const BASE_TOOLS = [
   "mktemp",
   "rm",
   "grep",
+  "head",
   "cut",
   "sed",
   "awk",
@@ -43,23 +45,35 @@ const which = (tool: string) => {
 
 const sha256 = (content: string) => createHash("sha256").update(content).digest("hex");
 
+// Serves a URL from the fixture named by its last path segment. With -w it answers the
+// "latest release" probe: the URL curl ended up at after redirects.
 const CURL_STUB = `#!/bin/sh
 out=""
 url=""
+write=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    -o | -w | -H) [ "$1" = -o ] && out="$2"; shift 2 ;;
+    -o) out="$2"; shift 2 ;;
+    -w) write="$2"; shift 2 ;;
+    -H) shift 2 ;;
     -*) shift ;;
     *) url="$1"; shift ;;
   esac
 done
-file="$FIXTURES/\${url##*/}"
+echo "$url" >> "$REQUESTS"
+if [ -n "$write" ]; then
+  [ -n "\${EFFECTIVE_URL:-}" ] || exit 22
+  printf '%s' "$EFFECTIVE_URL"
+  exit 0
+fi
+path="\${url%%\\?*}"
+file="$FIXTURES/\${path##*/}"
 [ -f "$file" ] || exit 22
-cat "$file" > "$out"
+if [ -n "$out" ]; then cat "$file" > "$out"; else cat "$file"; fi
 `;
 
 const UNAME_STUB = `#!/bin/sh
-case "$1" in -m) echo arm64 ;; *) echo Darwin ;; esac
+case "$1" in -m) echo arm64 ;; *) echo "\${UNAME_S:-Darwin}" ;; esac
 `;
 
 interface Case {
@@ -67,7 +81,12 @@ interface Case {
   readonly sums: string | undefined;
   /** Which SHA-256 tools are on PATH. */
   readonly shaTools: readonly string[];
-  readonly env?: Readonly<Record<string, string>>;
+  /** An undefined value removes a default. */
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  /** Extra commands on PATH: name to script. */
+  readonly stubs?: Readonly<Record<string, string>>;
+  /** Extra files the curl stub serves: name to content. */
+  readonly files?: Readonly<Record<string, string>>;
 }
 
 const runInstall = (options: Case) => {
@@ -75,6 +94,7 @@ const runInstall = (options: Case) => {
   const bin = path.join(root, "bin");
   const fixtures = path.join(root, "fixtures");
   const installDir = path.join(root, "install");
+  const requests = path.join(root, "requests");
   mkdirSync(bin);
   mkdirSync(fixtures);
   const tools = [...BASE_TOOLS, ...options.shaTools];
@@ -84,13 +104,18 @@ const runInstall = (options: Case) => {
       symlinkSync(found, path.join(bin, tool));
     }
   }
-  writeFileSync(path.join(bin, "curl"), CURL_STUB);
-  writeFileSync(path.join(bin, "uname"), UNAME_STUB);
-  chmodSync(path.join(bin, "curl"), 0o755);
-  chmodSync(path.join(bin, "uname"), 0o755);
-  writeFileSync(path.join(fixtures, ASSET), BINARY);
-  if (options.sums !== undefined) {
-    writeFileSync(path.join(fixtures, "SHA256SUMS"), options.sums);
+  const stubs = { curl: CURL_STUB, uname: UNAME_STUB, ...options.stubs };
+  for (const [name, script] of Object.entries(stubs)) {
+    writeFileSync(path.join(bin, name), script);
+    chmodSync(path.join(bin, name), 0o755);
+  }
+  const files = {
+    [ASSET]: BINARY,
+    ...(options.sums === undefined ? {} : { SHA256SUMS: options.sums }),
+    ...options.files,
+  };
+  for (const [name, content] of Object.entries(files)) {
+    writeFileSync(path.join(fixtures, name), content);
   }
   const result = spawnSync(path.join(bin, "sh"), [INSTALL_SH], {
     encoding: "utf8",
@@ -98,6 +123,7 @@ const runInstall = (options: Case) => {
       PATH: bin,
       HOME: root,
       FIXTURES: fixtures,
+      REQUESTS: requests,
       BETTER_UPDATE_VERSION: "1.2.3",
       BETTER_UPDATE_REPO: "example/tool",
       BETTER_UPDATE_INSTALL_DIR: installDir,
@@ -105,8 +131,9 @@ const runInstall = (options: Case) => {
     },
   });
   const installed = existsSync(path.join(installDir, "better-update"));
+  const requested = existsSync(requests) ? readFileSync(requests, "utf8").trim().split("\n") : [];
   rmSync(root, { recursive: true, force: true });
-  return { status: result.status, stderr: result.stderr, installed };
+  return { status: result.status, stderr: result.stderr, installed, requested };
 };
 
 const validSums = `${sha256(BINARY)}  ${ASSET}\n${sha256("other")}  better-update-linux-x64\n`;
@@ -178,5 +205,93 @@ describe("install.sh checksum verification", () => {
     });
     expect(result).toMatchObject({ status: 0, installed: true });
     expect(result.stderr).toContain("without verifying");
+  });
+});
+
+const RELEASES = "https://github.com/example/tool/releases";
+const CLI_1_2_3 = `${RELEASES}/download/@better-update/cli@1.2.3`;
+
+describe("install.sh version lookup", () => {
+  const lookup = (options: Pick<Case, "env" | "files">) =>
+    runInstall({
+      ...options,
+      sums: validSums,
+      shaTools: SHA_TOOLS,
+      env: { BETTER_UPDATE_VERSION: undefined, ...options.env },
+    });
+
+  it("reads the version from the percent-encoded /releases/latest redirect", () => {
+    const result = lookup({
+      env: { EFFECTIVE_URL: `${RELEASES}/tag/%40better-update%2Fcli%401.2.3` },
+    });
+    expect(result).toMatchObject({ status: 0, installed: true });
+    expect(result.requested).toStrictEqual([
+      `${RELEASES}/latest`,
+      `${CLI_1_2_3}/${ASSET}`,
+      `${CLI_1_2_3}/SHA256SUMS`,
+    ]);
+  });
+
+  it("takes the first CLI tag from the API when the latest release is another package", () => {
+    const releases = [
+      { tag_name: "@better-update/server@9.9.9" },
+      { tag_name: "@better-update/cli@1.2.3" },
+      { tag_name: "@better-update/cli@1.2.2" },
+    ];
+    const result = lookup({
+      env: { EFFECTIVE_URL: `${RELEASES}/tag/%40better-update%2Fserver%409.9.9` },
+      files: { releases: JSON.stringify(releases) },
+    });
+    expect(result).toMatchObject({ status: 0, installed: true });
+    expect(result.requested).toContain(`${CLI_1_2_3}/${ASSET}`);
+  });
+
+  it("stops when no source names a CLI release", () => {
+    const result = lookup({
+      files: { releases: JSON.stringify([{ tag_name: "@better-update/server@9.9.9" }]) },
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.installed).toBe(false);
+    expect(result.stderr).toContain("could not determine the latest release of example/tool");
+  });
+});
+
+describe("install.sh on Linux", () => {
+  // Stands in for `ls /lib/ld-musl-*`: whether the host has the musl loader.
+  const muslLoader = (present: boolean) => `#!/bin/sh\nexit ${present ? 0 : 2}\n`;
+  const ldd = (output: string, status: number) =>
+    `#!/bin/sh\ncat >&2 <<'EOF'\n${output}\nEOF\nexit ${status}\n`;
+
+  it.each([
+    {
+      host: "glibc with the musl package installed",
+      stubs: { ls: muslLoader(true), ldd: ldd("ldd (Debian GLIBC 2.41-12) 2.41", 0) },
+      asset: "better-update-linux-arm64",
+    },
+    {
+      host: "musl",
+      stubs: { ls: muslLoader(true), ldd: ldd("musl libc (aarch64)\nVersion 1.2.5", 1) },
+      asset: "better-update-linux-arm64-musl",
+    },
+    {
+      host: "musl without ldd",
+      stubs: { ls: muslLoader(true) },
+      asset: "better-update-linux-arm64-musl",
+    },
+    {
+      host: "glibc without ldd",
+      stubs: { ls: muslLoader(false) },
+      asset: "better-update-linux-arm64",
+    },
+  ])("downloads $asset on $host", ({ stubs, asset }) => {
+    const result = runInstall({
+      sums: `${sha256(BINARY)}  ${asset}\n`,
+      shaTools: SHA_TOOLS,
+      env: { UNAME_S: "Linux" },
+      stubs,
+      files: { [asset]: BINARY },
+    });
+    expect(result).toMatchObject({ status: 0, installed: true });
+    expect(result.requested).toContain(`${CLI_1_2_3}/${asset}`);
   });
 });

@@ -57,6 +57,10 @@ const parseEnvelope = (stdout: string, command: string): Envelope => {
   return envelope;
 };
 
+/** The share of devices that the first mapping entry sends to the rollout branch. */
+const rolloutShare = (branchMappingJson: string): number =>
+  JSON.parse(branchMappingJson).data[0].branchMappingLogic.operand;
+
 // Create a channel in --json mode and return its server id (the `ID` label key —
 // `create` uses printKeyValue so the JSON data is keyed by the human labels).
 const createChannelJson = (name: string, branch: string): string => {
@@ -203,12 +207,14 @@ describe("channels lifecycle: create/list/view/update/pause/resume/rollout/delet
     const envelope = parseEnvelope(result.stdout, "channels.update");
     expect(envelope.data.id).toBe(channelId);
     expect(envelope.data.name).toBe("edge");
+    expect(envelope.data.branchName).toBe("release");
 
     // Relink back to "main" so the rollout test below can target "release" — a
     // rollout to the channel's CURRENT branch 409s ("Cannot rollout to the
     // current branch").
     const relink = cli.runCli("--json", "channels", "update", channelId, "--branch", "main");
     expect(relink.exitCode).toBe(0);
+    expect(parseEnvelope(relink.stdout, "channels.update").data.branchName).toBe("main");
   });
 
   it("channels update unknown branch fails exit 2", () => {
@@ -232,8 +238,9 @@ describe("channels lifecycle: create/list/view/update/pause/resume/rollout/delet
     expect(result.exitCode).toBe(0);
     const envelope = parseEnvelope(result.stdout, "channels.rollout.create");
     expect(envelope.data.id).toBe(channelId);
-    expect(envelope.data.branchMappingJson).toStrictEqual(expect.any(String));
-    expect(envelope.data.branchMappingJson).not.toBeNull();
+    expect(envelope.data.branchName).toBe("main");
+    expect(envelope.data.rolloutTargetBranchName).toBe("release");
+    expect(rolloutShare(envelope.data.branchMappingJson)).toBe(0.25);
   });
 
   it("rollout create human prints percentage message", () => {
@@ -284,14 +291,15 @@ describe("channels lifecycle: create/list/view/update/pause/resume/rollout/delet
     expect(result.exitCode).toBe(0);
     const envelope = parseEnvelope(result.stdout, "channels.rollout.update");
     expect(envelope.data.id).toBe(channelId);
-    expect(envelope.data.branchMappingJson).toStrictEqual(expect.any(String));
-    expect(envelope.data.branchMappingJson).not.toBeNull();
+    expect(envelope.data.rolloutTargetBranchName).toBe("release");
+    expect(rolloutShare(envelope.data.branchMappingJson)).toBe(0.6);
   });
 
   it("rollout complete promotes the new branch (--json)", () => {
     const result = cli.runCli("--json", "channels", "rollout", "complete", channelId);
     expect(result.exitCode).toBe(0);
     const envelope = parseEnvelope(result.stdout, "channels.rollout.complete");
+    expect(envelope.data.branchName).toBe("release");
     expect(envelope.data.branchMappingJson).toBeNull();
 
     const human = cli.runCli("channels", "rollout", "complete", canaryId);
@@ -324,6 +332,12 @@ describe("channels lifecycle: create/list/view/update/pause/resume/rollout/delet
     const result = cli.runCli("channels", "rollout", "revert", canaryId);
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain('Reverted rollout on channel "canary".');
+
+    const view = cli.runCli("--json", "channels", "view", canaryId);
+    expect(view.exitCode).toBe(0);
+    const { data } = parseEnvelope(view.stdout, "channels.view");
+    expect(data.branchName).toBe("release");
+    expect(data.branchMappingJson).toBeNull();
   });
 
   it("channels delete removes the channel (--json)", () => {

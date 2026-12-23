@@ -13,8 +13,10 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { buildExpoSignatureHeader } from "@better-update/expo-codesign";
+import { escapeRegExp } from "es-toolkit";
 import forge from "node-forge";
 
+import { sha256Namespaced } from "../../src/lib/sha256";
 import { futureCommitTime, setupCliE2E } from "../helpers/cli-e2e";
 
 // Produce a REAL verifiable RSA code-signing certificate + a signature over the
@@ -103,7 +105,6 @@ const cli = setupCliE2E("e2e-cli-commands", {
   orgSlug: "cli-e2e-commands-org",
 });
 
-const escapeRegExp = (value: string) => value.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
 const sqlString = (value: string) => `'${value.replaceAll("'", "''")}'`;
 
 const getNodeErrorCode = (error: unknown): string | undefined => {
@@ -175,8 +176,13 @@ interface PromotableUpdate {
   readonly id: string;
   readonly groupId: string;
   readonly assetHash: string;
+  readonly assetChecksum: string;
   readonly launchAssetKey: string;
 }
+
+// A signed manifest's launch URL names the update by the manifest's own id.
+const bundleUrl = (updateId: string, assetHash: string) =>
+  `${cli.getBaseUrl()}/manifest/${cli.getProjectId()}/bundle/${updateId}/${assetHash}`;
 
 const createPromotableUpdate = async (options?: {
   readonly signed?: {
@@ -187,11 +193,16 @@ const createPromotableUpdate = async (options?: {
   };
 }): Promise<PromotableUpdate> => {
   const assetBody = Buffer.from("console.log('cli promote source');\n");
-  const assetHash = createHash("sha256").update(assetBody).digest("base64url");
+  const contentType = "application/javascript";
+  const assetHash = sha256Namespaced(
+    contentType,
+    createHash("sha256").update(assetBody).digest("hex"),
+  );
+  const assetChecksum = createHash("sha256").update(assetBody).digest("base64url");
   const launchAssetKey = "bundles/ios-launch.js";
   const registerResponse = await cli.postAuthorized("/api/assets/upload", {
     projectId: cli.getProjectId(),
-    assets: [{ hash: assetHash, contentType: "application/javascript", fileExt: "js" }],
+    assets: [{ hash: assetHash, contentType, fileExt: "js", contentChecksum: assetChecksum }],
   });
   expect(registerResponse.status).toBe(201);
 
@@ -231,7 +242,11 @@ const createPromotableUpdate = async (options?: {
           id: options.signed.manifestId,
           createdAt: options.signed.createdAt,
           runtimeVersion: "1.0.0",
-          launchAsset: { key: launchAssetKey, hash: assetHash },
+          launchAsset: {
+            key: launchAssetKey,
+            hash: assetChecksum,
+            url: bundleUrl(options.signed.manifestId, assetHash),
+          },
           assets: [],
         });
 
@@ -248,7 +263,14 @@ const createPromotableUpdate = async (options?: {
     message: options?.signed ? "CLI signed promotable update" : "CLI promotable update",
     groupId: randomUUID(),
     metadata: {},
-    assets: [{ hash: assetHash, key: launchAssetKey, isLaunch: true }],
+    assets: [
+      {
+        hash: assetHash,
+        key: launchAssetKey,
+        isLaunch: true,
+        contentChecksum: assetChecksum,
+      },
+    ],
     ...(manifestBody && signed
       ? {
           manifestBody,
@@ -268,9 +290,12 @@ const createPromotableUpdate = async (options?: {
     id: update.id,
     groupId: update.groupId,
     assetHash,
+    assetChecksum,
     launchAssetKey,
   };
 };
+
+const NO_IOS_UPDATES = 'branch "main" has no ios updates';
 
 const cliState = {
   rollbackGroupId: "",
@@ -338,8 +363,8 @@ describe("cLI command journey", () => {
     expect(pullResult.exitCode).toBe(0);
     expect(pullResult.stdout).toContain("Wrote 2 env vars to");
     const pulledDotenv = readFileSync(path.join(cli.getProjectDir(), ".env.local"), "utf8");
-    expect(pulledDotenv).toContain('EXPO_PUBLIC_API_URL="https://preview.example.com"');
-    expect(pulledDotenv).toContain('FEATURE_FLAG="true"');
+    expect(pulledDotenv).toContain("EXPO_PUBLIC_API_URL='https://preview.example.com'");
+    expect(pulledDotenv).toContain("FEATURE_FLAG='true'");
 
     const exportResult = cli.runCli("env", "export", "--environment", "preview");
     expect(exportResult.exitCode).toBe(0);
@@ -441,7 +466,8 @@ describe("cLI command journey", () => {
     );
 
     expect(rollbackResult.exitCode).toBe(0);
-    expect(rollbackResult.stderr).toBe("");
+    // Nothing is published on the branch yet, so the rollback says it reaches no device.
+    expect(rollbackResult.stderr).toContain(NO_IOS_UPDATES);
     expect(rollbackResult.stdout).toContain("Created rollback group");
     expect(rollbackResult.stdout).toContain('on branch "main"');
     expect(rollbackResult.stdout).toContain(commitTime);
@@ -454,13 +480,9 @@ describe("cLI command journey", () => {
     expect(listResult.stdout).toContain("ios");
     expect(listResult.stdout).toContain("1.0.0");
     expect(listResult.stdout).toContain("yes");
-    const rollbackMatch =
-      /^(?<updateId>[^\s]+)\s+(?<groupId>[^\s]+)\s+main\s+ios\s+1\.0\.0\s+100%\s+yes\s+.+$/m.exec(
-        listResult.stdout,
-      );
-    expect(rollbackMatch).toBeDefined();
-    cliState.rollbackUpdateId = rollbackMatch?.[1] ?? "";
-    cliState.rollbackGroupId = rollbackMatch?.[2] ?? "";
+    expect(listResult.stdout).toMatch(
+      /^[^\s]+\s+[^\s]+\s+main\s+ios\s+1\.0\.0\s+100%\s+yes\s+.+$/m,
+    );
   });
 
   it("creates a signed rollback update from the CLI using pre-signed files", async () => {
@@ -500,7 +522,7 @@ describe("cLI command journey", () => {
     );
 
     expect(rollbackResult.exitCode).toBe(0);
-    expect(rollbackResult.stderr).toBe("");
+    expect(rollbackResult.stderr).toContain(NO_IOS_UPDATES);
     expect(rollbackResult.stdout).toContain("Created rollback group");
     expect(rollbackResult.stdout).toContain(signedCommitTime);
 
@@ -508,6 +530,8 @@ describe("cLI command journey", () => {
     expect(updatesResponse.status).toBe(200);
     const updatesBody = (await updatesResponse.json()) as {
       items: {
+        id: string;
+        groupId: string;
         message: string;
         signature: string | null;
         certificateChain: string | null;
@@ -527,6 +551,11 @@ describe("cLI command journey", () => {
         }),
       ]),
     );
+
+    // Newer than the rollback before it, so the one whose rollout can change.
+    const signedRollback = updatesBody.items.find((item) => item.message === signedMessage)!;
+    cliState.rollbackUpdateId = signedRollback.id;
+    cliState.rollbackGroupId = signedRollback.groupId;
   });
 
   it("uploads and deletes a distribution certificate", () => {
@@ -774,14 +803,12 @@ describe("cLI command journey", () => {
     const promotedList = cli.runCli("update", "list", "--branch", targetName);
     expect(promotedList.exitCode).toBe(0);
     expect(promotedList.stderr).toBe("");
-    const promotedMatch = new RegExp(
+    const promotedPattern = new RegExp(
       `^([^\\s]+)\\s+([^\\s]+)\\s+${escapeRegExp(targetName)}\\s+ios\\s+1\\.0\\.0\\s+100%\\s+no\\s+.+$`,
       "m",
-    ).exec(promotedList.stdout);
-    expect(promotedMatch).toBeDefined();
-
-    const promotedGroupId = promotedMatch?.[2] ?? "";
-    expect(promotedGroupId).not.toBe("");
+    );
+    expect(promotedList.stdout).toMatch(promotedPattern);
+    const promotedGroupId = promotedPattern.exec(promotedList.stdout)![2]!;
 
     const deleteResult = cli.runCli("update", "delete", promotedGroupId);
     expect(deleteResult.exitCode).toBe(0);
@@ -807,7 +834,7 @@ describe("cLI command journey", () => {
 
     const promotableUpdate = await createPromotableUpdate({
       signed: {
-        manifestId: "cli-signed-source-manifest",
+        manifestId: randomUUID(),
         createdAt: sourceCreatedAt,
         signature: 'sig="source-signature", keyid="main", alg="rsa-v1_5_sha256"',
         certificateChain: "-----BEGIN CERTIFICATE-----\nSOURCE\n-----END CERTIFICATE-----",
@@ -820,13 +847,15 @@ describe("cLI command journey", () => {
     );
     const signaturePath = path.join(cli.getProjectDir(), `signed-promote-${Date.now()}.sig`);
     const certificateChainPath = path.join(cli.getProjectDir(), `signed-promote-${Date.now()}.pem`);
+    const replacementId = randomUUID();
     const replacementManifestBody = JSON.stringify({
-      id: "cli-signed-promoted-manifest",
+      id: replacementId,
       createdAt: replacementCreatedAt,
       runtimeVersion: "1.0.0",
       launchAsset: {
         key: promotableUpdate.launchAssetKey,
-        hash: promotableUpdate.assetHash,
+        hash: promotableUpdate.assetChecksum,
+        url: bundleUrl(replacementId, promotableUpdate.assetHash),
       },
       assets: [],
     });
@@ -857,7 +886,7 @@ describe("cLI command journey", () => {
     expect(promoteResult.stderr).toBe("");
 
     const promotedUpdateId = /as update (?<updateId>[^\s.]+)\./.exec(promoteResult.stdout)?.[1];
-    expect(promotedUpdateId).toBeDefined();
+    expect(promotedUpdateId).toBe(replacementId);
 
     const updatesResponse = await cli.getAuthorized(`/api/updates?projectId=${cli.getProjectId()}`);
     expect(updatesResponse.status).toBe(200);

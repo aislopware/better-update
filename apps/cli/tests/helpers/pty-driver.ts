@@ -56,6 +56,21 @@ const ensureSpawnHelperExecutable = (): void => {
   }
 };
 
+/**
+ * What an interactive test of the CLI overrides in the shell's own environment:
+ * no network, no stored login or CI robot, and no `CI`, which turns prompts off.
+ * A test with a local server sets its own `BETTER_UPDATE_URL`.
+ */
+export const ptyCliEnv = (homeDir: string): NodeJS.ProcessEnv => ({
+  HOME: homeDir,
+  FORCE_COLOR: "0",
+  NO_COLOR: "1",
+  CI: "",
+  BETTER_UPDATE_ROBOT: "",
+  BETTER_UPDATE_DISABLE_UPDATE_NOTIFIER: "1",
+  BETTER_UPDATE_URL: "http://127.0.0.1:9",
+});
+
 export const spawnPty = (
   command: string,
   args: readonly string[],

@@ -4,6 +4,7 @@ import type { CliSandbox } from "./helpers/cli";
 
 describe("entrypoint: completions, maintenance path, streams", () => {
   let cli: CliSandbox;
+
   beforeAll(() => {
     cli = makeCliSandbox();
   });
@@ -16,6 +17,7 @@ describe("entrypoint: completions, maintenance path, streams", () => {
     ["bash", "better-update"],
     ["zsh", "#compdef better-update"],
     ["fish", "better-update"],
+    ["powershell", "better-update"],
   ])("autocomplete %s prints a completion script on stdout", async (shell, marker) => {
     const result = await cli.run(["autocomplete", shell]);
     expect(result.exitCode).toBe(0);
@@ -29,6 +31,14 @@ describe("entrypoint: completions, maintenance path, streams", () => {
     const viaBuiltIn = await cli.run(["--completions", "zsh"]);
     expect(viaBuiltIn.exitCode).toBe(0);
     expect(viaCommand.stdout).toBe(viaBuiltIn.stdout);
+  });
+
+  it("the completion script offers the CLI's own global flags and only the built-ins it enables", async () => {
+    const { stdout } = await cli.run(["autocomplete", "bash"]);
+    for (const flag of ["--json", "--non-interactive", "--help", "--log-level"]) {
+      expect(stdout).toContain(flag);
+    }
+    expect(stdout).not.toContain("--wizard");
   });
 
   it("`--json autocomplete <shell>` wraps the script in the envelope instead of printing it raw", async () => {

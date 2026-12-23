@@ -61,7 +61,6 @@ interface GenerateData {
 interface CompareSide {
   readonly label: string;
   readonly hash: string;
-  readonly hasSources: boolean;
 }
 
 interface CompareData {
@@ -147,6 +146,9 @@ describe("fingerprint generate + compare e2e", () => {
       expect(data.hash.length).toBeGreaterThan(0);
       expect(Array.isArray(data.sources)).toBe(true);
       expect(data.sources.length).toBeGreaterThan(0);
+      // The sources name what was hashed; the hashed config itself stays out of CI logs.
+      expect(result.stdout).not.toContain('"contents":');
+      expect(result.stdout).not.toContain("com.example.fingerprintcli");
     },
     FINGERPRINT_TIMEOUT,
   );
@@ -190,8 +192,6 @@ describe("fingerprint generate + compare e2e", () => {
       expect(data.side1.hash).toBe(localHash);
       expect(data.side1.label).toBe("provided hash");
       expect(data.side2.label).toBe("local project");
-      // The provided hash carries no sources, so this is the hash-level branch.
-      expect(data.side1.hasSources).toBe(false);
     },
     FINGERPRINT_TIMEOUT,
   );
@@ -210,7 +210,24 @@ describe("fingerprint generate + compare e2e", () => {
       expect(envelope.error.tag).toBe("FingerprintMismatchError");
       expect(envelope.error.code).toBe(1);
       expect(envelope.error.message).toContain("Fingerprint mismatch.");
-      expect(envelope.error.message).toContain("Source-level diff unavailable");
+      expect(envelope.error.message).toContain("Only the hashes are recorded");
+    },
+    FINGERPRINT_TIMEOUT,
+  );
+
+  it(
+    "compare one build id vs local — hashed for the build's platform (exit 0)",
+    async () => {
+      const generated = cli.runCli("--json", "fingerprint", "generate", "--platform", "android");
+      const { hash } = parseSuccess(generated.stdout, "fingerprint.generate") as GenerateData;
+      await cli.seedSql(
+        `INSERT INTO "builds" ("id","project_id","platform","profile","distribution","runtime_version","app_version","build_number","bundle_id","git_ref","git_commit","message","metadata_json","fingerprint_hash","created_at") VALUES ('fp-build-local','${cli.getProjectId()}','android','production','direct','1.0.0','1.0.0','1','com.example.fingerprintcli','main','ccccccc','seed local','{}','${hash}','2024-04-01T00:00:00Z')`,
+      );
+      const result = cli.runCli("--json", "fingerprint", "compare", "--build-id", "fp-build-local");
+      expect(result.exitCode).toBe(0);
+      const data = parseSuccess(result.stdout, "fingerprint.compare") as CompareData;
+      expect(data.matched).toBe(true);
+      expect(data.side2.label).toBe("local project (android)");
     },
     FINGERPRINT_TIMEOUT,
   );
@@ -229,9 +246,6 @@ describe("fingerprint generate + compare e2e", () => {
     expect(data.side1.hash).toBe("fp_hash_aaaa");
     expect(data.side2.hash).toBe("fp_hash_aaaa");
     expect(data.side1.label).toBe("build fp-build-a");
-    // Neither server side exposes sources -> pure hash-level matched, no `diff`.
-    expect(data.side1.hasSources).toBe(false);
-    expect(data.side2.hasSources).toBe(false);
   });
 
   it("compare two server build ids with DIFFERING hashes — mismatch (exit 1)", () => {
@@ -249,7 +263,7 @@ describe("fingerprint generate + compare e2e", () => {
     expect(envelope.error.message).toContain("Fingerprint mismatch.");
     expect(envelope.error.message).toContain("build fp-build-a: fp_hash_aaaa");
     expect(envelope.error.message).toContain("build fp-build-b: fp_hash_bbbb");
-    expect(envelope.error.message).toContain("Source-level diff unavailable");
+    expect(envelope.error.message).toContain("Only the hashes are recorded");
   });
 
   it("compare against a build with NO recorded fingerprint hash — FingerprintError (exit 2)", () => {

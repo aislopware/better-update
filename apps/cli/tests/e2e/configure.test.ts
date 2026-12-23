@@ -96,11 +96,25 @@ describe("update configure: writes the expo-updates surface incl. enableBsdiffPa
     // the server's whole A-IM: bsdiff content negotiation is inert.
     expect(updates!.enableBsdiffPatchSupport).toBe(true);
 
-    // The string runtimeVersion is replaced by a policy object.
-    expect(readExpo()["runtimeVersion"]).toStrictEqual({ policy: "appVersion" });
+    // The pinned runtimeVersion stays: no --runtime-policy was passed.
+    expect(readExpo()["runtimeVersion"]).toBe("1.0.0");
   });
 
   it("--no-enable-bsdiff flips the toggle off while preserving other fields", () => {
+    // None of these is a default, so a reset to the defaults would show.
+    const seeded = cli.runCli(
+      "update",
+      "configure",
+      "--force",
+      "--check-automatically",
+      "WIFI_ONLY",
+      "--fallback-timeout",
+      "5000",
+      "--runtime-policy",
+      "fingerprint",
+    );
+    expect(seeded.exitCode).toBe(0);
+
     const result = cli.runCli("update", "configure", "--force", "--no-enable-bsdiff");
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain("Wired expo-updates plugin");
@@ -110,8 +124,10 @@ describe("update configure: writes the expo-updates surface incl. enableBsdiffPa
     // Only the bsdiff toggle changed; the rest of the surface is preserved
     // (explicit flag ?? existing value ?? default — not clobbered to defaults).
     expect(updates!.enableBsdiffPatchSupport).toBe(false);
-    expect(updates!.checkAutomatically).toBe("ON_LOAD");
+    expect(updates!.checkAutomatically).toBe("WIFI_ONLY");
+    expect(updates!.fallbackToCacheTimeout).toBe(5000);
     expect(updates!.url).toBe(`${cli.getBaseUrl()}/manifest/${cli.getProjectId()}`);
     expect(updates!.useEmbeddedUpdate).toBe(true);
+    expect(readExpo()["runtimeVersion"]).toStrictEqual({ policy: "fingerprint" });
   });
 });

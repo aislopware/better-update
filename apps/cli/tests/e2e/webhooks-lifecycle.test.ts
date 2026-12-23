@@ -207,7 +207,6 @@ describe("webhooks lifecycle: create / list / view / update / delete", () => {
   it("delete removes the webhook (non-interactive, --yes confirm-skip)", () => {
     const result = cli.runCli("--non-interactive", "webhooks", "delete", webhookId, "--yes");
     expect(result.exitCode).toBe(0);
-    // delete.ts uses printHuman (no envelope, human-only success line).
     expect(result.stdout).toContain(`Deleted webhook ${webhookId}.`);
   });
 

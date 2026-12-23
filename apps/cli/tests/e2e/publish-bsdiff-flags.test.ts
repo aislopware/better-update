@@ -1,5 +1,7 @@
 import path from "node:path";
 
+import { hasBsdiff40Magic } from "@better-update/bsdiff/magic";
+
 import { setupCliE2E } from "../helpers/cli-e2e";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "../../../../fixtures/e2e-app");
@@ -61,25 +63,39 @@ interface PublishData {
   readonly results: readonly PublishResultEntry[];
 }
 
-// `--json` makes stdout exactly one envelope line. Scan for it defensively in
-// case the runner prepends a stray line, then unwrap `data`.
+// `--json` makes stdout exactly one envelope: any other line, such as one from the
+// bundler, breaks the parse here as it does in a user's script.
 const parsePublishEnvelope = (stdout: string): PublishData => {
-  const line = stdout
-    .split("\n")
-    .map((raw) => raw.trim())
-    .find((text) => text.startsWith("{") && text.includes('"schemaVersion"'));
-  expect(line).toBeDefined();
-  const envelope = JSON.parse(line!) as { ok: boolean; command: string; data: PublishData };
+  const envelope = JSON.parse(stdout) as { ok: boolean; command: string; data: PublishData };
   expect(envelope.ok).toBe(true);
   expect(envelope.command).toBe("update.publish");
   return envelope.data;
 };
 
-const iosPatchesOf = (data: PublishData): PatchPhase | null => {
+const iosResultOf = (data: PublishData): PublishResultEntry => {
   const ios = data.results.find((entry) => entry.platform === "ios");
   expect(ios).toBeDefined();
-  return ios!.patches;
+  return ios!;
 };
+
+const iosPatchesOf = (data: PublishData): PatchPhase | null => iosResultOf(data).patches;
+
+// The bundle URL the served manifest hands to a device.
+const servedLaunchUrl = async (): Promise<string> => {
+  const response = await cli.get(`/manifest/${cli.getProjectId()}`, {
+    "expo-protocol-version": "1",
+    "expo-platform": "ios",
+    "expo-runtime-version": "1.0.0",
+    "expo-channel-name": "main",
+    accept: "multipart/mixed",
+  });
+  expect(response.status).toBe(200);
+  const manifest = /^\{.*"launchAsset".*\}$/mu.exec(await response.text());
+  expect(manifest).not.toBeNull();
+  return JSON.parse(manifest![0]).launchAsset.url;
+};
+
+const state = { v1UpdateId: "", v2UpdateId: "" };
 
 // Publish ios on `main` in --json mode and return the parsed ios patch phase.
 const publishIos = (...extraArgs: readonly string[]): PublishData => {
@@ -110,7 +126,9 @@ describe("update publish bsdiff flags: --no-patches / --patch-base-window", () =
   it("first publish has no base to diff against (attempted 0)", () => {
     // v1: nothing published yet and no embedded baseline → the phase runs but
     // finds zero candidate bases.
-    const patches = iosPatchesOf(publishIos());
+    cli.stampBundleMarker("bsdiff-v1");
+    const { updateId, patches } = iosResultOf(publishIos());
+    state.v1UpdateId = updateId;
     expect(patches).not.toBeNull();
     expect(patches!.attempted).toBe(0);
     expect(patches!.uploaded).toBe(0);
@@ -120,14 +138,45 @@ describe("update publish bsdiff flags: --no-patches / --patch-base-window", () =
     // v2: v1 is now a recent base in the default window, so the patch phase
     // attempts (and, with a working producer, uploads) a v1→v2 bsdiff patch.
     // This is the precompute-at-publish path exercised end-to-end through the
-    // CLI + server + local R2 — not hand-seeded like the integration test.
-    const patches = iosPatchesOf(publishIos("--message", "v2"));
+    // CLI + server + R2 — not hand-seeded like the integration test.
+    cli.stampBundleMarker("bsdiff-v2");
+    const { updateId, patches } = iosResultOf(publishIos("--message", "v2"));
+    state.v2UpdateId = updateId;
     expect(patches).not.toBeNull();
-    expect(patches!.attempted).toBeGreaterThanOrEqual(1);
+    expect(patches!.attempted).toBe(1);
     // The producer is portable (runs under bun): a real patch is uploaded and
     // it is smaller than the full bundle.
-    expect(patches!.uploaded).toBeGreaterThanOrEqual(1);
+    expect(patches!.uploaded).toBe(1);
     expect(patches!.bestSavingsPct).toBeGreaterThan(0);
+  });
+
+  it("serves that patch to a device on v1, and the full bundle to one without bsdiff", async () => {
+    const url = new URL(await servedLaunchUrl());
+    const device = {
+      "expo-platform": "ios",
+      "expo-runtime-version": "1.0.0",
+      "expo-current-update-id": state.v1UpdateId,
+      "expo-requested-update-id": state.v2UpdateId,
+    };
+
+    const full = await cli.get(url.pathname, device);
+    expect(full.status).toBe(200);
+    expect(full.headers.get("im")).toBeNull();
+    const bundle = Buffer.from(await full.arrayBuffer());
+
+    const patched = await cli.get(url.pathname, { ...device, "a-im": "bsdiff" });
+    expect(patched.status).toBe(200);
+    expect(patched.headers.get("im")).toBe("bsdiff");
+    expect(patched.headers.get("expo-base-update-id")).toBe(state.v1UpdateId);
+    const patch = Buffer.from(await patched.arrayBuffer());
+    expect(hasBsdiff40Magic(patch)).toBe(true);
+    expect(patch.byteLength).toBeLessThan(bundle.byteLength);
+  });
+
+  it("makes no patch against a base with the same bundle", () => {
+    // Same bytes as v2, so only v1 is left to diff against.
+    const patches = iosPatchesOf(publishIos("--message", "v2 again"));
+    expect(patches!.attempted).toBe(1);
   });
 
   it("--no-patches skips the patch phase entirely (patches: null)", () => {
@@ -141,7 +190,9 @@ describe("update publish bsdiff flags: --no-patches / --patch-base-window", () =
     // v4: window 0 means "embedded baseline only". There is no embedded baseline
     // in this project, so the phase runs (non-null) but caps every recent base
     // out, attempting none — proving the window flag is honored and is NOT the
-    // same code path as --no-patches.
+    // same code path as --no-patches. The bundle is new, or the bases would be
+    // skipped for being identical to it.
+    cli.stampBundleMarker("bsdiff-v4");
     const patches = iosPatchesOf(publishIos("--patch-base-window", "0", "--message", "v4"));
     expect(patches).not.toBeNull();
     expect(patches!.attempted).toBe(0);

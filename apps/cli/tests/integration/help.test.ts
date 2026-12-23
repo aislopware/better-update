@@ -20,6 +20,7 @@ const pkg = JSON.parse(
 
 describe("help surface", () => {
   let cli: CliSandbox;
+
   beforeAll(() => {
     cli = makeCliSandbox();
   });

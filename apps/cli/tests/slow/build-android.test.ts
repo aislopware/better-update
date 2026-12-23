@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -9,7 +9,8 @@ import { setupCliE2E } from "../helpers/cli-e2e";
 // Gated on Android SDK env because gradlew requires a functioning Android SDK
 // Toolchain; the build-credentials resolve endpoint is covered in the server
 // E2E suite independently.
-const hasAndroidSdk = Boolean(process.env["ANDROID_HOME"] ?? process.env["ANDROID_SDK_ROOT"]);
+const androidSdkRoot = process.env["ANDROID_HOME"] ?? process.env["ANDROID_SDK_ROOT"];
+const hasAndroidSdk = Boolean(androidSdkRoot);
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "../../../../fixtures/build-e2e-app");
 
@@ -64,10 +65,36 @@ const buildState = {
 };
 
 describe.skipIf(!hasAndroidSdk)("CLI build journey — Android", () => {
+  let outputDir = "";
+
   beforeAll(async () => {
-    if (!hasAndroidSdk) {
-      return;
+    outputDir = mkdtempSync(path.join(os.tmpdir(), "build-e2e-output-"));
+    await cli.bootstrapOrgVault();
+  });
+
+  afterAll(() => {
+    if (outputDir !== "") {
+      rmSync(outputDir, { recursive: true, force: true });
     }
+  });
+
+  test("links the fixture app to the seeded project", () => {
+    const result = cli.runCli("init");
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(result.stdout).toContain("Linking project: E2E Build App (e2e-build-app)");
+    expect(result.stdout).toContain("Found existing project: E2E Build App Project");
+    expect(result.stdout).toContain("Project linked successfully");
+
+    const appJson = cli.readAppJson();
+    const expo = appJson["expo"] as Record<string, unknown>;
+    const extra = expo["extra"] as Record<string, unknown>;
+    const betterUpdate = extra["betterUpdate"] as Record<string, unknown>;
+    expect(betterUpdate["projectId"]).toBe(cli.getProjectId());
+  });
+
+  // The vault seals the keystore on the client, so only the CLI can upload it.
+  test("seeds the signing keystore for the package", async () => {
     // Generate a self-signed Android keystore for signing the build.
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "build-e2e-keystore-"));
     const keystorePath = path.join(tmpDir, "e2e.keystore");
@@ -97,22 +124,31 @@ describe.skipIf(!hasAndroidSdk)("CLI build journey — Android", () => {
       { stdio: "pipe" },
     );
 
-    const keystoreBlob = readFileSync(keystorePath).toString("base64");
+    const upload = cli.runCli(
+      "credentials",
+      "upload",
+      "--platform",
+      "android",
+      "--type",
+      "keystore",
+      "--name",
+      "E2E Keystore",
+      "--file",
+      keystorePath,
+      "--password",
+      KEYSTORE_PASSWORD,
+      "--key-alias",
+      KEY_ALIAS,
+      "--key-password",
+      KEY_PASSWORD,
+      "--json",
+    );
     rmSync(tmpDir, { recursive: true, force: true });
+    expect(upload.exitCode).toBe(0);
+    const keystoreId = JSON.parse(upload.stdout).data.id as string;
 
-    // Seed keystore credential on the test server via new typed endpoint.
-    const createResponse = await cli.postAuthorized("/api/android/upload-keystores", {
-      keystoreBase64: keystoreBlob,
-      keyAlias: KEY_ALIAS,
-      keystorePassword: KEYSTORE_PASSWORD,
-      keyPassword: KEY_PASSWORD,
-    });
-    expect(createResponse.status).toBe(201);
-    const createBody = await createResponse.json();
-    const keystoreId = createBody.id as string;
-
-    // Register Android application identifier + default build credentials group so the
-    // Resolve endpoint can find a keystore binding for package name.
+    // Register the package and bind the keystore as its default credentials
+    // Group. The identifier already seeds an empty "Default" one, so name it apart.
     const appResponse = await cli.postAuthorized(
       `/api/projects/${cli.getProjectId()}/android-application-identifiers`,
       { packageName: "com.example.e2ebuild" },
@@ -124,27 +160,12 @@ describe.skipIf(!hasAndroidSdk)("CLI build journey — Android", () => {
     const groupResponse = await cli.postAuthorized(
       `/api/android-application-identifiers/${appId}/build-credentials`,
       {
-        name: "Default",
+        name: "E2E",
         isDefault: true,
         androidUploadKeystoreId: keystoreId,
       },
     );
     expect(groupResponse.status).toBe(201);
-  });
-
-  test("links the fixture app to the seeded project", () => {
-    const result = cli.runCli("init");
-    expect(result.exitCode).toBe(0);
-    expect(result.stderr).toBe("");
-    expect(result.stdout).toContain("Linking project: E2E Build App (e2e-build-app)");
-    expect(result.stdout).toContain("Found existing project: E2E Build App Project");
-    expect(result.stdout).toContain("Project linked successfully");
-
-    const appJson = cli.readAppJson();
-    const expo = appJson["expo"] as Record<string, unknown>;
-    const extra = expo["extra"] as Record<string, unknown>;
-    const betterUpdate = extra["betterUpdate"] as Record<string, unknown>;
-    expect(betterUpdate["projectId"]).toBe(cli.getProjectId());
   });
 
   test("builds an Android APK and uploads it", () => {
@@ -162,8 +183,9 @@ describe.skipIf(!hasAndroidSdk)("CLI build journey — Android", () => {
     expect(result.stdout).toContain("Artifact produced:");
 
     // After upload, key-value summary is printed.
-    const buildIdMatch = /^Build ID\s+(?<buildId>.+)$/m.exec(result.stdout);
-    expect(buildIdMatch).toBeDefined();
+    const buildIdPattern = /^Build ID\s+(?<buildId>.+)$/m;
+    expect(result.stdout).toMatch(buildIdPattern);
+    const buildIdMatch = buildIdPattern.exec(result.stdout);
     buildState.buildId = buildIdMatch![1]!.trim();
 
     expect(result.stdout).toMatch(/^Status\s+uploaded$/m);
@@ -172,7 +194,9 @@ describe.skipIf(!hasAndroidSdk)("CLI build journey — Android", () => {
     expect(result.stdout).toMatch(/^Runtime version\s+1\.0\.0$/m);
     expect(result.stdout).toMatch(/^SHA-256\s+[a-f0-9]{64}$/m);
     expect(result.stdout).toMatch(/^Bytes\s+\d+$/m);
-  }, 600_000);
+    // R8 runs on the template's release builds; its mapping must be captured.
+    expect(result.stdout).toMatch(/^Debug artifacts\s+.*proguard-mapping/m);
+  });
 
   test("lists the uploaded build via CLI", () => {
     expect(buildState.buildId).not.toBe("");
@@ -234,9 +258,10 @@ describe.skipIf(!hasAndroidSdk)("CLI build journey — Android", () => {
     const result = cli.runCli("builds", "install-link", buildState.buildId);
     expect(result.exitCode).toBe(0);
     expect(result.stderr).toBe("");
-    expect(result.stdout).toMatch(/^Artifact URL\s+http.+$/m);
-    // Android direct distribution has no itms-services install URL.
-    expect(result.stdout).toMatch(/^Install URL\s+-$/m);
+    // Android installs the APK itself, so both rows carry the same link.
+    const artifactUrl = /^Artifact URL\s+(?<url>http\S+)$/m.exec(result.stdout)?.[1];
+    expect(artifactUrl).toStrictEqual(expect.any(String));
+    expect(/^Install URL\s+(?<url>\S+)$/m.exec(result.stdout)?.[1]).toBe(artifactUrl);
   });
 
   test("downloads the uploaded artifact and verifies its integrity", async () => {
@@ -273,7 +298,18 @@ describe.skipIf(!hasAndroidSdk)("CLI build journey — Android", () => {
   });
 
   test("builds with --no-upload and skips the upload step", () => {
-    const result = cli.runCli("build", "--platform", "android", "--no-upload", "--allow-dirty");
+    // The build runs in a staging copy that is removed afterwards; `--output`
+    // Keeps the APK for the tests below.
+    const output = path.join(outputDir, "app-release.apk");
+    const result = cli.runCli(
+      "build",
+      "--platform",
+      "android",
+      "--no-upload",
+      "--allow-dirty",
+      "--output",
+      output,
+    );
     expect(result.exitCode).toBe(0);
 
     expect(result.stdout).toContain("Artifact produced:");
@@ -282,17 +318,37 @@ describe.skipIf(!hasAndroidSdk)("CLI build journey — Android", () => {
     expect(result.stdout).toMatch(/^Bytes\s+\d+$/m);
     expect(result.stdout).toMatch(/^Upload\s+skipped \(--no-upload\)$/m);
 
-    const artifactMatch = /^Artifact\s{2,}(?<artifact>.+\.apk)\s*$/m.exec(result.stdout);
-    expect(artifactMatch).not.toBeNull();
+    const exportedMatch = /^Exported to\s+(?<artifact>.+\.apk)\s*$/m.exec(result.stdout);
+    expect(exportedMatch?.[1]?.trim()).toBe(output);
     const sha256Match = /^SHA-256\s+(?<sha256>[a-f0-9]{64})\s*$/m.exec(result.stdout);
     expect(sha256Match).not.toBeNull();
     const bytesMatch = /^Bytes\s+(?<bytes>\d+)\s*$/m.exec(result.stdout);
     expect(bytesMatch).not.toBeNull();
 
-    buildState.prebuiltArtifactPath = artifactMatch![1]!.trim();
+    buildState.prebuiltArtifactPath = output;
     buildState.prebuiltSha256 = sha256Match![1]!.trim();
     buildState.prebuiltByteSize = Number(bytesMatch![1]!.trim());
-  }, 600_000);
+  });
+
+  // The template's release build type is debug-signed, so Gradle still makes an
+  // Installable APK when the CLI's signing init script stops applying.
+  test("signs the APK with the seeded keystore", () => {
+    expect(buildState.prebuiltArtifactPath).not.toBe("");
+
+    const buildToolsRoot = path.join(androidSdkRoot!, "build-tools");
+    const newest = readdirSync(buildToolsRoot)
+      .toSorted((left, right) => left.localeCompare(right, "en", { numeric: true }))
+      .at(-1);
+    expect(newest).toBeDefined();
+
+    const certs = execFileSync(
+      path.join(buildToolsRoot, newest!, "apksigner"),
+      ["verify", "--print-certs", buildState.prebuiltArtifactPath],
+      { encoding: "utf8" },
+    );
+    expect(certs).toContain("CN=E2E Test");
+    expect(certs).not.toContain("CN=Android Debug");
+  });
 
   test("uploads a pre-built artifact via `builds upload`", () => {
     expect(buildState.prebuiltArtifactPath).not.toBe("");
@@ -319,7 +375,7 @@ describe.skipIf(!hasAndroidSdk)("CLI build journey — Android", () => {
     expect(result.stdout).toMatch(/^Profile\s+production$/m);
     expect(result.stdout).toMatch(new RegExp(`^SHA-256\\s+${buildState.prebuiltSha256}$`, "m"));
     expect(result.stdout).toMatch(new RegExp(`^Bytes\\s+${buildState.prebuiltByteSize}$`, "m"));
-  }, 600_000);
+  });
 
   test("reuploaded build is visible via API with matching artifact", async () => {
     expect(buildState.reuploadedBuildId).not.toBe("");

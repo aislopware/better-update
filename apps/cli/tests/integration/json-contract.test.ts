@@ -33,6 +33,7 @@ const runnableLeaves = leaves.filter(
 
 describe("--json contract across every leaf command", () => {
   let cli: CliSandbox;
+
   beforeAll(() => {
     cli = makeCliSandbox();
   });

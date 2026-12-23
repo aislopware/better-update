@@ -68,6 +68,13 @@ const parseEnvelope = (stdout: string): SuccessEnvelope => {
   return envelope;
 };
 
+const expectNotFound = (...args: readonly string[]) => {
+  const result = cli.runCli("--json", "devices", ...args);
+  // Exit 1 alone also covers a server error, so the tag is what counts.
+  expect(result.exitCode).toBe(1);
+  expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, error: { tag: "NotFound" } });
+};
+
 // ── Tests ────────────────────────────────────────────────────────
 
 describe("devices lifecycle: add / list / view / rename / disable / enable / delete", () => {
@@ -164,9 +171,7 @@ describe("devices lifecycle: add / list / view / rename / disable / enable / del
   });
 
   it("devices view of a non-existent id fails NotFound (exit 1)", () => {
-    const result = cli.runCli("devices", "view", "nonexistent-device-id-0000");
-    expect(result.exitCode).toBe(1);
-    expect(result.exitCode).not.toBe(0);
+    expectNotFound("view", "nonexistent-device-id-0000");
   });
 
   it("devices rename <id> --name updates the name", () => {
@@ -206,6 +211,26 @@ describe("devices lifecycle: add / list / view / rename / disable / enable / del
     expect(viewEnvelope.data.enabled).toBe(false);
   });
 
+  it("devices list --no-enabled finds a disabled device behind a newer enabled one", () => {
+    const added = cli.runCli(
+      "--json",
+      "devices",
+      "add",
+      "--udid",
+      "76543210fedcba9876543210fedcba9876543210",
+      "--name",
+      "Newer iPhone",
+    );
+    expect(added.exitCode).toBe(0);
+
+    const result = cli.runCli("--json", "devices", "list", "--no-enabled", "--limit", "1");
+    expect(result.exitCode).toBe(0);
+    const { data } = parseEnvelope(result.stdout);
+    expect(data.items).toHaveLength(1);
+    expect(data.items[0].id).toBe(deviceId);
+    expect(data.total).toBe(1);
+  });
+
   it("devices enable <id> sets enabled true", () => {
     const result = cli.runCli("--json", "devices", "enable", deviceId);
     expect(result.exitCode).toBe(0);
@@ -226,12 +251,10 @@ describe("devices lifecycle: add / list / view / rename / disable / enable / del
     const envelope = parseEnvelope(result.stdout);
     expect(envelope.command).toBe("devices.list");
     const items = envelope.data.items as readonly any[];
-    // The client-side enabled filter in list.ts drops enabled devices.
     expect(items.every((item) => item.id !== deviceId)).toBe(true);
   });
 
   it("devices delete <id> --yes removes the device (human output)", () => {
-    // delete only calls printHuman (suppressed in --json), so assert human stdout.
     // --yes skips promptConfirm (without it, CI=1 throws InteractiveProhibitedError).
     const result = cli.runCli("--non-interactive", "devices", "delete", deviceId, "--yes");
     expect(result.exitCode).toBe(0);
@@ -240,20 +263,10 @@ describe("devices lifecycle: add / list / view / rename / disable / enable / del
   });
 
   it("devices view of the deleted id now fails NotFound (exit 1)", () => {
-    const result = cli.runCli("devices", "view", deviceId);
-    expect(result.exitCode).toBe(1);
-    expect(result.exitCode).not.toBe(0);
+    expectNotFound("view", deviceId);
   });
 
   it("devices delete of a non-existent id fails NotFound (exit 1)", () => {
-    const result = cli.runCli(
-      "--non-interactive",
-      "devices",
-      "delete",
-      "nonexistent-device-id-0000",
-      "--yes",
-    );
-    expect(result.exitCode).toBe(1);
-    expect(result.exitCode).not.toBe(0);
+    expectNotFound("delete", "nonexistent-device-id-0000", "--yes");
   });
 });

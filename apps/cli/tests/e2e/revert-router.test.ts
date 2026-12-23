@@ -119,8 +119,8 @@ const publishIos = (message?: string, branch = "main"): string => {
     "--allow-dirty",
   );
   expect(result.exitCode).toBe(0);
+  expect(result.stdout).toMatch(publishGroupPattern);
   const groupMatch = publishGroupPattern.exec(result.stdout);
-  expect(groupMatch).toBeDefined();
   return groupMatch![1]!;
 };
 

@@ -266,10 +266,10 @@ describe("Windows and Linux desktop distribution", () => {
     const metadata = Object.fromEntries(
       builds.map((build) => [build.artifact?.format, JSON.parse(build.metadataJson)]),
     );
-    expect(metadata["appimage"]).toStrictEqual({
+    expect(metadata.appimage).toStrictEqual({
       linux: { appName: "Example Desktop", architectures: ["x64"], blockMapSize: APPIMAGE.size },
     });
-    expect(metadata["deb"]).toStrictEqual({
+    expect(metadata.deb).toStrictEqual({
       linux: {
         appName: "Example Desktop",
         architectures: ["arm64"],

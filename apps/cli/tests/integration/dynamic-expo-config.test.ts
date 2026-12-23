@@ -12,9 +12,11 @@ import type { CliSandbox } from "./helpers/cli";
  * PROJECT's `typescript`, resolved at run time like under Expo CLI (the build
  * keeps `typescript` external), and otherwise falls back to Node's
  * `module.stripTypeScriptTypes`, which Bun lacks. A project without TypeScript,
- * or on TypeScript 7.0 (no `transpileModule`), therefore relies on
+ * or on TypeScript 7 (no `transpileModule`), therefore relies on
  * `lib/strip-typescript-types-shim.ts`; without it the raw source hits
- * `Module._compile`. `doctor` is the offline probe: its `project-linked` check
+ * `Module._compile`. For TypeScript 7.1+ that also needs the root override
+ * pinning `@expo/require-utils` to 58.0.5: 58.0.6 starts `typescript/sync`
+ * instead, which crashes under Bun. `doctor` is the offline probe: its `project-linked` check
  * resolves the projectId through the Expo config and reports the source.
  */
 
@@ -119,6 +121,47 @@ exports.transpileModule = () => ({
 });
 `;
 
+/**
+ * A stand-in for TypeScript 7.1+: the main export carries only the version, and
+ * `typescript/sync` fails on construction as the real one does under Bun.
+ */
+const FAKE_TYPESCRIPT_7: Readonly<Record<string, string>> = {
+  "package.json": `${JSON.stringify(
+    {
+      name: "typescript",
+      version: "7.1.2",
+      exports: { ".": "./version.cjs", "./sync": "./sync.cjs", "./proto": "./proto.cjs" },
+    },
+    null,
+    2,
+  )}\n`,
+  "version.cjs": `exports.version = "7.1.2";
+`,
+  "sync.cjs": `exports.API = class API {
+  constructor() {
+    throw new TypeError("undefined is not an object (evaluating 'child.stdout._handle.fd')");
+  }
+  transpileModule() {
+    return { outputText: "", diagnostics: [] };
+  }
+};
+`,
+  "proto.cjs": `exports.ModuleKind = { CommonJS: 1, ESNext: 99, Preserve: 200 };
+exports.ModuleResolutionKind = { Bundler: 100 };
+exports.ScriptTarget = { ESNext: 99 };
+exports.NewLineKind = { LF: 1 };
+`,
+};
+
+/** Valid only once its types are stripped; the projectId shows the shim ran. */
+const TYPED_SOURCE_CONFIG = `export default ({ config }: { config: object }) => ({
+  ...config,
+  name: "Source App",
+  slug: "source-app",
+  extra: { betterUpdate: { projectId: "proj_from_shim" } },
+});
+`;
+
 const writePackage = (root: string, name: string, source: string): void => {
   const dir = path.join(root, "node_modules", name);
   mkdirSync(dir, { recursive: true });
@@ -138,6 +181,7 @@ const writeProjectPackageJson = (root: string, name: string): void => {
 
 describe("dynamic Expo config evaluation inside the compiled binary", () => {
   let cli: CliSandbox;
+
   beforeAll(() => {
     cli = makeCliSandbox();
     writeProjectPackageJson(cli.cwd, "dynamic-config-int");
@@ -176,20 +220,27 @@ exports.default = (config) => ({
     mkdirSync(project);
     writeProjectPackageJson(project, "with-typescript-int");
     writePackage(project, "typescript", FAKE_PROJECT_TYPESCRIPT);
-    writeFileSync(
-      path.join(project, "app.config.ts"),
-      `export default ({ config }: { config: object }) => ({
-  ...config,
-  name: "Source App",
-  slug: "source-app",
-  extra: { betterUpdate: { projectId: "proj_from_shim" } },
-});
-`,
-    );
+    writeFileSync(path.join(project, "app.config.ts"), TYPED_SOURCE_CONFIG);
     const result = await cli.run(["--json", "doctor"], { cwd: project });
     expect(result.timedOut).toBe(false);
     const check = projectLinkedCheck(result.stdout);
     expect(check.status).toBe("pass");
     expect(check.message).toBe("projectId=proj_from_project_typescript (via Expo config)");
+  });
+
+  it("app.config.ts falls back to the shim when the project has TypeScript 7.1", async () => {
+    const project = path.join(cli.cwd, "with-typescript-7");
+    const typescript = path.join(project, "node_modules/typescript");
+    mkdirSync(typescript, { recursive: true });
+    writeProjectPackageJson(project, "with-typescript-7-int");
+    for (const [file, source] of Object.entries(FAKE_TYPESCRIPT_7)) {
+      writeFileSync(path.join(typescript, file), source);
+    }
+    writeFileSync(path.join(project, "app.config.ts"), TYPED_SOURCE_CONFIG);
+    const result = await cli.run(["--json", "doctor"], { cwd: project });
+    expect(result.timedOut).toBe(false);
+    const check = projectLinkedCheck(result.stdout);
+    expect(check.status).toBe("pass");
+    expect(check.message).toBe("projectId=proj_from_shim (via Expo config)");
   });
 });

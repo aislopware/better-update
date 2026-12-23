@@ -46,8 +46,8 @@ const CACHE_DIR = path.join(os.homedir(), ".cache", "better-update-e2e", "sparkl
 /** The framework the app embeds, and the release whose sparkle-cli updates it. */
 const SPARKLE = {
   framework: {
-    version: "2.10.0",
-    sha256: "c2bf58aa8387266ac179357b1415d6f2635f044da8be41042af32425dae6da0c",
+    version: "2.11.0",
+    sha256: "34940e60a4f8a0b1c3bcbb8a6ecc15a0708b55d0b667e9a3bfc732df354bb89e",
   },
   client: {
     version: "2.8.1",
@@ -250,7 +250,12 @@ describe.skipIf(!canRun)("Sparkle updates an installed app through a binary delt
       "--file",
       v2Zip,
     );
+    expectSuccess(again);
+    expect(again.stdout).toContain("3.1.0 (310)");
+    expect(again.stdout).toContain("1 sparkle delta");
     expect(again.stdout).not.toContain("Uploaded the Sparkle delta");
+    // A failed lookup of the stored delta only warns.
+    expect(again.stderr).not.toContain("Sparkle delta");
   });
 
   test("sparkle-cli installs 3.1.0 over 3.0.0 from the delta", () => {

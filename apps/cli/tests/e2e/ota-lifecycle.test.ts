@@ -165,8 +165,8 @@ describe("oTA lifecycle: CLI publish → manifest → rollout → rollback", () 
     );
     expect(result.exitCode).toBe(0);
 
+    expect(result.stdout).toMatch(iosRowPattern);
     const iosRow = iosRowPattern.exec(result.stdout);
-    expect(iosRow).toBeDefined();
     state.v1UpdateId = iosRow![1]!;
   });
 
@@ -199,8 +199,8 @@ describe("oTA lifecycle: CLI publish → manifest → rollout → rollback", () 
     );
     expect(result.exitCode).toBe(0);
 
+    expect(result.stdout).toMatch(iosRowPattern);
     const iosRow = iosRowPattern.exec(result.stdout);
-    expect(iosRow).toBeDefined();
     state.v2UpdateId = iosRow![1]!;
     expect(state.v2UpdateId).not.toBe(state.v1UpdateId);
   });

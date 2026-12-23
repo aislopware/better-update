@@ -117,8 +117,8 @@ describe("analytics: adoption / platforms / updates / channels / downloads (Anal
     expect(data["Update ID"]).toBe(updateId);
     expect(data["Total Requests"]).toBe("0");
     expect(data["Unique Devices"]).toBe("0");
-    expect(data["Manifest"]).toBe("0");
-    expect(data["Directive"]).toBe("0");
+    expect(data.Manifest).toBe("0");
+    expect(data.Directive).toBe("0");
     expect(data["No Update"]).toBe("0");
   });
 
@@ -129,11 +129,11 @@ describe("analytics: adoption / platforms / updates / channels / downloads (Anal
     expect(envelope.ok).toBe(true);
     expect(envelope.command).toBe("analytics.channels");
     const { data } = envelope;
-    expect(data["Channel"]).toBe("main");
+    expect(data.Channel).toBe("main");
     expect(data["Total Requests"]).toBe("0");
     expect(data["Unique Devices"]).toBe("0");
-    expect(data["Manifest"]).toBe("0");
-    expect(data["Directive"]).toBe("0");
+    expect(data.Manifest).toBe("0");
+    expect(data.Directive).toBe("0");
     expect(data["No Update"]).toBe("0");
   });
 
@@ -162,8 +162,8 @@ describe("analytics: adoption / platforms / updates / channels / downloads (Anal
     expect(envelope.ok).toBe(true);
     expect(envelope.command).toBe("analytics.downloads");
     const { data } = envelope;
-    expect(data["Downloads"]).toBe("0");
-    expect(data["Patch"]).toBe("0");
+    expect(data.Downloads).toBe("0");
+    expect(data.Patch).toBe("0");
     expect(data["Full Bundle"]).toBe("0");
     // No eligible request means no rate to quote, not a zero rate.
     expect(data["Patch Rate"]).toBe("—");

@@ -58,6 +58,7 @@ const writePackage = (
 
 describe("app.json config plugins resolved from the user's node_modules", () => {
   let cli: CliSandbox;
+
   beforeAll(() => {
     cli = makeCliSandbox();
     writeJson(path.join(cli.cwd, "package.json"), { name: "plugins-int", version: "1.0.0" });

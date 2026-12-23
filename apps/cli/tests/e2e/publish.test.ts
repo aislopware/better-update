@@ -48,6 +48,7 @@ const publishState = {
 // Publish rows are `<platform> <id> <rtv> <uploaded> <reused> <patches>` — the
 // trailing Patches column follows Reused, so capture id/uploaded/reused and stop
 // before it (a lookahead, not an end anchor).
+const publishGroupPattern = /Published update group (?<groupId>[0-9a-f-]+) to branch "main"\./;
 const iosRowPattern =
   /^ios\s+(?<updateId>[0-9a-f-]+)\s+1\.0\.0\s+(?<uploaded>\d+)\s+(?<reused>\d+)(?=\s|$)/m;
 const androidRowPattern =
@@ -89,14 +90,12 @@ describe("CLI publish journey", () => {
     );
     expect(result.exitCode).toBe(0);
 
-    const groupMatch = /Published update group (?<groupId>[0-9a-f-]+) to branch "main"\./.exec(
-      result.stdout,
-    );
-    expect(groupMatch).toBeDefined();
+    expect(result.stdout).toMatch(publishGroupPattern);
+    const groupMatch = publishGroupPattern.exec(result.stdout);
     publishState.firstGroupId = groupMatch![1]!;
 
+    expect(result.stdout).toMatch(iosRowPattern);
     const iosRow = iosRowPattern.exec(result.stdout);
-    expect(iosRow).toBeDefined();
     publishState.firstIosUpdateId = iosRow![1]!;
 
     const uploaded = Number(iosRow![2]);
@@ -117,14 +116,12 @@ describe("CLI publish journey", () => {
     );
     expect(result.exitCode).toBe(0);
 
-    const groupMatch = /Published update group (?<groupId>[0-9a-f-]+) to branch "main"\./.exec(
-      result.stdout,
-    );
-    expect(groupMatch).toBeDefined();
+    expect(result.stdout).toMatch(publishGroupPattern);
+    const groupMatch = publishGroupPattern.exec(result.stdout);
     expect(groupMatch![1]).not.toBe(publishState.firstGroupId);
 
+    expect(result.stdout).toMatch(iosRowPattern);
     const iosRow = iosRowPattern.exec(result.stdout);
-    expect(iosRow).toBeDefined();
     // Nothing changed in the project between the two publishes and the export is
     // byte-reproducible, so this re-publish must be a pure content-addressed
     // dedup hit: a new update group over the previous publish's assets.
@@ -144,15 +141,11 @@ describe("CLI publish journey", () => {
     );
     expect(result.exitCode).toBe(0);
 
-    const groupMatch = /Published update group (?<groupId>[0-9a-f-]+) to branch "main"\./.exec(
-      result.stdout,
-    );
-    expect(groupMatch).toBeDefined();
+    expect(result.stdout).toMatch(publishGroupPattern);
 
-    const iosRow = iosRowPattern.exec(result.stdout);
+    expect(result.stdout).toMatch(iosRowPattern);
+    expect(result.stdout).toMatch(androidRowPattern);
     const androidRow = androidRowPattern.exec(result.stdout);
-    expect(iosRow).toBeDefined();
-    expect(androidRow).toBeDefined();
 
     // Android first publish should upload at least one asset
     const androidUploaded = Number(androidRow![2]);
