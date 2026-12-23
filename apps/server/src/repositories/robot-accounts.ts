@@ -7,9 +7,13 @@ import { ROBOT_BEARER_PREFIX } from "../auth/constants";
 import { d1Batch, kyselyDb } from "../cloudflare/db";
 import { CryptoService } from "../domain/crypto-service";
 import { NotFound } from "../errors";
+import { auditDeleteQuery } from "./audit-logs";
+import { onMissingParent } from "./d1-helpers";
+import { buildMachineKeyDepartureQueries, droppedMachineKeyIds } from "./org-vault-departure";
 
 import type { RobotAccount } from "../db/schema";
 import type { ProjectRole } from "../models";
+import type { AuditLogEntry } from "./audit-logs";
 
 // -- Port -------------------------------------------------------------------
 
@@ -55,7 +59,9 @@ export interface RobotAccountRepository {
    * bearer secret is hashed exactly like the deleted apikey feature did
    * (SHA-256 -> unpadded base64url).
    */
-  readonly create: (params: CreateRobotAccountInput) => Effect.Effect<CreateRobotAccountResult>;
+  readonly create: (
+    params: CreateRobotAccountInput,
+  ) => Effect.Effect<CreateRobotAccountResult, NotFound>;
 
   /**
    * All robot accounts for an org, newest first, optionally scoped to one
@@ -95,17 +101,21 @@ export interface RobotAccountRepository {
   }) => Effect.Effect<{ readonly bearerSecret: string }, NotFound>;
 
   /**
-   * Delete a robot account, scoped to its org, atomically dropping every
-   * `project_member` row on the robot principal with it (no dangling
-   * grants). The bearer stops authenticating immediately. Any linked vault
-   * identity's `user_encryption_keys` row is untouched; vault access for it is
-   * revoked the same way any other recipient is (`credentials access revoke`),
-   * which the CLI runs before calling this.
+   * Delete a robot account, scoped to its org, together with its vault access:
+   * one atomic batch drops its machine key's wraps in both vaults, flags each
+   * vault that held one for rotation, revokes the key, stores `audit` and deletes
+   * the row. The bearer stops authenticating immediately.
    */
   readonly revoke: (params: {
     readonly id: string;
     readonly organizationId: string;
-  }) => Effect.Effect<boolean>;
+    readonly audit: AuditLogEntry;
+  }) => Effect.Effect<{
+    /** `false` when no robot matched. */
+    readonly deleted: boolean;
+    /** Machine keys that lost a vault wrap — non-empty means a rotation is pending. */
+    readonly droppedMachineKeyIds: readonly string[];
+  }>;
 
   /** Bearer verification for auth middleware — SHA-256 hash lookup. */
   readonly verifyBearer: (params: { readonly plaintext: string }) => Effect.Effect<{
@@ -127,7 +137,8 @@ export class RobotAccountRepo extends Context.Service<RobotAccountRepo, RobotAcc
 // feature used — kept identical since there's no reason to weaken it, not
 // because anything still verifies against the old plugin.
 const KEY_BODY_LENGTH = 64;
-const START_LENGTH = 6;
+// Four characters past the fixed prefix, so the stored start tells robots apart.
+const START_LENGTH = ROBOT_BEARER_PREFIX.length + 4;
 const ALPHABET_SIZE = 62;
 
 // Map an index in [0, 61] to a charcode arithmetically (no array lookup, so no
@@ -249,7 +260,7 @@ export const RobotAccountRepoLive = Layer.effect(
               created_at: now,
               revoked_at: null,
             }),
-          ]);
+          ]).pipe(onMissingParent(new NotFound({ message: "Project not found" })));
 
           return {
             bearerSecret: bearer.plaintext,
@@ -350,16 +361,40 @@ export const RobotAccountRepoLive = Layer.effect(
       revoke: (params) =>
         Effect.gen(function* () {
           const db = yield* kyselyDb;
-          // v2 robots hold no project_member rows (rank lives on the robot
-          // row itself) — a plain delete suffices.
-          const result = yield* Effect.promise(async () =>
+          const {
+            2: credentialWraps,
+            3: envWraps,
+            6: robots,
+          } = yield* d1Batch([
+            ...buildMachineKeyDepartureQueries(db, {
+              organizationId: params.organizationId,
+              now: new Date().toISOString(),
+              reason: `robot-revoke:${params.id}`,
+              robotKeyIds: db
+                .selectFrom("robot_account")
+                .select("user_encryption_key_id")
+                .where("id", "=", params.id)
+                .where("organization_id", "=", params.organizationId),
+            }),
+            auditDeleteQuery(
+              db,
+              params.audit,
+              db
+                .selectFrom("robot_account")
+                .select("id")
+                .where("id", "=", params.id)
+                .where("organization_id", "=", params.organizationId),
+            ),
             db
               .deleteFrom("robot_account")
               .where("id", "=", params.id)
               .where("organization_id", "=", params.organizationId)
-              .executeTakeFirst(),
-          );
-          return Number(result.numDeletedRows) > 0;
+              .returning("id"),
+          ]);
+          return {
+            deleted: robots.length > 0,
+            droppedMachineKeyIds: droppedMachineKeyIds(credentialWraps, envWraps),
+          };
         }),
 
       verifyBearer: (params) =>

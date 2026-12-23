@@ -29,6 +29,7 @@ const baseActor: AuthContextShape = {
   projectRoles: {},
   source: "session",
   transport: "cookie",
+  cliSession: false,
   sessionId: "sess-test",
   actorEmail: "dev@example.com",
   isSuperadmin: false,
@@ -77,7 +78,7 @@ const stubBindingRepo: ProjectCredentialBindingRepository = {
     Effect.succeed(BINDINGS[resourceType]?.[resourceId] ?? []),
   boundProjectIdsByResource: ({ resourceType }: { resourceType: CredentialBindingType }) =>
     Effect.succeed(BINDINGS[resourceType] ?? {}),
-  allProjectsResourceIds: () => Effect.succeed([]),
+  bindingsByResource: () => Effect.die(new Error("not stubbed")),
   listByProject: () => Effect.die(new Error("not stubbed")),
   bind: () => Effect.die(new Error("not stubbed")),
   unbind: () => Effect.die(new Error("not stubbed")),

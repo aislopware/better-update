@@ -11,8 +11,10 @@ import {
   assertSuperadmin,
   assertVaultParticipant,
   matrixAllows,
+  resolvePath,
 } from "./policy";
 
+import type { ObjectRef } from "../models";
 import type { ProjectRepository } from "../repositories/projects";
 import type { ProtectedEnvironmentRepository } from "../repositories/protected-environments";
 import type { AuthContextShape } from "./context";
@@ -27,6 +29,7 @@ const baseActor: AuthContextShape = {
   projectRoles: {},
   source: "session",
   transport: "cookie",
+  cliSession: false,
   sessionId: "sess-test",
   actorEmail: "dev@example.com",
   isSuperadmin: false,
@@ -188,16 +191,18 @@ describe(assertAccess, () => {
 // read-only guard's single dependency. Other methods fail loudly so a test that
 // trips them is obviously wrong.
 const archivedRepo = (archivedAt: string | null): ProjectRepository => ({
-  insert: () => Effect.void,
+  insertWithDefaults: () => Effect.void,
   findByOrg: () => Effect.succeed({ items: [], total: 0 }),
   findById: () => Effect.fail(new NotFound({ message: "unexpected" })),
+  findByIdWithStats: () => Effect.fail(new NotFound({ message: "unexpected" })),
   findBySlug: () => Effect.fail(new NotFound({ message: "unexpected" })),
+  findBySlugWithStats: () => Effect.fail(new NotFound({ message: "unexpected" })),
   findByIds: () => Effect.succeed(new Map()),
   listAllIds: () => Effect.succeed([]),
   findOrgIdById: () => Effect.fail(new NotFound({ message: "unexpected" })),
   updateName: () => Effect.void,
   updateLogoUrl: () => Effect.void,
-  delete: () => Effect.void,
+  delete: () => Effect.succeed({ droppedMachineKeyIds: [] }),
   findArchivedAt: () => Effect.succeed(archivedAt),
   setArchived: () => Effect.void,
   bumpLastActivity: () => Effect.void,
@@ -433,6 +438,7 @@ describe("vault participation gate", () => {
             memberId: null,
             source: "robot",
             transport: "bearer",
+            cliSession: false,
             robotId: "rob-1",
             projectRoles: { p1: "maintainer" },
           }),
@@ -468,4 +474,54 @@ describe("superadmin gate", () => {
       expect(asSuperadmin).toBe(false);
     }),
   );
+});
+
+describe(resolvePath, () => {
+  it.each<[ObjectRef, string]>([
+    [{ kind: "org" }, "org"],
+    [{ kind: "appleCredential", appleTeamId: "team-1" }, "appleTeam/team-1/credential"],
+    [
+      { kind: "appleCredential", appleTeamId: "team-1", credentialId: "c1" },
+      "appleTeam/team-1/credential/c1",
+    ],
+    [{ kind: "project", projectId: "projA" }, "project/projA"],
+    [{ kind: "build", projectId: "projA" }, "project/projA/build"],
+    [{ kind: "build", projectId: "projA", buildId: "b1" }, "project/projA/build/b1"],
+    [{ kind: "credential", projectId: "projA" }, "project/projA/credential"],
+    [{ kind: "credential", projectId: "projA", credentialId: "c1" }, "project/projA/credential/c1"],
+    [{ kind: "submission", projectId: "projA" }, "project/projA/submission"],
+    [{ kind: "submission", projectId: "projA", submissionId: "s1" }, "project/projA/submission/s1"],
+    [
+      { kind: "environment", projectId: "projA", environment: "production" },
+      "project/projA/env/production",
+    ],
+    [
+      { kind: "envVar", projectId: "projA", environment: "production" },
+      "project/projA/env/production/envVar",
+    ],
+    [
+      { kind: "envVar", projectId: "projA", environment: "production", key: "API_URL" },
+      "project/projA/env/production/envVar/API_URL",
+    ],
+    [
+      { kind: "channel", projectId: "projA", environment: "production", channelId: "ch1" },
+      "project/projA/env/production/channel/ch1",
+    ],
+    [
+      { kind: "update", projectId: "projA", environment: "production", channelId: "ch1" },
+      "project/projA/env/production/channel/ch1/update",
+    ],
+    [
+      {
+        kind: "rollout",
+        projectId: "projA",
+        environment: "production",
+        channelId: "ch1",
+        rolloutId: "r1",
+      },
+      "project/projA/env/production/channel/ch1/rollout/r1",
+    ],
+  ])("names %o in a refusal", (ref, path) => {
+    expect(resolvePath(ref)).toBe(path);
+  });
 });

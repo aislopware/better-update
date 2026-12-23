@@ -155,8 +155,13 @@ export const MeGroupLive = HttpApiBuilder.group(ManagementApi, "me", (handlers) 
       Effect.gen(function* () {
         const ctx = yield* CurrentActor;
         const repo = yield* AuthMetaRepo;
-        const user = ctx.userId === null ? null : yield* repo.findUserById(ctx.userId);
-        const organization = yield* repo.findOrganizationById(ctx.organizationId);
+        const [user, organization] = yield* Effect.all(
+          [
+            ctx.userId === null ? Effect.succeed(null) : repo.findUserById(ctx.userId),
+            repo.findOrganizationById(ctx.organizationId),
+          ],
+          { concurrency: "unbounded" },
+        );
         return {
           user: user ? { id: user.id, name: user.name, email: user.email } : null,
           activeOrganization: organization

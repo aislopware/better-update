@@ -4,14 +4,16 @@ import { HttpApiBuilder } from "effect/http-api";
 import type { RobotAccount } from "@better-update/api";
 
 import { ManagementApi } from "../api";
-import { logAudit } from "../audit/logger";
+import { auditEntry, logAudit } from "../audit/logger";
 import { CurrentActor } from "../auth/current-actor";
+import { assertLiveSession } from "../auth/live-session";
 import { assertAccess } from "../auth/policy";
 import { effectiveProjectRole, projectRoleAtLeast } from "../auth/role-matrix";
 import { NotFound } from "../errors";
 import { toApiCrudEffect, toApiReadEffect } from "../http/to-api-effect";
 import { ProjectRepo } from "../repositories/projects";
 import { RobotAccountRepo } from "../repositories/robot-accounts";
+import { auditDroppedMachineKeys } from "./audit-dropped-machine-keys";
 
 import type { CurrentActor as CurrentActorModel } from "../models";
 import type { RobotAccountModel } from "../repositories/robot-accounts";
@@ -72,6 +74,7 @@ export const RobotAccountsGroupLive = HttpApiBuilder.group(
               kind: "project",
               projectId: payload.projectId,
             });
+            yield* assertLiveSession;
             const ctx = yield* CurrentActor;
 
             // Cross-org project ids surface as NotFound (enumeration-safe).
@@ -138,6 +141,9 @@ export const RobotAccountsGroupLive = HttpApiBuilder.group(
             if (payload.name === undefined && payload.role === undefined) {
               return toRobotAccount(target);
             }
+            if (payload.role !== undefined) {
+              yield* assertLiveSession;
+            }
             const updated = yield* repo.update({
               id: params.id,
               organizationId: ctx.organizationId,
@@ -176,6 +182,7 @@ export const RobotAccountsGroupLive = HttpApiBuilder.group(
             // never escalate this way: the rotated identity holds at most
             // maintainer on the same single project.
             yield* assertRobotManageable(target);
+            yield* assertLiveSession;
             const rotated = yield* repo.rotateBearer({
               id: params.id,
               organizationId: ctx.organizationId,
@@ -200,18 +207,23 @@ export const RobotAccountsGroupLive = HttpApiBuilder.group(
               organizationId: ctx.organizationId,
             });
             yield* assertRobotManageable(target);
-            const deleted = yield* repo.revoke({
+            const revoked = yield* repo.revoke({
               id: params.id,
               organizationId: ctx.organizationId,
+              audit: yield* auditEntry({
+                action: "robotAccount.delete",
+                resourceType: "robotAccount",
+                resourceId: params.id,
+                projectId: target.projectId,
+              }),
             });
-            if (!deleted) {
+            if (!revoked.deleted) {
               return yield* new NotFound({ message: "Robot account not found" });
             }
-            yield* logAudit({
-              action: "robotAccount.delete",
-              resourceType: "robotAccount",
-              resourceId: params.id,
+            yield* auditDroppedMachineKeys({
               projectId: target.projectId,
+              reason: `robot-revoke:${params.id}`,
+              droppedMachineKeyIds: revoked.droppedMachineKeyIds,
             });
             return { deleted: 1 };
           }),

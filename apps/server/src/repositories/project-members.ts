@@ -63,7 +63,11 @@ export interface ProjectMemberRepository {
     readonly projectId: string;
   }) => Effect.Effect<readonly ProjectMemberDetail[]>;
 
-  /** Insert-or-update the principal's role on a project (idempotent). */
+  /**
+   * Insert-or-update the principal's role on a project (idempotent). Returns
+   * `false`, and stores nothing, once the member has left the org: a role stored
+   * after the removal would never be cleaned up.
+   */
   readonly upsert: (params: {
     readonly id: string;
     readonly organizationId: string;
@@ -72,7 +76,7 @@ export interface ProjectMemberRepository {
     readonly principalId: string;
     readonly role: ProjectRole;
     readonly now: string;
-  }) => Effect.Effect<void>;
+  }) => Effect.Effect<boolean>;
 
   /** Returns `false` when no row matched (absent membership). */
   readonly remove: (params: {
@@ -82,21 +86,7 @@ export interface ProjectMemberRepository {
     readonly principalId: string;
   }) => Effect.Effect<boolean>;
 
-  /** Drop every membership row of a principal — explicit AND org-wide. */
-  readonly removeAllForPrincipal: (params: {
-    readonly organizationId: string;
-    readonly principalType: ProjectPrincipalType;
-    readonly principalId: string;
-  }) => Effect.Effect<void>;
-
-  /** The principal's org-wide ("all projects") role, or null when absent. */
-  readonly findAllProjects: (params: {
-    readonly organizationId: string;
-    readonly principalType: ProjectPrincipalType;
-    readonly principalId: string;
-  }) => Effect.Effect<ProjectRole | null>;
-
-  /** Insert-or-update the principal's org-wide role (idempotent). */
+  /** Insert-or-update the principal's org-wide role (idempotent). `false` as for {@link upsert}. */
   readonly upsertAllProjects: (params: {
     readonly id: string;
     readonly organizationId: string;
@@ -104,7 +94,7 @@ export interface ProjectMemberRepository {
     readonly principalId: string;
     readonly role: ProjectRole;
     readonly now: string;
-  }) => Effect.Effect<void>;
+  }) => Effect.Effect<boolean>;
 
   /** Returns `false` when no org-wide row existed. */
   readonly removeAllProjects: (params: {
@@ -167,15 +157,15 @@ export const ProjectMemberRepoLive = Layer.succeed(ProjectMemberRepo, {
           .select("id")
           .where("organization_id", "=", params.organizationId)
           .execute();
-        return projects.reduce((acc, project) => {
-          const explicitRole = acc[project.id];
-          return {
-            ...acc,
-            [project.id]:
-              maxProjectRole(explicitRole === undefined ? null : explicitRole, allProjectsRole) ??
-              allProjectsRole,
-          };
-        }, explicit);
+        return {
+          ...Object.fromEntries(projects.map((project) => [project.id, allProjectsRole])),
+          ...Object.fromEntries(
+            Object.entries(explicit).map(([projectId, role]) => [
+              projectId,
+              maxProjectRole(role, allProjectsRole) ?? role,
+            ]),
+          ),
+        };
       });
     }),
 
@@ -298,25 +288,42 @@ export const ProjectMemberRepoLive = Layer.succeed(ProjectMemberRepo, {
   upsert: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
-      yield* Effect.promise(async () =>
+      const stored = yield* Effect.promise(async () =>
         db
           .insertInto("project_member")
-          .values({
-            id: params.id,
-            organization_id: params.organizationId,
-            project_id: params.projectId,
-            principal_type: params.principalType,
-            principal_id: params.principalId,
-            role: params.role,
-            created_at: params.now,
-          })
+          .columns([
+            "id",
+            "organization_id",
+            "project_id",
+            "principal_type",
+            "principal_id",
+            "role",
+            "created_at",
+          ])
+          .expression((eb) =>
+            eb
+              .selectFrom("member as m")
+              .select([
+                eb.val(params.id).as("id"),
+                "m.organization_id",
+                eb.val(params.projectId).as("project_id"),
+                eb.val(params.principalType).as("principal_type"),
+                "m.id as principal_id",
+                eb.val(params.role).as("role"),
+                eb.val(params.now).as("created_at"),
+              ])
+              .where("m.id", "=", params.principalId)
+              .where("m.organization_id", "=", params.organizationId),
+          )
           .onConflict((oc) =>
             oc
               .columns(["project_id", "principal_type", "principal_id"])
               .doUpdateSet({ role: params.role, updated_at: params.now }),
           )
-          .execute(),
+          .returning("id")
+          .executeTakeFirst(),
       );
+      return stored !== undefined;
     }),
 
   remove: (params) =>
@@ -334,63 +341,43 @@ export const ProjectMemberRepoLive = Layer.succeed(ProjectMemberRepo, {
       return Number(result.numDeletedRows) > 0;
     }),
 
-  removeAllForPrincipal: (params) =>
-    Effect.gen(function* () {
-      const db = yield* kyselyDb;
-      yield* Effect.promise(async () =>
-        Promise.all([
-          db
-            .deleteFrom("project_member")
-            .where("organization_id", "=", params.organizationId)
-            .where("principal_type", "=", params.principalType)
-            .where("principal_id", "=", params.principalId)
-            .execute(),
-          db
-            .deleteFrom("org_project_member")
-            .where("organization_id", "=", params.organizationId)
-            .where("principal_type", "=", params.principalType)
-            .where("principal_id", "=", params.principalId)
-            .execute(),
-        ]),
-      );
-    }),
-
-  findAllProjects: (params) =>
-    Effect.gen(function* () {
-      const db = yield* kyselyDb;
-      const row = yield* Effect.promise(async () =>
-        db
-          .selectFrom("org_project_member")
-          .select("role")
-          .where("organization_id", "=", params.organizationId)
-          .where("principal_type", "=", params.principalType)
-          .where("principal_id", "=", params.principalId)
-          .executeTakeFirst(),
-      );
-      return row !== undefined && isProjectRole(row.role) ? row.role : null;
-    }),
-
   upsertAllProjects: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
-      yield* Effect.promise(async () =>
+      const stored = yield* Effect.promise(async () =>
         db
           .insertInto("org_project_member")
-          .values({
-            id: params.id,
-            organization_id: params.organizationId,
-            principal_type: params.principalType,
-            principal_id: params.principalId,
-            role: params.role,
-            created_at: params.now,
-          })
+          .columns([
+            "id",
+            "organization_id",
+            "principal_type",
+            "principal_id",
+            "role",
+            "created_at",
+          ])
+          .expression((eb) =>
+            eb
+              .selectFrom("member as m")
+              .select([
+                eb.val(params.id).as("id"),
+                "m.organization_id",
+                eb.val(params.principalType).as("principal_type"),
+                "m.id as principal_id",
+                eb.val(params.role).as("role"),
+                eb.val(params.now).as("created_at"),
+              ])
+              .where("m.id", "=", params.principalId)
+              .where("m.organization_id", "=", params.organizationId),
+          )
           .onConflict((oc) =>
             oc
               .columns(["organization_id", "principal_type", "principal_id"])
               .doUpdateSet({ role: params.role, updated_at: params.now }),
           )
-          .execute(),
+          .returning("id")
+          .executeTakeFirst(),
       );
+      return stored !== undefined;
     }),
 
   removeAllProjects: (params) =>
@@ -433,30 +420,23 @@ export const ProjectMemberRepoLive = Layer.succeed(ProjectMemberRepo, {
           isProjectRole(row.role) ? [[row.principal_id, row.role] as const] : [],
         ),
       );
-      const projectsByPrincipal = explicit.reduce<
-        Readonly<Record<string, MemberProjectMembershipSummary["projects"]>>
-      >(
-        (acc, row) =>
-          isProjectRole(row.role)
-            ? {
-                ...acc,
-                [row.principal_id]: [
-                  ...(acc[row.principal_id] ?? []),
-                  { projectId: row.project_id, projectName: row.project_name, role: row.role },
-                ],
-              }
-            : acc,
-        {},
+      const membershipsByPrincipal = Map.groupBy(
+        explicit.flatMap(({ role, ...row }) => (isProjectRole(role) ? [{ ...row, role }] : [])),
+        (row) => row.principal_id,
       );
       const principalIds = [
-        ...new Set([...Object.keys(projectsByPrincipal), ...allProjectsByPrincipal.keys()]),
+        ...new Set([...membershipsByPrincipal.keys(), ...allProjectsByPrincipal.keys()]),
       ];
       return principalIds.map((principalId) => {
         const allProjectsRole = allProjectsByPrincipal.get(principalId);
         return {
           principalId,
           allProjectsRole: allProjectsRole === undefined ? null : allProjectsRole,
-          projects: projectsByPrincipal[principalId] ?? [],
+          projects: (membershipsByPrincipal.get(principalId) ?? []).map((row) => ({
+            projectId: row.project_id,
+            projectName: row.project_name,
+            role: row.role,
+          })),
         };
       });
     }),

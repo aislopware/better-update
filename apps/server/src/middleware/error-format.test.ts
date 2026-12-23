@@ -10,9 +10,8 @@ describe(pascalToUpperSnake, () => {
     ["Unauthorized", "UNAUTHORIZED"],
     ["Forbidden", "FORBIDDEN"],
     ["NotFound", "NOT_FOUND"],
-    ["OrgRequired", "ORG_REQUIRED"],
+    ["BadRequest", "BAD_REQUEST"],
     ["Conflict", "CONFLICT"],
-    ["HttpApiDecodeError", "HTTP_API_DECODE_ERROR"],
   ])("%s → %s", (input, expected) => {
     expect(pascalToUpperSnake(input)).toBe(expected);
   });
@@ -56,29 +55,14 @@ describe(rewriteErrorResponse, () => {
 
   it("transforms multi-word PascalCase tag", async () => {
     const original = HttpServerResponse.jsonUnsafe(
-      { _tag: "OrgRequired", message: "No active organization" },
+      { _tag: "BadRequest", message: "Invalid request" },
       { status: 400 },
     );
     const result = await run(original);
     expect(parseBody(result)).toStrictEqual({
-      _tag: "OrgRequired",
-      code: "ORG_REQUIRED",
-      message: "No active organization",
-    });
-  });
-
-  it("transforms HttpApiDecodeError to VALIDATION_ERROR with issues", async () => {
-    const issues = [{ _tag: "Missing", path: ["name"], message: "is required" }];
-    const original = HttpServerResponse.jsonUnsafe(
-      { _tag: "HttpApiDecodeError", message: "Validation failed", issues },
-      { status: 400 },
-    );
-    const result = await run(original);
-    expect(parseBody(result)).toStrictEqual({
-      _tag: "HttpApiDecodeError",
-      code: "VALIDATION_ERROR",
-      message: "Validation failed",
-      issues,
+      _tag: "BadRequest",
+      code: "BAD_REQUEST",
+      message: "Invalid request",
     });
   });
 

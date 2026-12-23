@@ -18,6 +18,7 @@ const baseActor: CurrentActor = {
   projectRoles: {},
   source: "session",
   transport: "cookie",
+  cliSession: false,
   sessionId: "sess-test",
   actorEmail: "dev@example.com",
   isSuperadmin: false,

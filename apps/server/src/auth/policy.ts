@@ -193,8 +193,16 @@ const assertProtectedEnvironmentWritable = (
 
 // -- Matrix evaluation ---------------------------------------------------------
 
-const denied = (token: string, path: string) =>
-  new Forbidden({ message: `Insufficient permission: ${token} on ${path}` });
+// A path names the environment, that is the branch or channel, of its target.
+// Whoever cannot read the project is told no more than its id.
+const denied = (ctx: RoleContext, token: string, target: ObjectRef) => {
+  const projectId = projectIdOf(target);
+  const path =
+    projectId === null || projectRoleAtLeast(effectiveProjectRole(ctx, projectId), "reporter")
+      ? resolvePath(target)
+      : resolvePath({ kind: "project", projectId });
+  return new Forbidden({ message: `Insufficient permission: ${token} on ${path}` });
+};
 
 /**
  * Pure matrix decision (no owner/superadmin bypass — the caller applies it):
@@ -267,7 +275,7 @@ export const assertAccess = (
       return;
     }
     if (!matrixAllows(ctx, resource, action, objectTarget)) {
-      return yield* denied(`${resource}:${action}`, resolvePath(objectTarget));
+      return yield* denied(ctx, `${resource}:${action}`, objectTarget);
     }
     yield* assertProtectedEnvironmentWritable(ctx, action, objectTarget);
   });

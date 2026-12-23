@@ -1,20 +1,20 @@
-import { AuthContext, Authentication } from "@better-update/api";
-import { isRecord } from "@better-update/type-guards";
+import { AuthContext, Authentication, Forbidden, Unauthorized } from "@better-update/api";
+import { toDbNull } from "@better-update/type-guards";
+import { isAPIError } from "better-auth/api";
 import { Effect, Layer, Redacted } from "effect";
-import { HttpServerRequest } from "effect/http";
+import { HttpEffect, HttpServerRequest, HttpServerResponse } from "effect/http";
 
-import type { HttpServerResponse } from "effect/http";
 import type { unhandled } from "effect/Types";
 
 import { createAuth } from "../auth";
 import { cloudflareEnv } from "../cloudflare/context";
 import { CryptoServiceLive } from "../cloudflare/crypto-service";
-import { Forbidden, Unauthorized } from "../errors";
+import { AuthMetaRepo, AuthMetaRepoLive } from "../repositories/auth-meta";
 import { ProjectMemberRepo, ProjectMemberRepoLive } from "../repositories/project-members";
 import { RobotAccountRepo, RobotAccountRepoLive } from "../repositories/robot-accounts";
+import { isCliSession } from "./cli-session";
 import { ROBOT_BEARER_PREFIX } from "./constants";
 import { roleIsOwner } from "./owner";
-import { roleIsSuperadmin } from "./superadmin";
 
 import type { OrgRole, ProjectRole } from "../models";
 import type { AuthContextShape } from "./context";
@@ -22,97 +22,6 @@ import type { AuthContextShape } from "./context";
 // RobotAccountRepoLive needs CryptoService to construct itself, which merging
 // alone doesn't wire up — Layer.provide feeds CryptoServiceLive's output in.
 const ROBOT_LAYERS = RobotAccountRepoLive.pipe(Layer.provide(CryptoServiceLive));
-
-// ── Plugin API facade (types not inferred from betterAuth config) ──
-
-interface ActiveMember {
-  id: string;
-  role: string;
-  userId: string;
-  organizationId: string;
-}
-
-interface SessionResult {
-  session: Record<string, unknown>;
-  user: { id: string; name: string; email: string };
-}
-
-interface BetterAuthApi {
-  readonly getSession: (opts: { headers: Headers }) => Promise<SessionResult | null>;
-  readonly getActiveMember: (opts: { headers: Headers }) => Promise<ActiveMember | null>;
-}
-
-// Better Auth's api object is inferred from the plugin set at runtime. We
-// Assert the expected shape once per isolate; if a plugin is removed, this
-// Throws at first use and the error surfaces as a request failure — cleaner
-// Than silently returning a generic Unauthorized per call.
-const assertBetterAuthApi = (api: unknown): BetterAuthApi => {
-  if (
-    !isRecord(api) ||
-    typeof api["getSession"] !== "function" ||
-    typeof api["getActiveMember"] !== "function"
-  ) {
-    // eslint-disable-next-line functional/no-throw-statements -- bootstrap invariant; plugin misconfiguration is unrecoverable
-    throw new Error(
-      "Better Auth api is missing expected plugin methods (getSession / getActiveMember)",
-    );
-  }
-  // eslint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- runtime shape validated above; BetterAuthApi narrows Better Auth's opaque plugin object
-  return api as unknown as BetterAuthApi;
-};
-
-const authApi = Effect.gen(function* () {
-  const env = yield* cloudflareEnv;
-  return assertBetterAuthApi(createAuth(env).api);
-});
-
-const getSession = (headers: Headers) =>
-  Effect.gen(function* () {
-    const api = yield* authApi;
-    return yield* Effect.tryPromise({
-      try: async () => api.getSession({ headers }),
-      catch: () => new Unauthorized({ message: "Session verification failed" }),
-    });
-  });
-
-const getActiveMember = (headers: Headers) =>
-  Effect.gen(function* () {
-    const api = yield* authApi;
-    return yield* Effect.tryPromise({
-      try: async () => api.getActiveMember({ headers }),
-      catch: () =>
-        new Unauthorized({
-          message: "Not a member of the active organization",
-        }),
-    });
-  });
-
-// ── Approval gate ─────────────────────────────────────────────────
-
-interface UserAuthState {
-  readonly approved: boolean;
-  readonly isSuperadmin: boolean;
-}
-
-// Read the gate state straight from D1 rather than the session object: the
-// compact cookie cache may omit custom user fields (`approved`) and the Better
-// Auth `admin` plugin role, so trusting it risks a stale/missing value. A
-// single PK lookup per request, alongside the existing `getActiveMember` read.
-export const getUserAuthState = (userId: string) =>
-  Effect.gen(function* () {
-    const env = yield* cloudflareEnv;
-    const row = yield* Effect.tryPromise({
-      try: async () =>
-        env.DB.prepare(`SELECT "approved", "role" FROM "user" WHERE "id" = ?`)
-          .bind(userId)
-          .first<{ approved: number | null; role: string | null }>(),
-      catch: () => new Unauthorized({ message: "Failed to resolve account state" }),
-    });
-    return {
-      approved: row?.approved === 1,
-      isSuperadmin: roleIsSuperadmin(row?.role),
-    } satisfies UserAuthState;
-  });
 
 // ── Helpers ────────────────────────────────────────────────────────
 
@@ -155,99 +64,168 @@ export const resolveProjectRoles = (params: {
       )
     : Effect.succeed({});
 
-// ── Shared session resolver ───────────────────────────────────────
+// ── Sessions ──────────────────────────────────────────────────────
 
-// Resolve a Better Auth session from the request headers, regardless of which
-// transport carried it. The `bearer()` plugin rewrites `Authorization: Bearer
-// <session-token>` into the session cookie before `getSession` runs, so this
-// serves both the browser (cookie) and the CLI (bearer session token); only the
-// `transport` tag differs.
-const resolveSession = (transport: "bearer" | "cookie") =>
+const SESSION_COOKIE_PREFIX = "__Secure-better-auth.session_";
+const SESSION_TOKEN_COOKIE = `${SESSION_COOKIE_PREFIX}token`;
+const DONT_REMEMBER_COOKIE = "__Secure-better-auth.dont_remember";
+
+const LOGIN_REFUSED_MESSAGE =
+  "This login is no longer accepted. Run `better-update login`. In CI, use a robot token (BETTER_UPDATE_ROBOT).";
+
+/**
+ * How a session token arrived. Each kind names the only header Better Auth gets
+ * to see, so the kind that was checked is the kind that signed in: given both, a
+ * bearer token it cannot verify falls back to the cookie.
+ */
+type SessionCredential =
+  | { readonly transport: "bearer"; readonly token: string }
+  | { readonly transport: "cookie"; readonly cookie: string | null };
+
+const credentialHeaders = (credential: SessionCredential): Headers => {
+  if (credential.transport === "bearer") {
+    return new Headers({ authorization: `Bearer ${credential.token}` });
+  }
+  // `session_token` and its signed five-minute cache, `session_data`. The cache
+  // also carries a switch of organization over until every KV location shows it.
+  // `dont_remember` is a signed flag, not a credential: without it Better Auth
+  // renews a session that must stay short, such as an impersonation, to seven days.
+  const cookies = credential.cookie
+    ?.split(";")
+    .map((pair) => pair.trim())
+    .filter(
+      (pair) =>
+        pair.startsWith(SESSION_COOKIE_PREFIX) || pair.startsWith(`${DONT_REMEMBER_COOKIE}=`),
+    );
+  return new Headers(cookies ? { cookie: cookies.join("; ") } : {});
+};
+
+/**
+ * Whether Better Auth refused the session, rather than failed to read it. It
+ * answers `null` for an unknown or expired one and a 4xx for one that ends during
+ * the call; every other rejection is a KV or D1 failure, which must not tell a
+ * client to sign in again.
+ */
+export const isSessionRefusal = (cause: unknown): boolean =>
+  isAPIError(cause) && cause.statusCode < 500;
+
+const readSession = (credential: SessionCredential, options: { readonly refresh: boolean }) =>
   Effect.gen(function* () {
-    const request = yield* HttpServerRequest.HttpServerRequest;
-    const headers = toStandardHeaders(request.headers);
-
-    const session = yield* getSession(headers);
-
-    if (!session) {
-      return yield* new Unauthorized({ message: "Invalid session" });
+    const env = yield* cloudflareEnv;
+    const refused = new Unauthorized({
+      message: credential.transport === "bearer" ? LOGIN_REFUSED_MESSAGE : "Invalid session",
+    });
+    const getSession = (refresh: boolean) =>
+      Effect.tryPromise({
+        try: async () =>
+          createAuth(env).api.getSession({
+            headers: credentialHeaders(credential),
+            query: { disableRefresh: !refresh },
+            returnHeaders: true,
+          }),
+        catch: (cause) => cause,
+      });
+    const result = yield* getSession(options.refresh).pipe(
+      // Requests that arrive together renew the same KV keys, and KV rejects all
+      // but one write a second. The session is good without the renewal, which the
+      // next request does.
+      Effect.catch((error) =>
+        options.refresh && !isSessionRefusal(error) ? getSession(false) : Effect.fail(error),
+      ),
+      Effect.catch((error) => (isSessionRefusal(error) ? Effect.fail(refused) : Effect.die(error))),
+    );
+    if (!result.response) {
+      return yield* refused;
     }
+    const { session, user } = result.response;
+    // Only a CLI login may arrive as a bearer. Better Auth takes any session
+    // token that way, a stolen browser cookie included.
+    if (credential.transport === "bearer" && !isCliSession(session)) {
+      return yield* refused;
+    }
+    return {
+      session,
+      user,
+      sessionCookie: toDbNull(
+        result.headers
+          .getSetCookie()
+          .find((cookie) => cookie.startsWith(`${SESSION_TOKEN_COOKIE}=`)),
+      ),
+    };
+  });
 
-    // Dev-phase gate: a valid session is not enough — the user must be approved
-    // by a superadmin (superadmins are implicitly allowed). Checked before the
-    // active-org requirement so unapproved users are blocked uniformly, with or
-    // without an organization.
-    const authState = yield* getUserAuthState(session.user.id);
-    if (!authState.approved && !authState.isSuperadmin) {
+interface ResolvedActor {
+  readonly actor: AuthContextShape;
+  /** A renewed `session_token` cookie to hand to the browser. */
+  readonly sessionCookie: string | null;
+}
+
+const resolveSession = (credential: SessionCredential, options: { readonly refresh: boolean }) =>
+  Effect.gen(function* () {
+    const { session, user, sessionCookie } = yield* readSession(credential, options);
+
+    const orgId = toDbNull(session.activeOrganizationId);
+    const access = yield* AuthMetaRepo.pipe(
+      Effect.flatMap((repo) => repo.findSessionAccess({ userId: user.id, organizationId: orgId })),
+      Effect.provide(AuthMetaRepoLive),
+    );
+
+    // From here the credential is good, so a refusal is a 403: clients answer a
+    // 401 by asking for a new login, which would not help.
+
+    // Dev-phase gate: the user must be approved by a superadmin (superadmins are
+    // implicitly allowed). Checked before the active-org requirement so
+    // unapproved users are blocked uniformly, with or without an organization.
+    if (!access.approved && !access.isSuperadmin) {
       return yield* new Forbidden({
         message: "Account pending superadmin approval",
       });
     }
-
-    const rawOrgId = session.session["activeOrganizationId"];
-    const orgId = typeof rawOrgId === "string" ? rawOrgId : undefined;
     if (!orgId) {
-      return yield* new Unauthorized({
+      return yield* new Forbidden({
         message: "No active organization selected",
       });
     }
-
-    const rawSessionId = session.session["id"];
-    const sessionId = typeof rawSessionId === "string" ? rawSessionId : null;
-
-    const member = yield* getActiveMember(headers);
-
-    if (!member) {
-      return yield* new Unauthorized({
+    if (!access.member) {
+      return yield* new Forbidden({
         message: "Not a member of the active organization",
       });
     }
 
-    const orgRole = toOrgRole(member.role);
+    const orgRole = toOrgRole(access.member.role);
     const projectRoles = yield* resolveProjectRoles({
       organizationId: orgId,
       orgRole,
-      memberId: member.id,
+      memberId: access.member.id,
     }).pipe(Effect.provide(ProjectMemberRepoLive));
 
     return {
-      userId: session.user.id,
-      organizationId: orgId,
-      memberId: member.id,
-      role: member.role,
-      orgRole,
-      isOwner: orgRole === "owner",
-      projectRoles,
-      source: "session",
-      transport,
-      sessionId,
-      actorEmail: session.user.email,
-      isSuperadmin: authState.isSuperadmin,
-      robotId: null,
-    } as const satisfies AuthContextShape;
+      sessionCookie: credential.transport === "cookie" ? sessionCookie : null,
+      actor: {
+        userId: user.id,
+        organizationId: orgId,
+        memberId: access.member.id,
+        role: access.member.role,
+        orgRole,
+        isOwner: orgRole === "owner",
+        projectRoles,
+        source: "session",
+        transport: credential.transport,
+        cliSession: credential.transport === "bearer",
+        sessionId: session.id,
+        actorEmail: user.email,
+        isSuperadmin: access.isSuperadmin,
+        robotId: null,
+      },
+    } as const satisfies ResolvedActor;
   });
 
-// ── Bearer: robot account (CI) or session token (CLI) ──────────────
+// ── Robots ────────────────────────────────────────────────────────
 
-// One Authorization-bearer handler for both machine credentials. Tokens with
-// the robot bearer prefix resolve to an org-scoped, user-less actor; anything
-// else is treated as a Better Auth session token (the CLI's login token) and
-// resolved as a real user session via the `bearer()` plugin. An empty token
-// fails so Effect's security middleware falls through to the cookie scheme
-// (the browser dashboard).
-const resolveFromBearer = (token: Redacted.Redacted) => {
-  const key = Redacted.value(token);
-  if (key.length === 0) {
-    return Effect.fail(new Unauthorized({ message: "Missing bearer token" }));
-  }
-
-  if (!key.startsWith(ROBOT_BEARER_PREFIX)) {
-    return resolveSession("bearer");
-  }
-
-  return Effect.gen(function* () {
+const resolveRobot = (plaintext: string) =>
+  Effect.gen(function* () {
     const robotAccountRepo = yield* RobotAccountRepo;
-    const verified = yield* robotAccountRepo.verifyBearer({ plaintext: key });
+    const verified = yield* robotAccountRepo.verifyBearer({ plaintext });
     if (verified === null) {
       return yield* new Unauthorized({ message: "Invalid robot bearer secret" });
     }
@@ -258,55 +236,97 @@ const resolveFromBearer = (token: Redacted.Redacted) => {
     // that one membership row could, plus nothing org-administrative.
     // verifyBearer resolves the single (projectId → role) grant.
     return {
-      userId: null,
-      organizationId: verified.organizationId,
-      memberId: null,
-      role: null,
-      orgRole: "member",
-      isOwner: false,
-      projectRoles: { [verified.projectId]: verified.role },
-      source: "robot",
-      transport: "bearer",
-      sessionId: null,
-      // Attribution: the audit trail must distinguish WHICH robot acted, so the
-      // actor label carries the robot's name and `robotId` its stable id.
-      actorEmail: `robot:${verified.name}`,
-      isSuperadmin: false,
-      robotId: verified.id,
-    } as const satisfies AuthContextShape;
+      sessionCookie: null,
+      actor: {
+        userId: null,
+        organizationId: verified.organizationId,
+        memberId: null,
+        role: null,
+        orgRole: "member",
+        isOwner: false,
+        projectRoles: { [verified.projectId]: verified.role },
+        source: "robot",
+        transport: "bearer",
+        cliSession: false,
+        sessionId: null,
+        // Attribution: the audit trail must distinguish WHICH robot acted, so the
+        // actor label carries the robot's name and `robotId` its stable id.
+        actorEmail: `robot:${verified.name}`,
+        isSuperadmin: false,
+        robotId: verified.id,
+      },
+    } as const satisfies ResolvedActor;
   }).pipe(Effect.provide(ROBOT_LAYERS));
+
+// ── Resolver ──────────────────────────────────────────────────────
+
+const BEARER_PATTERN = /^bearer +(?<token>\S.*)$/iu;
+
+const readBearer = (headers: Headers): string | undefined => {
+  const authorization = headers.get("authorization");
+  return authorization === null
+    ? undefined
+    : BEARER_PATTERN.exec(authorization)?.groups?.["token"]?.trim();
 };
 
-// ── Cookie (browser session) ──────────────────────────────────────
-
-const resolveFromSession = (_cookie: Redacted.Redacted) => resolveSession("cookie");
+/**
+ * Who sent a request, by its headers alone: a robot, a CLI login (both bearer
+ * tokens) or a browser session (cookie). A bearer token decides by itself, and
+ * its refusal is the answer even when a session cookie came along. Shared by the
+ * management API and the raw routes beside it, so the approval, organization and
+ * membership checks cannot drift apart.
+ *
+ * `refresh: false` for a caller that cannot return the renewed cookie: a renewal
+ * the browser never sees uses up the one it would have got.
+ */
+export const resolveActor = (
+  headers: Headers,
+  options: { readonly refresh: boolean },
+): Effect.Effect<ResolvedActor, Forbidden | Unauthorized> => {
+  const token = readBearer(headers);
+  if (token === undefined) {
+    return resolveSession({ transport: "cookie", cookie: headers.get("cookie") }, options);
+  }
+  return token.startsWith(ROBOT_BEARER_PREFIX)
+    ? resolveRobot(token)
+    : resolveSession({ transport: "bearer", token }, options);
+};
 
 // ── Layer ──────────────────────────────────────────────────────────
+
+const authenticate = Effect.gen(function* () {
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  const { actor, sessionCookie } = yield* resolveActor(toStandardHeaders(request.headers), {
+    refresh: true,
+  });
+  if (sessionCookie !== null) {
+    // Better Auth renews a session once a day and expects the browser to get the
+    // cookie with the new lifetime. Only `session_token`: a late response that
+    // also carried `session_data` could undo a switch of organization. Set just
+    // before sending, so an error response carries it too.
+    yield* HttpEffect.appendPreResponseHandler((_request, response) =>
+      Effect.succeed(HttpServerResponse.setHeader(response, "set-cookie", sessionCookie)),
+    );
+  }
+  return actor;
+});
 
 // v4 security middleware WRAPS the endpoint instead of just returning a context:
 // each scheme receives the endpoint's response effect plus its decoded
 // credential, and is responsible for providing the service it declares
-// (`provides: AuthContext`). Both schemes share this adapter so the resolvers
-// above stay plain `credential -> AuthContextShape` effects.
-const provideAuthContext =
-  (
-    resolve: (
-      credential: Redacted.Redacted,
-    ) => Effect.Effect<
-      AuthContextShape,
-      Forbidden | Unauthorized,
-      HttpServerRequest.HttpServerRequest
-    >,
-  ) =>
-  (
-    httpEffect: Effect.Effect<HttpServerResponse.HttpServerResponse, unhandled, AuthContext>,
-    { credential }: { readonly credential: Redacted.Redacted },
-  ) =>
-    resolve(credential).pipe(
-      Effect.flatMap((context) => Effect.provideService(httpEffect, AuthContext, context)),
-    );
+// (`provides: AuthContext`). Effect tries the schemes in order and answers with
+// the last error. The bearer scheme fails on an empty token to pass the request
+// on; the cookie scheme resolves from the headers again, so a refused bearer
+// keeps its own message and is never retried as a cookie.
+type SecuredEndpoint = Effect.Effect<HttpServerResponse.HttpServerResponse, unhandled, AuthContext>;
+
+const provideActor = (endpoint: SecuredEndpoint) =>
+  authenticate.pipe(Effect.flatMap((actor) => Effect.provideService(endpoint, AuthContext, actor)));
 
 export const AuthenticationLive = Layer.succeed(Authentication, {
-  bearer: provideAuthContext(resolveFromBearer),
-  cookie: provideAuthContext(resolveFromSession),
+  bearer: (endpoint, { credential }: { readonly credential: Redacted.Redacted }) =>
+    Redacted.value(credential).length === 0
+      ? Effect.fail(new Unauthorized({ message: "Missing bearer token" }))
+      : provideActor(endpoint),
+  cookie: (endpoint) => provideActor(endpoint),
 });

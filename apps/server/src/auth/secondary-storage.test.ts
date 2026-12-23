@@ -1,4 +1,4 @@
-import { createKvSecondaryStorage } from "./secondary-storage";
+import { createKvSecondaryStorage, createReadOnlyKvSecondaryStorage } from "./secondary-storage";
 
 interface StoredEntry {
   readonly value: string;
@@ -38,60 +38,119 @@ describe(createKvSecondaryStorage, () => {
     ).resolves.toBeNull();
   });
 
-  it("counts up within the window", async () => {
-    const kv = createFakeKv();
-    const storage = createKvSecondaryStorage(kv.namespace);
-
-    await expect(storage.increment("ip:1", 10)).resolves.toBe(1);
-    await expect(storage.increment("ip:1", 10)).resolves.toBe(2);
-    await expect(storage.increment("ip:1", 10)).resolves.toBe(3);
+  // 512 bytes is the limit, and an accented letter takes two.
+  it.each([
+    ["of too many letters", "k".repeat(513)],
+    ["of too many accented letters", "\u00E9".repeat(257)],
+    ["with half a surrogate pair", "one-time-token:\uD800"],
+  ])("takes a key %s as one that is not there, except to write", async (_name, key) => {
+    const refuse = async () => {
+      throw new Error("KV refuses this key");
+    };
+    const storage = createKvSecondaryStorage({
+      get: refuse,
+      put: refuse,
+      delete: refuse,
+    } as unknown as KVNamespace);
+    await expect(storage.get(key)).resolves.toBeNull();
+    await expect(storage.getAndDelete(key)).resolves.toBeNull();
+    await expect(storage.delete(key)).resolves.toBeUndefined();
+    await expect(storage.set(key, "value")).rejects.toThrow("KV refuses");
+    await expect(storage.get("k".repeat(512))).rejects.toThrow("KV refuses");
   });
 
-  it("starts a new window once the old one has elapsed", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+  // KV rejects a shorter expiration, and Better Auth passes the remaining
+  // lifetime of a session, down to 0. A key without one would never expire.
+  it("floors a short TTL at KV's 60s minimum", async () => {
     const kv = createFakeKv();
     const storage = createKvSecondaryStorage(kv.namespace);
 
-    await expect(storage.increment("ip:1", 10)).resolves.toBe(1);
-    vi.advanceTimersByTime(9000);
-    await expect(storage.increment("ip:1", 10)).resolves.toBe(2);
-    vi.advanceTimersByTime(1001);
-    await expect(storage.increment("ip:1", 10)).resolves.toBe(1);
+    await storage.set("ending", "value", 0);
+    await storage.set("short", "value", 5);
+    await storage.set("long", "value", 300);
+    await storage.set("forever", "value");
 
-    vi.useRealTimers();
+    expect(kv.entries.get("ending")).toStrictEqual({ value: "value", expirationTtl: 60 });
+    expect(kv.entries.get("short")).toStrictEqual({ value: "value", expirationTtl: 60 });
+    expect(kv.entries.get("long")).toStrictEqual({ value: "value", expirationTtl: 300 });
+    expect(kv.entries.get("forever")).toStrictEqual({ value: "value", expirationTtl: undefined });
   });
 
-  // The window lives in the value, so it survives KV's 60s minimum expiration --
-  // and the key must always outlive the window it is bookkeeping for.
-  it("keeps the key alive at least as long as the window", async () => {
-    const kv = createFakeKv();
-    const storage = createKvSecondaryStorage(kv.namespace);
+  describe("a rejected write", () => {
+    const failingPut = (message: string, failures: number) => {
+      const kv = createFakeKv();
+      const put = vi.fn<(key: string, value: string) => Promise<void>>(async (...args) =>
+        kv.namespace.put(...args),
+      );
+      for (let count = 0; count < failures; count += 1) {
+        put.mockRejectedValueOnce(new Error(message));
+      }
+      return { ...kv, put, namespace: { ...kv.namespace, put } as unknown as KVNamespace };
+    };
 
-    await storage.increment("short", 10);
-    expect(kv.entries.get("short")?.expirationTtl).toBe(60);
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
 
-    await storage.increment("long", 300);
-    expect(kv.entries.get("long")?.expirationTtl).toBe(300);
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("is retried when KV reports two writes to one key within a second", async () => {
+      const kv = failingPut("KV PUT failed: 429 Too Many Requests", 2);
+      const written = createKvSecondaryStorage(kv.namespace).set("session", "token", 300);
+
+      await vi.advanceTimersByTimeAsync(999);
+      expect(kv.put).toHaveBeenCalledTimes(1);
+
+      await vi.runAllTimersAsync();
+      await written;
+      expect(kv.put).toHaveBeenCalledTimes(3);
+      expect(kv.entries.get("session")).toStrictEqual({ value: "token", expirationTtl: 300 });
+    });
+
+    it("reaches the caller when the retries fail too", async () => {
+      const kv = failingPut("KV PUT failed: 429 Too Many Requests", 3);
+      const written = createKvSecondaryStorage(kv.namespace).set("session", "token");
+
+      await Promise.all([expect(written).rejects.toThrow("429"), vi.runAllTimersAsync()]);
+      expect(kv.put).toHaveBeenCalledTimes(3);
+    });
+
+    it("is retried for a delete, which ends a session", async () => {
+      const kv = createFakeKv();
+      const remove = vi
+        .fn<(key: string) => Promise<void>>(async (key) => kv.namespace.delete(key))
+        .mockRejectedValueOnce(new Error("KV DELETE failed: 429 Too Many Requests"));
+      const storage = createKvSecondaryStorage({ ...kv.namespace, delete: remove });
+      await storage.set("session", "token");
+
+      await Promise.all([storage.delete("session"), vi.runAllTimersAsync()]);
+
+      expect(kv.entries.size).toBe(0);
+    });
+
+    it("is not retried for any other error", async () => {
+      const kv = failingPut("KV PUT failed: 400 Invalid key", 1);
+
+      await expect(createKvSecondaryStorage(kv.namespace).set("session", "token")).rejects.toThrow(
+        "400",
+      );
+      expect(kv.put).toHaveBeenCalledTimes(1);
+    });
   });
+});
 
-  // Re-writing without an expiration would clear the key's TTL and strand the
-  // counter forever, so every increment must restate one.
-  it("restates the expiration on every increment", async () => {
+describe(createReadOnlyKvSecondaryStorage, () => {
+  it("writes nothing on set but still consumes a key", async () => {
     const kv = createFakeKv();
-    const storage = createKvSecondaryStorage(kv.namespace);
+    await createKvSecondaryStorage(kv.namespace).set("challenge", "value");
+    const storage = createReadOnlyKvSecondaryStorage(kv.namespace);
 
-    await storage.increment("ip:1", 10);
-    await storage.increment("ip:1", 10);
+    await storage.set();
+    expect([...kv.entries.keys()]).toStrictEqual(["challenge"]);
 
-    expect(kv.entries.get("ip:1")?.expirationTtl).toBe(60);
-  });
-
-  it("restarts the count when the stored value is unreadable", async () => {
-    const kv = createFakeKv();
-    const storage = createKvSecondaryStorage(kv.namespace);
-    await storage.set("ip:1", "not json");
-
-    await expect(storage.increment("ip:1", 10)).resolves.toBe(1);
+    await expect(storage.getAndDelete("challenge")).resolves.toBe("value");
+    expect(kv.entries.size).toBe(0);
   });
 });

@@ -2,15 +2,41 @@ import { Effect } from "effect";
 import { HttpApiBuilder } from "effect/http-api";
 
 import { ManagementApi } from "../api";
-import { logAudit } from "../audit/logger";
+import { auditEntry, logAudit } from "../audit/logger";
 import { CurrentActor } from "../auth/current-actor";
+import { assertLiveSession } from "../auth/live-session";
 import { assertAccess } from "../auth/policy";
+import { effectiveProjectRole, projectRoleAtLeast } from "../auth/role-matrix";
 import { Conflict, Forbidden, NotFound } from "../errors";
 import { toApiCrudEffect } from "../http/to-api-effect";
 import { MemberRepo } from "../repositories/member-repo";
 import { OrgVaultRepo } from "../repositories/org-vault";
 import { ProjectMemberRepo } from "../repositories/project-members";
 import { reconcileVaultAccess } from "./reconcile-vault-access";
+
+// Bind a departure to the vault: drop the member's device wraps in this org and
+// flag the vault for rotation. Their cached vault key still matches the live vault
+// until an admin rotates, so credential-download paths fail closed until then (see
+// vault-lifecycle-revocation §3).
+const dropVaultAccess = (userId: string) =>
+  Effect.gen(function* () {
+    const ctx = yield* CurrentActor;
+    const vaultRepo = yield* OrgVaultRepo;
+    const droppedRecipients = yield* vaultRepo.dropDeviceWrapsForUser({
+      organizationId: ctx.organizationId,
+      userId,
+      reason: `member-removed:${userId}`,
+      now: new Date().toISOString(),
+    });
+    if (droppedRecipients.length > 0) {
+      yield* logAudit({
+        action: "vault.recipient.dropped",
+        resourceType: "vaultAccess",
+        resourceId: ctx.organizationId,
+        metadata: { reason: "member-removed", userId, droppedRecipients, rotationPending: true },
+      });
+    }
+  });
 
 export const MembersGroupLive = HttpApiBuilder.group(ManagementApi, "members", (handlers) =>
   handlers
@@ -28,6 +54,7 @@ export const MembersGroupLive = HttpApiBuilder.group(ManagementApi, "members", (
               message: "Only an owner can grant or revoke the admin role",
             });
           }
+          yield* assertLiveSession;
 
           const repo = yield* MemberRepo;
           const target = yield* repo.findInOrg({
@@ -75,7 +102,6 @@ export const MembersGroupLive = HttpApiBuilder.group(ManagementApi, "members", (
     .handle("remove", ({ params }) =>
       toApiCrudEffect(
         Effect.gen(function* () {
-          yield* assertAccess("member", "delete");
           const ctx = yield* CurrentActor;
           const repo = yield* MemberRepo;
 
@@ -89,63 +115,68 @@ export const MembersGroupLive = HttpApiBuilder.group(ManagementApi, "members", (
             return yield* new NotFound({ message: "Member not found" });
           }
 
+          // Anyone may leave: that is the only way out, since Better Auth's own
+          // leave route is disabled. Robots have no user id, so never match.
+          const isLeaving = target.userId === ctx.userId;
+          if (!isLeaving) {
+            yield* assertAccess("member", "delete");
+            if (target.role === "admin" && !ctx.isOwner && !ctx.isSuperadmin) {
+              return yield* new Forbidden({
+                message: "Only an owner or a platform superadmin can remove an admin",
+              });
+            }
+          }
+
           // Removing an owner is an action against the org's root principal, so only
           // an owner (or superadmin) may do it — a non-owner holding `member:delete`
           // must not be able to depose an owner (a de-escalation/sabotage vector).
           // Then the last-owner guard: ownership TRANSFER is out of scope (owner is
-          // set once at org creation), but the `countOwners <= 1` framing stays
-          // forward-compatible — a future transfer flow that creates a second owner
-          // could remove a redundant one, while the sole owner can never be removed.
+          // set once at org creation), but an operator can add a second owner, and a
+          // redundant one can be removed while the sole owner never can. Giving up
+          // the owner role is what claims the removal, so two owners who remove each
+          // other or leave together cannot both go. A removal that fails after it can
+          // be sent again: an owner may remove an admin, and anyone may leave.
           if (target.role === "owner") {
             if (!ctx.isOwner && !ctx.isSuperadmin) {
               return yield* new Forbidden({ message: "Only an owner can remove an owner" });
             }
-            const owners = yield* repo.countOwners({ organizationId: ctx.organizationId });
-            if (owners <= 1) {
-              return yield* new Conflict({ message: "Cannot remove the last owner" });
+            const released = yield* repo.releaseOwner({
+              id: params.id,
+              organizationId: ctx.organizationId,
+            });
+            if (!released) {
+              // Not the last owner when the same removal was sent twice: the other
+              // request took the role first, and both may finish.
+              const current = yield* repo.findInOrg({
+                id: params.id,
+                organizationId: ctx.organizationId,
+              });
+              if (current?.role === "owner") {
+                return yield* new Conflict({ message: "Cannot remove the last owner" });
+              }
             }
           }
 
-          yield* repo.remove({ id: params.id, organizationId: ctx.organizationId });
-
+          // The member row goes last: a failure before it leaves the person
+          // listed, and the removal can be sent again. Every step is idempotent.
+          yield* dropVaultAccess(target.userId);
           // Membership rows die with the member (GITLAB-RBAC-SPEC §4a).
-          const projectMembers = yield* ProjectMemberRepo;
-          yield* projectMembers.removeAllForPrincipal({
+          yield* repo.remove({
+            id: params.id,
             organizationId: ctx.organizationId,
-            principalType: "member",
-            principalId: params.id,
+            audit: yield* auditEntry({
+              action: "member.delete",
+              resourceType: "member",
+              resourceId: params.id,
+              metadata: { userId: target.userId, role: target.role, left: isLeaving },
+            }),
           });
 
-          yield* logAudit({
-            action: "member.delete",
-            resourceType: "member",
-            resourceId: params.id,
-          });
-
-          // Bind the departure to the vault: drop the removed member's device wraps
-          // in this org and flag the vault for rotation. Their cached vault key still
-          // matches the live vault until an admin rotates, so credential-download
-          // paths fail closed until then (see vault-lifecycle-revocation §3).
-          const vaultRepo = yield* OrgVaultRepo;
-          const droppedRecipients = yield* vaultRepo.dropDeviceWrapsForUser({
+          // A device the member linked after their wraps were dropped.
+          yield* reconcileVaultAccess({
             organizationId: ctx.organizationId,
-            userId: target.userId,
             reason: `member-removed:${target.userId}`,
-            now: new Date().toISOString(),
           });
-          if (droppedRecipients.length > 0) {
-            yield* logAudit({
-              action: "vault.recipient.dropped",
-              resourceType: "vaultAccess",
-              resourceId: ctx.organizationId,
-              metadata: {
-                reason: "member-removed",
-                userId: target.userId,
-                droppedRecipients,
-                rotationPending: true,
-              },
-            });
-          }
 
           return { deleted: 1 };
         }),
@@ -155,19 +186,23 @@ export const MembersGroupLive = HttpApiBuilder.group(ManagementApi, "members", (
       toApiCrudEffect(
         Effect.gen(function* () {
           // Same visibility as the member directory itself (member:read =
-          // any org member) — the summaries only reveal project names, which
-          // every member may already list.
+          // any org member), except that a project is only named to those who
+          // can read it, as in the project list.
           yield* assertAccess("member", "read");
           const ctx = yield* CurrentActor;
           const projectMembers = yield* ProjectMemberRepo;
           const summaries = yield* projectMembers.membershipSummariesByOrg({
             organizationId: ctx.organizationId,
           });
+          const canRead = (projectId: string) =>
+            ctx.isOwner ||
+            ctx.isSuperadmin ||
+            projectRoleAtLeast(effectiveProjectRole(ctx, projectId), "reporter");
           return {
             items: summaries.map((summary) => ({
               principalId: summary.principalId,
               allProjectsRole: summary.allProjectsRole,
-              projects: summary.projects.map((project) => project),
+              projects: summary.projects.filter((project) => canRead(project.projectId)),
             })),
           };
         }),
@@ -179,6 +214,7 @@ export const MembersGroupLive = HttpApiBuilder.group(ManagementApi, "members", (
           // Org-wide grants are org administration (like org-wide credential
           // bindings), not per-project maintainer work — hence member:update.
           yield* assertAccess("member", "update");
+          yield* assertLiveSession;
           const ctx = yield* CurrentActor;
           const repo = yield* MemberRepo;
           const target = yield* repo.findInOrg({
@@ -196,7 +232,7 @@ export const MembersGroupLive = HttpApiBuilder.group(ManagementApi, "members", (
             });
           }
           const projectMembers = yield* ProjectMemberRepo;
-          yield* projectMembers.upsertAllProjects({
+          const stored = yield* projectMembers.upsertAllProjects({
             id: crypto.randomUUID(),
             organizationId: ctx.organizationId,
             principalType: "member",
@@ -204,6 +240,10 @@ export const MembersGroupLive = HttpApiBuilder.group(ManagementApi, "members", (
             role: payload.role,
             now: new Date().toISOString(),
           });
+          // Removed from the organization since the check above.
+          if (!stored) {
+            return yield* new NotFound({ message: "Member not found" });
+          }
           yield* logAudit({
             action: "projectMember.all_projects_set",
             resourceType: "member",

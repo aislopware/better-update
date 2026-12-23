@@ -1,6 +1,8 @@
 import {
   isSuperadminEmail,
+  isUnverifiedIdentity,
   mayCreateOrganization,
+  newUserAccess,
   parseSuperadminEmails,
   roleIsSuperadmin,
 } from "./superadmin";
@@ -65,5 +67,58 @@ describe(mayCreateOrganization, () => {
     expect(mayCreateOrganization(unapproved, " superadmin ")).toBe(false);
     expect(mayCreateOrganization(superadmin, "superadmin")).toBe(true);
     expect(mayCreateOrganization({ approved: true, role: "user,admin" }, "superadmin")).toBe(true);
+  });
+});
+
+describe(newUserAccess, () => {
+  const live = { superadminEmails: parseSuperadminEmails("owner@example.com"), testMode: false };
+  const testing = { ...live, testMode: true };
+
+  it("promotes a superadmin address the provider verified", () => {
+    expect(newUserAccess({ email: "Owner@example.com", emailVerified: true }, live)).toStrictEqual({
+      role: "admin",
+      approved: true,
+    });
+  });
+
+  it("does not promote a superadmin address nobody verified", () => {
+    expect(newUserAccess({ email: "owner@example.com", emailVerified: false }, live)).toStrictEqual(
+      {},
+    );
+    expect(newUserAccess({ email: "owner@example.com" }, live)).toStrictEqual({});
+  });
+
+  it("leaves an ordinary user unapproved", () => {
+    expect(newUserAccess({ email: "user@example.com", emailVerified: true }, live)).toStrictEqual(
+      {},
+    );
+  });
+
+  it("approves everyone and promotes unverified superadmins in test mode", () => {
+    expect(newUserAccess({ email: "user@example.com" }, testing)).toStrictEqual({ approved: true });
+    expect(newUserAccess({ email: "owner@example.com" }, testing)).toStrictEqual({
+      role: "admin",
+      approved: true,
+    });
+  });
+});
+
+describe(isUnverifiedIdentity, () => {
+  const unverified = { emailVerified: false };
+
+  it.each(["create-user", "link-account"])("refuses %s with an unverified address", (action) => {
+    expect(isUnverifiedIdentity(unverified, { method: "oauth", action })).toBe(true);
+    expect(isUnverifiedIdentity({}, { method: "oauth", action })).toBe(true);
+    expect(isUnverifiedIdentity({ emailVerified: true }, { method: "oauth", action })).toBe(false);
+  });
+
+  it("lets an existing user sign in", () => {
+    expect(isUnverifiedIdentity(unverified, { method: "oauth", action: "sign-in" })).toBe(false);
+  });
+
+  it("does not apply to email/password", () => {
+    expect(
+      isUnverifiedIdentity(unverified, { method: "email-password", action: "create-user" }),
+    ).toBe(false);
   });
 });

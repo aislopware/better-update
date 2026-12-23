@@ -3,7 +3,10 @@ import { Context, Effect, Layer } from "effect";
 import type { AdminUserStatus } from "@better-update/api";
 import type { Expression, ExpressionBuilder, SqlBool } from "kysely";
 
-import { kyselyDb } from "../cloudflare/db";
+import { createAuth } from "../auth";
+import { cloudflareEnv } from "../cloudflare/context";
+import { d1Batch, kyselyDb } from "../cloudflare/db";
+import { containsText } from "./d1-helpers";
 
 import type { DB } from "../db/schema";
 
@@ -69,16 +72,12 @@ const userFilter =
   (params: { readonly status: AdminUserStatus | undefined; readonly search: string | undefined }) =>
   (eb: ExpressionBuilder<DB, "user">): Expression<SqlBool> => {
     const search = params.search?.trim();
-    const pattern = search !== undefined && search.length > 0 ? `%${search.toLowerCase()}%` : null;
     const conditions: (Expression<SqlBool> | null)[] = [
       params.status === "pending" ? eb("approved", "=", 0) : null,
       params.status === "approved" ? eb("approved", "=", 1) : null,
-      pattern === null
-        ? null
-        : eb.or([
-            eb(eb.fn<string>("lower", ["name"]), "like", pattern),
-            eb(eb.fn<string>("lower", ["email"]), "like", pattern),
-          ]),
+      search
+        ? eb.or([containsText(eb.ref("name"), search), containsText(eb.ref("email"), search)])
+        : null,
     ];
     return eb.and(
       conditions.filter((condition): condition is Expression<SqlBool> => condition !== null),
@@ -91,18 +90,13 @@ export const AdminUsersRepoLive = Layer.succeed(AdminUsersRepo, {
       const db = yield* kyselyDb;
       const where = userFilter({ status: params.status, search: params.search });
 
-      const countRow = yield* Effect.promise(async () =>
+      const [[countRow], rows] = yield* d1Batch([
         db
           .selectFrom("user")
           .where(where)
-          .select((eb) => eb.fn.countAll<number>().as("count"))
-          .executeTakeFirstOrThrow(),
-      );
-      const total = countRow.count;
-
-      // Pending (approved = 0) first, then newest, so users awaiting approval
-      // surface at the top of the "all" view.
-      const rows = yield* Effect.promise(async () =>
+          .select((eb) => eb.fn.countAll<number>().as("count")),
+        // Pending (approved = 0) first, then newest, so users awaiting approval
+        // surface at the top of the "all" view.
         db
           .selectFrom("user")
           .where(where)
@@ -110,26 +104,32 @@ export const AdminUsersRepoLive = Layer.succeed(AdminUsersRepo, {
           .orderBy("approved", "asc")
           .orderBy("created_at", "desc")
           .limit(params.limit)
-          .offset(params.offset)
-          .execute(),
-      );
+          .offset(params.offset),
+      ]);
 
-      return { items: rows.map(toRecord), total };
+      return { items: rows.map(toRecord), total: countRow?.count ?? 0 };
     }),
 
   setApproved: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
+      const env = yield* cloudflareEnv;
 
       const row = yield* Effect.promise(async () =>
-        db
-          .updateTable("user")
-          .set({ approved: params.approved ? 1 : 0 })
-          .where("id", "=", params.userId)
-          .returning(COLUMNS)
-          .executeTakeFirst(),
+        db.selectFrom("user").select(COLUMNS).where("id", "=", params.userId).executeTakeFirst(),
       );
+      if (!row) {
+        return null;
+      }
 
-      return row ? toRecord(row) : null;
+      // Through Better Auth, because each session in KV holds a copy of its user,
+      // and the web console decides by that copy. A plain update would keep an
+      // approved user waiting until they sign in again.
+      yield* Effect.promise(async () => {
+        const { internalAdapter } = await createAuth(env).$context;
+        await internalAdapter.updateUser(params.userId, { approved: params.approved });
+      });
+
+      return { ...toRecord(row), approved: params.approved };
     }),
 });

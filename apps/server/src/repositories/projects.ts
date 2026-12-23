@@ -1,16 +1,24 @@
 import { Context, Effect, Layer } from "effect";
-import { sql } from "kysely";
+import { chunk } from "es-toolkit";
 
-import type { ExpressionBuilder } from "kysely";
-
-import { d1Batch, kyselyDb } from "../cloudflare/db";
+import { d1Session } from "../cloudflare/context";
+import { D1_IN_PARAM_CHUNK, d1Batch, kyselyDb } from "../cloudflare/db";
 import { NotFound } from "../errors";
-import { d1RunWithUniqueCheck } from "./d1-helpers";
-import { projectFilter, sortColumns } from "./projects-sql";
+import { bindForBatch, d1RunWithUniqueCheck } from "./d1-helpers";
+import { buildMachineKeyDepartureQueries, droppedMachineKeyIds } from "./org-vault-departure";
+import {
+  projectColumns,
+  projectFilter,
+  projectRecordColumns,
+  projectWithDefaults,
+  sortColumns,
+  toProject,
+  toProjectRecord,
+} from "./projects-sql";
 
-import type { DB } from "../db/schema";
 import type { Conflict } from "../errors";
 import type { ProjectModel } from "../models";
+import type { NewProject } from "./projects-sql";
 
 // ── Port ──────────────────────────────────────────────────────────
 
@@ -27,14 +35,20 @@ export type ProjectSortOrder = "asc" | "desc";
 /** List filter over archival state. `"all"` ignores the `archived_at` column. */
 export type ProjectListStatus = "active" | "archived" | "all";
 
+/** What a bulk check needs of a project, without the per-project counts. */
+export type ProjectSummary = Pick<ProjectModel, "id" | "organizationId" | "name">;
+
+/** A project as stored, without the counts that a read of the project reports. */
+export type ProjectRecord = Omit<ProjectModel, "branchCount" | "channelCount" | "updateCount">;
+
 export interface ProjectRepository {
-  readonly insert: (params: {
-    readonly id: string;
-    readonly organizationId: string;
-    readonly name: string;
-    readonly slug: string;
-    readonly createdAt: string;
-  }) => Effect.Effect<void, Conflict>;
+  /**
+   * Create a project with its built-in environments, each a branch and a channel
+   * that serves it, and optionally its first maintainer. One atomic batch: a
+   * failure cannot leave a project without its channels, which a retry could not
+   * repair because the slug would be taken.
+   */
+  readonly insertWithDefaults: (params: NewProject) => Effect.Effect<void, Conflict>;
 
   readonly findByOrg: (params: {
     readonly organizationId: string;
@@ -57,7 +71,12 @@ export interface ProjectRepository {
     readonly offset: number;
   }) => Effect.Effect<{ readonly items: readonly ProjectModel[]; readonly total: number }>;
 
-  readonly findById: (params: { readonly id: string }) => Effect.Effect<ProjectModel, NotFound>;
+  readonly findById: (params: { readonly id: string }) => Effect.Effect<ProjectRecord, NotFound>;
+
+  /** With the counts, whose cost grows with every published update. */
+  readonly findByIdWithStats: (params: {
+    readonly id: string;
+  }) => Effect.Effect<ProjectModel, NotFound>;
 
   /**
    * All project ids. Drives the OTA reaper's per-project patch sweep prefix
@@ -68,11 +87,17 @@ export interface ProjectRepository {
   readonly findBySlug: (params: {
     readonly organizationId: string;
     readonly slug: string;
+  }) => Effect.Effect<ProjectRecord, NotFound>;
+
+  readonly findBySlugWithStats: (params: {
+    readonly organizationId: string;
+    readonly slug: string;
   }) => Effect.Effect<ProjectModel, NotFound>;
 
+  /** Projects by id, of any organization: the caller checks `organizationId`. */
   readonly findByIds: (params: {
     readonly ids: readonly string[];
-  }) => Effect.Effect<ReadonlyMap<string, ProjectModel>>;
+  }) => Effect.Effect<ReadonlyMap<string, ProjectSummary>>;
 
   readonly findOrgIdById: (params: { readonly id: string }) => Effect.Effect<string, NotFound>;
 
@@ -87,7 +112,15 @@ export interface ProjectRepository {
     readonly logoUrl: string | null;
   }) => Effect.Effect<void>;
 
-  readonly delete: (params: { readonly id: string }) => Effect.Effect<void>;
+  /**
+   * Delete a project and everything under it. Its robots go with it, so the same
+   * batch ends their vault access and flags each vault that held some for
+   * rotation. Returns the machine keys that lost a wrap.
+   */
+  readonly delete: (params: {
+    readonly id: string;
+    readonly organizationId: string;
+  }) => Effect.Effect<{ readonly droppedMachineKeyIds: readonly string[] }>;
 
   /**
    * The project's `archived_at` timestamp, or `null` when active (or absent).
@@ -120,88 +153,15 @@ export class ProjectRepo extends Context.Service<ProjectRepo, ProjectRepository>
 
 // ── D1 Adapter ────────────────────────────────────────────────────
 
-interface ProjectRow {
-  id: string;
-  organization_id: string;
-  name: string;
-  slug: string;
-  created_at: string;
-  last_activity_at: string;
-  archived_at: string | null;
-  logo_url: string | null;
-  branch_count: number | null;
-  channel_count: number | null;
-  update_count: number | null;
-}
-
-const toProject = (row: ProjectRow) =>
-  ({
-    id: row.id,
-    organizationId: row.organization_id,
-    name: row.name,
-    slug: row.slug,
-    createdAt: row.created_at,
-    lastActivityAt: row.last_activity_at,
-    archivedAt: row.archived_at,
-    logoUrl: row.logo_url,
-    // Correlated COUNT subqueries are typed `number | null` by Kysely; coerce to
-    // a plain number (a scalar COUNT subquery never actually returns null).
-    branchCount: Number(row.branch_count),
-    channelCount: Number(row.channel_count),
-    updateCount: Number(row.update_count),
-  }) satisfies ProjectModel;
-
-// The list/detail projection: base columns plus a COALESCE'd activity timestamp
-// and three correlated COUNT subqueries (branches / channels / updates per
-// project). The aliases match the keys `toProject` reads.
-const projectColumns = (eb: ExpressionBuilder<DB, "projects">) =>
-  [
-    "projects.id",
-    "projects.organization_id",
-    "projects.name",
-    "projects.slug",
-    "projects.created_at",
-    "projects.archived_at",
-    "projects.logo_url",
-    sql<string>`coalesce(${eb.ref("projects.last_activity_at")}, ${eb.ref("projects.created_at")})`.as(
-      "last_activity_at",
-    ),
-    eb
-      .selectFrom("branches")
-      .whereRef("branches.project_id", "=", "projects.id")
-      .select((row) => row.fn.countAll<number>().as("count"))
-      .as("branch_count"),
-    eb
-      .selectFrom("channels")
-      .whereRef("channels.project_id", "=", "projects.id")
-      .select((row) => row.fn.countAll<number>().as("count"))
-      .as("channel_count"),
-    eb
-      .selectFrom("updates")
-      .innerJoin("branches", "updates.branch_id", "branches.id")
-      .whereRef("branches.project_id", "=", "projects.id")
-      .select((row) => row.fn.countAll<number>().as("count"))
-      .as("update_count"),
-  ] as const;
-
 export const ProjectRepoLive = Layer.succeed(ProjectRepo, {
-  insert: (params) =>
+  insertWithDefaults: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
+      const session = yield* d1Session;
 
+      // Every id is new, so the slug is the only value that can collide.
       yield* d1RunWithUniqueCheck(
-        async () =>
-          db
-            .insertInto("projects")
-            .values({
-              id: params.id,
-              organization_id: params.organizationId,
-              name: params.name,
-              slug: params.slug,
-              created_at: params.createdAt,
-              last_activity_at: params.createdAt,
-            })
-            .execute(),
+        async () => session.batch(bindForBatch(session, projectWithDefaults(db, params))),
         `A project with slug "${params.slug}" already exists`,
       );
     }),
@@ -216,31 +176,47 @@ export const ProjectRepoLive = Layer.succeed(ProjectRepo, {
         params.idFilter,
       );
 
-      const countRow = yield* Effect.promise(async () =>
+      const [[countRow], rows] = yield* d1Batch([
         db
           .selectFrom("projects")
           .where(where)
-          .select((eb) => eb.fn.countAll<number>().as("count"))
-          .executeTakeFirstOrThrow(),
-      );
-      const total = countRow.count;
-
-      const rows = yield* Effect.promise(async () =>
+          .select((eb) => eb.fn.countAll<number>().as("count")),
         db
           .selectFrom("projects")
           .where(where)
           .select(projectColumns)
-          .orderBy(sortColumns[params.sort], params.order)
+          .orderBy(sortColumns[params.sort], (ob) => {
+            const item = params.sort === "name" ? ob.collate("nocase") : ob;
+            return params.order === "asc" ? item.asc() : item.desc();
+          })
           .orderBy("projects.id", params.order)
           .limit(params.limit)
-          .offset(params.offset)
-          .execute(),
-      );
+          .offset(params.offset),
+      ]);
 
-      return { items: rows.map(toProject), total };
+      return { items: rows.map(toProject), total: countRow?.count ?? 0 };
     }),
 
   findById: (params) =>
+    Effect.gen(function* () {
+      const db = yield* kyselyDb;
+
+      const row = yield* Effect.promise(async () =>
+        db
+          .selectFrom("projects")
+          .select(projectRecordColumns)
+          .where("projects.id", "=", params.id)
+          .executeTakeFirst(),
+      );
+
+      if (!row) {
+        return yield* new NotFound({ message: "Project not found" });
+      }
+
+      return toProjectRecord(row);
+    }),
+
+  findByIdWithStats: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
 
@@ -275,6 +251,26 @@ export const ProjectRepoLive = Layer.succeed(ProjectRepo, {
       const row = yield* Effect.promise(async () =>
         db
           .selectFrom("projects")
+          .select(projectRecordColumns)
+          .where("projects.organization_id", "=", params.organizationId)
+          .where("projects.slug", "=", params.slug)
+          .executeTakeFirst(),
+      );
+
+      if (!row) {
+        return yield* new NotFound({ message: "Project not found" });
+      }
+
+      return toProjectRecord(row);
+    }),
+
+  findBySlugWithStats: (params) =>
+    Effect.gen(function* () {
+      const db = yield* kyselyDb;
+
+      const row = yield* Effect.promise(async () =>
+        db
+          .selectFrom("projects")
           .select(projectColumns)
           .where("projects.organization_id", "=", params.organizationId)
           .where("projects.slug", "=", params.slug)
@@ -290,20 +286,28 @@ export const ProjectRepoLive = Layer.succeed(ProjectRepo, {
 
   findByIds: (params) =>
     Effect.gen(function* () {
-      if (params.ids.length === 0) {
-        return new Map<string, ProjectModel>();
-      }
-
       const db = yield* kyselyDb;
-      const rows = yield* Effect.promise(async () =>
-        db
-          .selectFrom("projects")
-          .select(projectColumns)
-          .where("projects.id", "in", params.ids)
-          .execute(),
+      const rows = yield* Effect.forEach(
+        chunk([...params.ids], D1_IN_PARAM_CHUNK),
+        (ids) =>
+          Effect.promise(async () =>
+            db
+              .selectFrom("projects")
+              .select(["id", "organization_id", "name"])
+              .where("id", "in", ids)
+              .execute(),
+          ),
+        { concurrency: "unbounded" },
       );
 
-      return new Map(rows.map((row) => [row.id, toProject(row)] as const));
+      return new Map(
+        rows
+          .flat()
+          .map((row) => [
+            row.id,
+            { id: row.id, organizationId: row.organization_id, name: row.name },
+          ]),
+      );
     }),
 
   findOrgIdById: (params) =>
@@ -358,8 +362,18 @@ export const ProjectRepoLive = Layer.succeed(ProjectRepo, {
           .execute(),
       );
 
-      // Cascade delete in FK dependency order
-      yield* d1Batch([
+      // Cascade delete in FK dependency order. The robots go with the project row,
+      // so their machine keys have to be resolved and dropped before it.
+      const { 2: credentialWraps, 3: envWraps } = yield* d1Batch([
+        ...buildMachineKeyDepartureQueries(db, {
+          organizationId: params.organizationId,
+          now: new Date().toISOString(),
+          reason: `project-delete:${params.id}`,
+          robotKeyIds: db
+            .selectFrom("robot_account")
+            .select("user_encryption_key_id")
+            .where("project_id", "=", params.id),
+        }),
         db
           .deleteFrom("update_assets")
           .where(
@@ -382,6 +396,7 @@ export const ProjectRepoLive = Layer.succeed(ProjectRepo, {
         db.deleteFrom("branches").where("project_id", "=", params.id),
         db.deleteFrom("projects").where("id", "=", params.id),
       ]);
+      return { droppedMachineKeyIds: droppedMachineKeyIds(credentialWraps, envWraps) };
     }),
 
   findArchivedAt: (params) =>

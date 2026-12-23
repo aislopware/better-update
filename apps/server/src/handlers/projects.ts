@@ -2,13 +2,13 @@ import { Effect } from "effect";
 import { HttpApiBuilder } from "effect/http-api";
 
 import { ManagementApi } from "../api";
+import { projectLogoKey, purgeProjectStorage } from "../application/purge-project-storage";
 import { logAudit } from "../audit/logger";
 import { CurrentActor } from "../auth/current-actor";
 import { assertOrgOwnership } from "../auth/ownership";
 import { assertPermission } from "../auth/permissions";
 import { assertAccess } from "../auth/policy";
 import { AssetStorage } from "../cloudflare/asset-storage";
-import { BuildRuntime } from "../cloudflare/build-runtime";
 import { cloudflareEnv } from "../cloudflare/context";
 import { createDirectUploadHeaders } from "../cloudflare/signed-url";
 import { PURGE_REPEAT_AFTER_MS, WorkersCache } from "../cloudflare/workers-cache";
@@ -17,14 +17,11 @@ import { BadRequest, Forbidden } from "../errors";
 import { toApiProject } from "../http/to-api";
 import { toApiBadRequestReadEffect, toApiCrudEffect } from "../http/to-api-effect";
 import { parsePagination } from "../lib/pagination";
-import { BranchRepo } from "../repositories/branches";
-import { ChannelRepo } from "../repositories/channels";
-import { ProjectMemberRepo } from "../repositories/project-members";
 import { ProjectRepo } from "../repositories/projects";
+import { auditDroppedMachineKeys } from "./audit-dropped-machine-keys";
 import { LOGO_UPLOAD_EXPIRY_SECONDS, logoRejectionReason } from "./logo-helpers";
 import { reconcileVaultAccess } from "./reconcile-vault-access";
 
-import type { BuildRuntimeService } from "../cloudflare/build-runtime";
 import type { ProjectSortKey, ProjectSortOrder } from "../repositories/projects";
 
 // The three built-in environments. Each new project is seeded one branch + one
@@ -32,17 +29,13 @@ import type { ProjectSortKey, ProjectSortOrder } from "../repositories/projects"
 // operational actions stay available). Mirrors the built-in environment entity.
 const DEFAULT_ENVIRONMENT_NAMES = ["development", "preview", "production"] as const;
 
-// Project logos live in the assets bucket under a fixed per-project key, served
-// publicly via the asset CDN.
-const logoR2Key = (projectId: string): string => `logos/${projectId}`;
-
 // Load + authorize a project for a logo write. Shared preamble of the three logo
 // handlers; returns the project so callers can echo it back with the new state.
 const loadProjectForLogoWrite = (id: string) =>
   Effect.gen(function* () {
     const repo = yield* ProjectRepo;
-    const project = yield* repo.findById({ id });
-    yield* assertOrgOwnership(project.organizationId);
+    const project = yield* repo.findByIdWithStats({ id });
+    yield* assertOrgOwnership(project.organizationId, "Project");
     yield* assertAccess("project", "update", { kind: "project", projectId: id });
     return project;
   });
@@ -55,7 +48,7 @@ const createLogoUploadUrlEffect = (id: string, contentType: string) =>
       const storage = yield* AssetStorage;
       // Build the key server-side — never trust a client-sent key — and sign the
       // content type so the direct upload must declare the same image type.
-      const key = logoR2Key(id);
+      const key = projectLogoKey(id);
       const uploadUrl = yield* storage.createUploadUrl({
         key,
         contentType,
@@ -80,7 +73,7 @@ const setLogoEffect = (id: string) =>
       const project = yield* loadProjectForLogoWrite(id);
 
       const storage = yield* AssetStorage;
-      const key = logoR2Key(id);
+      const key = projectLogoKey(id);
       const stored = yield* storage.headObject({ key });
       if (!stored) {
         return yield* new BadRequest({
@@ -118,42 +111,13 @@ const setLogoEffect = (id: string) =>
     }),
   );
 
-// Delete every object under one R2 prefix. Recursive rather than a v3
-// `Effect.iterate` loop: the delete invalidates the list cursor, so each round
-// re-lists from the start of the prefix until a page comes back untruncated.
-const purgePrefix = (runtime: BuildRuntimeService, prefix: string): Effect.Effect<void> =>
-  Effect.gen(function* () {
-    const listed = yield* runtime.listObjects({ prefix });
-    yield* runtime.deleteObjects({ keys: listed.objects.map((object) => object.key) });
-    if (listed.truncated) {
-      yield* purgePrefix(runtime, prefix);
-    }
-  });
-
-// The private builds bucket holds per-project objects whose D1 rows cascade
-// away with the project (build artifacts + debug symbols under builds/…,
-// update sourcemaps under sourcemaps/…). Their keys embed org + project ids,
-// so sweep the two prefixes BEFORE the row delete — afterwards no remaining
-// GC can rediscover them and the objects would leak forever.
-const purgeProjectBuildStorage = (organizationId: string, projectId: string) =>
-  Effect.gen(function* () {
-    const runtime = yield* BuildRuntime;
-    yield* Effect.forEach(
-      [`builds/${organizationId}/${projectId}/`, `sourcemaps/${organizationId}/${projectId}/`],
-      // Deleting invalidates list cursors, so re-list from the start of the
-      // prefix each round until a non-truncated page is reached.
-      (prefix) => purgePrefix(runtime, prefix),
-      { concurrency: 1 },
-    );
-  });
-
 const removeLogoEffect = (id: string) =>
   toApiCrudEffect(
     Effect.gen(function* () {
       const project = yield* loadProjectForLogoWrite(id);
 
       const storage = yield* AssetStorage;
-      yield* storage.deleteObjects({ keys: [logoR2Key(id)] });
+      yield* storage.deleteObjects({ keys: [projectLogoKey(id)] });
       const repo = yield* ProjectRepo;
       yield* repo.updateLogoUrl({ id, logoUrl: null });
 
@@ -173,12 +137,15 @@ const deleteProjectEffect = (id: string) =>
     Effect.gen(function* () {
       const projectRepo = yield* ProjectRepo;
       const project = yield* projectRepo.findById({ id });
-      yield* assertOrgOwnership(project.organizationId);
+      yield* assertOrgOwnership(project.organizationId, "Project");
       yield* assertAccess("project", "delete", { kind: "project", projectId: id });
-      yield* purgeProjectBuildStorage(project.organizationId, id);
-      const storage = yield* AssetStorage;
-      yield* storage.deleteObjects({ keys: [logoR2Key(id)] });
-      yield* projectRepo.delete({ id });
+      // Before the rows go: a failure here leaves a project that can be deleted
+      // again, a failure after them would leave objects nothing points to.
+      yield* purgeProjectStorage({ organizationId: project.organizationId, projectId: id });
+      const { droppedMachineKeyIds } = yield* projectRepo.delete({
+        id,
+        organizationId: project.organizationId,
+      });
 
       // The repo delete cascades every update row away, but Workers Cache
       // (in front of the Worker) still holds the project's full bundles by
@@ -193,6 +160,11 @@ const deleteProjectEffect = (id: string) =>
         resourceType: "project",
         resourceId: id,
         projectId: id,
+      });
+      yield* auditDroppedMachineKeys({
+        projectId: id,
+        reason: `project-delete:${id}`,
+        droppedMachineKeyIds,
       });
 
       // The delete cascades project_member rows, which can strip a member's
@@ -243,80 +215,56 @@ export const ProjectsGroupLive = HttpApiBuilder.group(ManagementApi, "projects",
             });
           }
           const repo = yield* ProjectRepo;
-          const branchRepo = yield* BranchRepo;
-          const channelRepo = yield* ChannelRepo;
           const id = crypto.randomUUID();
           const now = new Date().toISOString();
+          const environments = DEFAULT_ENVIRONMENT_NAMES.map((envName) => ({
+            name: envName,
+            branchId: crypto.randomUUID(),
+            channelId: crypto.randomUUID(),
+          }));
 
-          yield* repo.insert({
+          yield* repo.insertWithDefaults({
             id,
             organizationId: ctx.organizationId,
             name: payload.name,
             slug: payload.slug,
             createdAt: now,
+            // The creator becomes the project's maintainer (GITLAB-RBAC-SPEC
+            // §2a-1). Owner/admin are implicit maintainers everywhere; the row
+            // is written for plain members so a member-created project is
+            // immediately administrable by its creator. (Robots were refused
+            // above — they never create projects.)
+            maintainerMemberId: ctx.orgRole === "member" ? ctx.memberId : null,
+            environments,
           });
 
-          // The creator becomes the project's maintainer (GITLAB-RBAC-SPEC
-          // §2a-1). Owner/admin are implicit maintainers everywhere; the row
-          // is written for plain members so a member-created project is
-          // immediately administrable by its creator. (Robots were refused
-          // above — they never create projects.)
-          if (ctx.memberId !== null && ctx.orgRole === "member") {
-            const projectMembers = yield* ProjectMemberRepo;
-            yield* projectMembers.upsert({
-              id: crypto.randomUUID(),
-              organizationId: ctx.organizationId,
-              projectId: id,
-              principalType: "member",
-              principalId: ctx.memberId,
-              role: "maintainer",
-              now,
-            });
-          }
-
-          yield* logAudit({
-            action: "project.create",
-            resourceType: "project",
-            resourceId: id,
-            projectId: id,
-            metadata: { name: payload.name, slug: payload.slug },
-          });
-
-          yield* Effect.forEach(
-            DEFAULT_ENVIRONMENT_NAMES,
-            (envName) =>
-              Effect.gen(function* () {
-                const branchId = crypto.randomUUID();
-                yield* branchRepo.insert({
-                  id: branchId,
-                  projectId: id,
-                  name: envName,
-                  isBuiltin: true,
-                  createdAt: now,
-                });
-                yield* logAudit({
+          yield* Effect.all(
+            [
+              logAudit({
+                action: "project.create",
+                resourceType: "project",
+                resourceId: id,
+                projectId: id,
+                metadata: { name: payload.name, slug: payload.slug },
+              }),
+              ...environments.flatMap((environment) => [
+                logAudit({
                   action: "branch.create",
                   resourceType: "branch",
-                  resourceId: branchId,
+                  resourceId: environment.branchId,
                   projectId: id,
-                  metadata: { name: envName, projectId: id },
-                });
-
-                const channel = yield* channelRepo.insert({
-                  projectId: id,
-                  name: envName,
-                  branchId,
-                  isBuiltin: true,
-                });
-                yield* logAudit({
+                  metadata: { name: environment.name, projectId: id },
+                }),
+                logAudit({
                   action: "channel.create",
                   resourceType: "channel",
-                  resourceId: channel.id,
+                  resourceId: environment.channelId,
                   projectId: id,
-                  metadata: { name: envName, projectId: id },
-                });
-              }),
-            { concurrency: 1 },
+                  metadata: { name: environment.name, projectId: id },
+                }),
+              ]),
+            ],
+            { concurrency: "unbounded", discard: true },
           );
 
           return toApiProject({
@@ -373,8 +321,8 @@ export const ProjectsGroupLive = HttpApiBuilder.group(ManagementApi, "projects",
       toApiCrudEffect(
         Effect.gen(function* () {
           const repo = yield* ProjectRepo;
-          const project = yield* repo.findById({ id: params.id });
-          yield* assertOrgOwnership(project.organizationId);
+          const project = yield* repo.findByIdWithStats({ id: params.id });
+          yield* assertOrgOwnership(project.organizationId, "Project");
           yield* assertAccess("project", "read", { kind: "project", projectId: params.id });
           return toApiProject(project);
         }),
@@ -385,11 +333,11 @@ export const ProjectsGroupLive = HttpApiBuilder.group(ManagementApi, "projects",
         Effect.gen(function* () {
           const ctx = yield* CurrentActor;
           const repo = yield* ProjectRepo;
-          const project = yield* repo.findBySlug({
+          const project = yield* repo.findBySlugWithStats({
             organizationId: ctx.organizationId,
             slug: params.slug,
           });
-          yield* assertOrgOwnership(project.organizationId);
+          yield* assertOrgOwnership(project.organizationId, "Project");
           yield* assertAccess("project", "read", { kind: "project", projectId: project.id });
           return toApiProject(project);
         }),
@@ -399,8 +347,8 @@ export const ProjectsGroupLive = HttpApiBuilder.group(ManagementApi, "projects",
       toApiCrudEffect(
         Effect.gen(function* () {
           const repo = yield* ProjectRepo;
-          const project = yield* repo.findById({ id: params.id });
-          yield* assertOrgOwnership(project.organizationId);
+          const project = yield* repo.findByIdWithStats({ id: params.id });
+          yield* assertOrgOwnership(project.organizationId, "Project");
           yield* assertAccess("project", "update", { kind: "project", projectId: params.id });
           yield* repo.updateName({ id: params.id, name: payload.name });
 
@@ -426,8 +374,8 @@ export const ProjectsGroupLive = HttpApiBuilder.group(ManagementApi, "projects",
       toApiCrudEffect(
         Effect.gen(function* () {
           const repo = yield* ProjectRepo;
-          const project = yield* repo.findById({ id: params.id });
-          yield* assertOrgOwnership(project.organizationId);
+          const project = yield* repo.findByIdWithStats({ id: params.id });
+          yield* assertOrgOwnership(project.organizationId, "Project");
           // `allowArchived` so re-archiving an already-archived project is not
           // self-blocked by the read-only guard; it stays the archive-state gate.
           yield* assertAccess(
@@ -457,8 +405,8 @@ export const ProjectsGroupLive = HttpApiBuilder.group(ManagementApi, "projects",
       toApiCrudEffect(
         Effect.gen(function* () {
           const repo = yield* ProjectRepo;
-          const project = yield* repo.findById({ id: params.id });
-          yield* assertOrgOwnership(project.organizationId);
+          const project = yield* repo.findByIdWithStats({ id: params.id });
+          yield* assertOrgOwnership(project.organizationId, "Project");
           yield* assertAccess(
             "project",
             "update",

@@ -17,6 +17,7 @@ const provideAuth = (organizationId: string) =>
     projectRoles: {},
     source: "session",
     transport: "cookie",
+    cliSession: false,
     sessionId: "sess-test",
     actorEmail: "test@example.com",
     isSuperadmin: false,
@@ -36,21 +37,26 @@ describe(assertOrgOwnership, () => {
     }),
   );
 
-  it.effect("returns 'Resource not found' to prevent enumeration", () =>
+  it.effect("names the resource as its repository does, to prevent enumeration", () =>
     Effect.gen(function* () {
       expect.assertions(1);
-      const error = yield* assertOrgOwnership("org-other").pipe(provideAuth("org-1"), Effect.flip);
-      expect(error.message).toBe("Resource not found");
+      const error = yield* assertOrgOwnership("org-other", "Branch").pipe(
+        provideAuth("org-1"),
+        Effect.flip,
+      );
+      expect(error.message).toBe("Branch not found");
     }),
   );
 });
 
 const mockProjectRepo = (orgId: string | null) =>
   Effect.provideService(ProjectRepo, {
-    insert: () => Effect.void,
+    insertWithDefaults: () => Effect.void,
     findByOrg: () => Effect.succeed({ items: [], total: 0 }),
     findById: () => Effect.fail(new NotFound({ message: "Not found" })),
+    findByIdWithStats: () => Effect.fail(new NotFound({ message: "Not found" })),
     findBySlug: () => Effect.fail(new NotFound({ message: "Not found" })),
+    findBySlugWithStats: () => Effect.fail(new NotFound({ message: "Not found" })),
     findByIds: () => Effect.succeed(new Map()),
     listAllIds: () => Effect.succeed([]),
     findOrgIdById: () =>
@@ -59,7 +65,7 @@ const mockProjectRepo = (orgId: string | null) =>
         : Effect.succeed(orgId),
     updateName: () => Effect.void,
     updateLogoUrl: () => Effect.void,
-    delete: () => Effect.void,
+    delete: () => Effect.succeed({ droppedMachineKeyIds: [] }),
     findArchivedAt: () => Effect.succeed(null),
     setArchived: () => Effect.void,
     bumpLastActivity: () => Effect.void,
@@ -79,11 +85,11 @@ describe(assertProjectOwnership, () => {
         provideAuth("org-1"),
         Effect.flip,
       );
-      expect(error).toMatchObject({ _tag: "NotFound" });
+      expect(error).toMatchObject({ _tag: "NotFound", message: "Project not found" });
     }),
   );
 
-  it.effect("fails with NotFound when project belongs to different org", () =>
+  it.effect("fails with the same NotFound when project belongs to different org", () =>
     Effect.gen(function* () {
       expect.assertions(1);
       const error = yield* assertProjectOwnership("project-1").pipe(
@@ -93,7 +99,7 @@ describe(assertProjectOwnership, () => {
       );
       expect(error).toMatchObject({
         _tag: "NotFound",
-        message: "Resource not found",
+        message: "Project not found",
       });
     }),
   );

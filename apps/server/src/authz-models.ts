@@ -32,6 +32,8 @@ export type CredentialBindingType =
   | "androidUploadKeystore";
 
 export type AuditLogSource = "session" | "robot";
+/** What a stored row can hold: API keys are gone, their audit entries are not. */
+export type StoredAuditLogSource = AuditLogSource | "api-key";
 
 /** The authenticated actor a handler sees (via `CurrentActor` in auth/current-actor). */
 export interface CurrentActor {
@@ -49,6 +51,8 @@ export interface CurrentActor {
   readonly projectRoles: Readonly<Record<string, ProjectRole>>;
   readonly source: AuditLogSource;
   readonly transport: "bearer" | "cookie";
+  /** A login of the CLI: a session the server minted for it, sent as a bearer. */
+  readonly cliSession: boolean;
   readonly sessionId: string | null;
   readonly actorEmail: string;
   readonly isSuperadmin: boolean;

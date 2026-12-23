@@ -1,21 +1,32 @@
 import { passkey } from "@better-auth/passkey";
 import { betterAuth } from "better-auth";
-import { admin, bearer, oneTimeToken, organization } from "better-auth/plugins";
-import { Effect } from "effect";
+import { APIError } from "better-auth/api";
+import { admin, bearer, organization } from "better-auth/plugins";
 
-import { findFirstMembershipOrgId } from "./auth/memberships";
+import { organizationApprovalGate } from "./auth/approval-gate";
+import { CLI_SESSION_FIELDS, cliLogin } from "./auth/cli-session";
+import { authInputChecks } from "./auth/input-checks";
+import { MEMBER_PAGE_LIMIT, memberListLimit } from "./auth/member-list-limit";
+import { findFirstMembershipOrgId, readSessionAccess } from "./auth/memberships";
 import {
+  applyAcceptedInvitation,
   applyInvitationGrants,
-  seedProtectedEnvironments,
+  prepareNewOrganization,
   sweepInvitationGrants,
 } from "./auth/org-lifecycle";
+import { organizationDeletionHooks } from "./auth/organization-deletion";
 import { hashPassword, verifyPassword } from "./auth/password";
-import { createKvSecondaryStorage } from "./auth/secondary-storage";
-import { isSuperadminEmail, mayCreateOrganization, parseSuperadminEmails } from "./auth/superadmin";
-import { provideCloudflareEnv } from "./cloudflare/context";
-import { EmailServiceLive } from "./cloudflare/email-service";
-import { EmailService } from "./domain/email-service";
-import { renderInviteEmail } from "./lib/email-templates";
+import { authRateLimit } from "./auth/rate-limit";
+import {
+  createKvSecondaryStorage,
+  createReadOnlyKvSecondaryStorage,
+} from "./auth/secondary-storage";
+import {
+  isUnverifiedIdentity,
+  mayCreateOrganization,
+  newUserAccess,
+  parseSuperadminEmails,
+} from "./auth/superadmin";
 import { structuredLog } from "./middleware/logging";
 
 // Snake_case column mapping for the Better Auth `admin` plugin (role/banned use
@@ -63,6 +74,24 @@ const ORGANIZATION_PLUGIN_SCHEMA = {
   },
 } as const;
 
+// Better Auth's organization routes that change members, invitations or the
+// organization itself, or read its invitations. Their default access control
+// lets any admin mint, invite and depose admins, and they skip our vault
+// cleanup and audit log. The same work goes through the management API
+// (/api/invitations, /api/members, /api/organization). They answer 404;
+// server-side `auth.api.*` calls are not affected. A test fails when a library
+// upgrade adds an organization route that is not sorted into one list or the other.
+export const DISABLED_ORGANIZATION_PATHS = [
+  "/organization/invite-member",
+  "/organization/cancel-invitation",
+  "/organization/update-member-role",
+  "/organization/remove-member",
+  "/organization/leave",
+  "/organization/update",
+  "/organization/list-invitations",
+  "/organization/get-full-organization",
+];
+
 type AuthEnv = Env & {
   readonly GITHUB_CLIENT_ID?: string;
   readonly GITHUB_CLIENT_SECRET?: string;
@@ -99,16 +128,13 @@ type AuthEnv = Env & {
 // A user may create an organization only once approved (or if they are a
 // superadmin); `ORG_CREATION = "superadmin"` narrows that to superadmins alone.
 // Org creation runs through Better Auth's own routes, not our HttpApi
-// middleware, so it needs its own gate. Read straight from D1 rather than
-// trusting the session (the compact cookie cache may omit custom fields).
+// middleware, so it needs its own gate.
 const userMayCreateOrganization = async (env: AuthEnv, userId: string): Promise<boolean> => {
-  const row = await env.DB.prepare(`SELECT "approved", "role" FROM "user" WHERE "id" = ?`)
-    .bind(userId)
-    .first<{ approved: number | null; role: string | null }>();
-  if (!row) {
-    return false;
-  }
-  return mayCreateOrganization({ approved: row.approved === 1, role: row.role }, env.ORG_CREATION);
+  const access = await readSessionAccess(env.DB, { userId, organizationId: null });
+  return mayCreateOrganization(
+    { approved: access.approved, role: access.userRole },
+    env.ORG_CREATION,
+  );
 };
 
 const trimOptionalBinding = (value: string | undefined): string =>
@@ -127,7 +153,7 @@ export const isGoogleEnabled = (env: AuthEnv): boolean => {
   return id.length > 0 && secret.length > 0;
 };
 
-export const createAuth = (env: AuthEnv, ctx?: ExecutionContext) => {
+const buildAuth = (env: AuthEnv, secondaryStorage = createKvSecondaryStorage(env.SESSION_KV)) => {
   const githubClientId = trimOptionalBinding(env.GITHUB_CLIENT_ID);
   const githubClientSecret = trimOptionalBinding(env.GITHUB_CLIENT_SECRET);
   const githubEnabled = githubClientId.length > 0 && githubClientSecret.length > 0;
@@ -164,6 +190,11 @@ export const createAuth = (env: AuthEnv, ctx?: ExecutionContext) => {
     ...(webauthnEnabled
       ? { trustedOrigins: [...new Set([env.BETTER_AUTH_URL, ...webauthnOrigins])] }
       : {}),
+    disabledPaths: DISABLED_ORGANIZATION_PATHS,
+    // A failed OAuth sign-in lands on our login page with `error` in the query,
+    // not on Better Auth's own error page.
+    onAPIError: { errorURL: `${env.BETTER_AUTH_URL}/auth/login` },
+    rateLimit: { enabled: !testMode, ...authRateLimit(env) },
     database: env.DB,
     logger: testMode ? { disabled: true } : undefined,
 
@@ -196,11 +227,29 @@ export const createAuth = (env: AuthEnv, ctx?: ExecutionContext) => {
           input: false,
         },
       },
+      validateUserInfo: ({ user, source }) => {
+        if (testMode || !isUnverifiedIdentity(user, source)) {
+          return undefined;
+        }
+        structuredLog("warn", "Sign-in refused: the provider has not verified the email", {
+          provider: source.oauth?.providerId,
+          action: source.action,
+        });
+        return {
+          error: "email_not_verified",
+          errorDescription:
+            "Your email address is not verified at the provider. Verify it there, then sign in again.",
+        };
+      },
     },
 
     session: {
       expiresIn: 60 * 60 * 24 * 7,
       updateAge: 60 * 60 * 24,
+      // How recent a sign-in must be to list sessions, start a CLI login or delete
+      // an organization.
+      freshAge: 60 * 60 * 24,
+      additionalFields: CLI_SESSION_FIELDS,
       cookieCache: {
         enabled: true,
         maxAge: 300,
@@ -217,14 +266,12 @@ export const createAuth = (env: AuthEnv, ctx?: ExecutionContext) => {
     },
 
     account: {
-      accountLinking: {
-        enabled: true,
-        trustedProviders: [
-          "credential",
-          ...(githubEnabled ? (["github"] as const) : []),
-          ...(googleEnabled ? (["google"] as const) : []),
-        ],
-      },
+      // Nothing in the product reads these tokens, so they need not sit in D1 as
+      // plain text. A row written before this is rewritten at the next sign-in.
+      encryptOAuthTokens: true,
+      // No `trustedProviders`: a provider listed there links without a verified
+      // address. A verified one links by itself.
+      accountLinking: { enabled: true },
       fields: {
         userId: "user_id",
         accountId: "account_id",
@@ -247,40 +294,55 @@ export const createAuth = (env: AuthEnv, ctx?: ExecutionContext) => {
       },
     },
 
-    secondaryStorage: createKvSecondaryStorage(env.SESSION_KV),
+    secondaryStorage,
 
     plugins: [
       organization({
         allowUserToCreateOrganization: async (user) => userMayCreateOrganization(env, user.id),
         organizationLimit: 5,
-        membershipLimit: 100,
+        // Also the page length of a member list that names no limit.
+        membershipLimit: MEMBER_PAGE_LIMIT,
         creatorRole: "owner",
-        // Fine-grained authz is the IAM policy/group model (auth/policy.ts), not
-        // better-auth roles. The org creator gets `member.role = "owner"` (root).
-        // No custom `ac`/`roles` is configured, so this plugin keeps its DEFAULT
-        // org AC (owner|admin|member). The unified-authz clients (web/CLI) do NOT
-        // call its invite-member / update-member-role / remove-member / org-update
-        // routes — those moved to IAM-gated ManagementApi endpoints (/api/invitations,
-        // /api/members, PATCH /api/organization) — but the routes stay LIVE and
-        // owner-reachable. They are authz-neutral: a member.role written here (e.g.
-        // "admin" via the default-AC invite route) grants NOTHING in the IAM gate
-        // (only "owner" is read, for the root bypass) and the Members table renders
-        // any non-owner role as "Member". Tightening invitable roles via a custom
-        // `ac` is optional hardening.
-        //
-        // INTENTIONALLY left on better-auth (NOT migrated to IAM):
-        //   - org CREATE: a pre-org platform gate (allowUserToCreateOrganization,
-        //     superadmin-approval); IAM cannot evaluate it — no actor/org context yet.
-        //   - org DELETE: stays owner-only here because its destructive cross-table
-        //     cascade (projects [no org-cascade FK], api keys [no FK], + their
-        //     children) is delegated to better-auth's deleteOrganization. Reimplementing
-        //     that cascade in an IAM endpoint is deferred (see permissions.ts).
+        // `member.role` (owner | admin | member) is what the authorization gate
+        // reads (auth/role-matrix.ts), and only our own endpoints may write it:
+        // see DISABLED_ORGANIZATION_PATHS. Two writes stay here:
+        //   - create: there is no organization to check permissions in yet, so
+        //     `allowUserToCreateOrganization` is its gate.
+        //   - delete: owner only, by the plugin's access control. The deletion
+        //     hooks do the actual work.
         organizationHooks: {
-          afterCreateOrganization: async ({ organization: org }) => {
-            await seedProtectedEnvironments(env.DB, org.id);
+          // Called for the owner of a new organization only: an accepted invitation
+          // adds its member without it.
+          beforeAddMember: async ({ organization: org }) => {
+            await prepareNewOrganization(env.DB, org.id);
+          },
+          // Better Auth checks this when it invites, not when it accepts, and an
+          // invitation can outlive the moment its recipient joined another way.
+          beforeAcceptInvitation: async ({ invitation, user }) => {
+            const { member } = await readSessionAccess(env.DB, {
+              userId: user.id,
+              organizationId: invitation.organizationId,
+            });
+            if (member !== null) {
+              // Perhaps from an earlier try that failed after the membership was
+              // stored and before its project roles were.
+              await applyInvitationGrants(env.DB, {
+                invitationId: invitation.id,
+                organizationId: invitation.organizationId,
+                memberId: member.id,
+                actorEmail: user.email,
+              });
+              // eslint-disable-next-line functional/no-throw-statements, functional/no-promise-reject -- a hook refuses the request by throwing
+              throw new APIError("CONFLICT", {
+                message: "You are already a member of this organization.",
+                code: "ALREADY_A_MEMBER",
+                // The console opens it, as after an accept.
+                organizationId: invitation.organizationId,
+              });
+            }
           },
           afterAcceptInvitation: async ({ invitation, member, user }) => {
-            await applyInvitationGrants(env.DB, {
+            await applyAcceptedInvitation(env.DB, {
               invitationId: invitation.id,
               organizationId: invitation.organizationId,
               memberId: member.id,
@@ -290,56 +352,21 @@ export const createAuth = (env: AuthEnv, ctx?: ExecutionContext) => {
           afterRejectInvitation: async ({ invitation }) => {
             await sweepInvitationGrants(env.DB, invitation.id);
           },
-          afterCancelInvitation: async ({ invitation }) => {
-            await sweepInvitationGrants(env.DB, invitation.id);
-          },
-        },
-        sendInvitationEmail: async (data) => {
-          const acceptUrl = `${env.BETTER_AUTH_URL}/accept-invitation?id=${data.id}`;
-          const inviterTrimmed = data.inviter.user.name.trim();
-          const inviterName = inviterTrimmed.length > 0 ? inviterTrimmed : data.inviter.user.email;
-          const rendered = renderInviteEmail({
-            inviterName,
-            organizationName: data.organization.name,
-            recipientEmail: data.email,
-            role: data.role,
-            acceptUrl,
-          });
-
-          const program = Effect.gen(function* () {
-            const emailService = yield* EmailService;
-            yield* emailService.send({
-              from: env.EMAIL_SENDER_ADDRESS,
-              to: data.email,
-              subject: rendered.subject,
-              html: rendered.html,
-              text: rendered.text,
-            });
-          }).pipe(
-            Effect.provide(EmailServiceLive),
-            Effect.catch((error) =>
-              Effect.sync(() => {
-                structuredLog("error", "sendInvitationEmail failed", {
-                  invitationId: data.id,
-                  recipient: data.email,
-                  cause: error.cause instanceof Error ? error.cause.message : String(error.cause),
-                });
-              }),
-            ),
-          );
-
-          await Effect.runPromise(provideCloudflareEnv(program, env));
+          ...organizationDeletionHooks(env),
         },
         schema: ORGANIZATION_PLUGIN_SCHEMA,
       }),
       // CLI session auth: `bearer` lets a Better Auth session token ride on the
       // `Authorization: Bearer` header (its before-hook rewrites it into the
       // session cookie so `getSession` resolves it; its after-hook surfaces the
-      // token via `set-auth-token` on sign-in/verify). `oneTimeToken` is the
+      // token via `set-auth-token` on sign-in/verify). `cliLogin` is the
       // browser→CLI handoff: the dashboard mints a short-lived token the CLI
-      // exchanges for a session. See docs/specs/build/02-credential-vault.md.
+      // exchanges for a session of its own. See docs/specs/build/02-credential-vault.md.
       bearer(),
-      oneTimeToken({ expiresIn: 3 }),
+      cliLogin(env.DB),
+      organizationApprovalGate(env.DB),
+      authInputChecks(),
+      memberListLimit(),
       // Global (cross-org) role + ban bookkeeping. `role: "admin"` marks a
       // superadmin who can approve users from the dashboard `/admin` page.
       // Columns: see migration 0053 (ban_reason/ban_expires/impersonated_by are
@@ -368,27 +395,19 @@ export const createAuth = (env: AuthEnv, ctx?: ExecutionContext) => {
     databaseHooks: {
       user: {
         create: {
-          // Bootstrap: a user whose email is in SUPERADMIN_EMAILS is promoted to
-          // global admin and auto-approved on first sign-up. Everyone else keeps
-          // the `approved` default (false) and stays gated until approved.
-          // eslint-disable-next-line typescript/require-await -- better-auth's create.before type requires a Promise return; the bootstrap check is synchronous
-          before: async (user) => {
-            if (isSuperadminEmail(user.email, superadminEmails)) {
-              return { data: { ...user, role: "admin", approved: true } };
-            }
-            // Email/password sign-up only runs in TEST_MODE; auto-approve those
-            // users so the e2e/integration suites exercise the app as approved
-            // users. Real (OAuth) sign-ups stay gated until a superadmin approves.
-            if (testMode) {
-              return { data: { ...user, approved: true } };
-            }
-            return { data: user };
-          },
+          // eslint-disable-next-line typescript/require-await -- better-auth's create.before type requires a Promise return; the check is synchronous
+          before: async (user) => ({
+            data: { ...user, ...newUserAccess(user, { superadminEmails, testMode }) },
+          }),
         },
       },
       session: {
         create: {
           before: async (session) => {
+            // A CLI login starts in the organization of the browser session.
+            if (session["activeOrganizationId"]) {
+              return { data: session };
+            }
             const organizationId = await findFirstMembershipOrgId(env.DB, session.userId);
             if (organizationId === null) {
               return { data: session };
@@ -403,10 +422,13 @@ export const createAuth = (env: AuthEnv, ctx?: ExecutionContext) => {
 
     advanced: {
       useSecureCookies: true,
+      // Cloudflare always sets exactly one address here. It appends to a
+      // client-sent X-Forwarded-For (the default), and Better Auth ignores a
+      // header that holds several addresses.
+      ipAddress: { ipAddressHeaders: ["cf-connecting-ip"] },
       // D1 migrations own the schema. Left on, better-auth introspects every
-      // table (sqlite_master + pragma_table_info + index_list per table) on
-      // each auth instance, which is one per request here, and auth requests
-      // wait for it: round trips to the primary on every authenticated call.
+      // table (sqlite_master + pragma_table_info + index_list per table) for
+      // each auth instance, and auth requests wait for it.
       database: { validateSchema: false },
       // Share the session cookie across the dashboard + vault sibling origins so
       // the vault origin (which calls /api same-origin) carries the dashboard
@@ -416,15 +438,41 @@ export const createAuth = (env: AuthEnv, ctx?: ExecutionContext) => {
       ...(webauthnCookieDomain.length > 0
         ? { crossSubDomainCookies: { enabled: true, domain: webauthnCookieDomain } }
         : {}),
-      ...(ctx
-        ? {
-            backgroundTasks: {
-              handler: (promise: Promise<unknown>) => {
-                ctx.waitUntil(promise);
-              },
-            },
-          }
-        : {}),
     },
   });
 };
+
+type Auth = ReturnType<typeof buildAuth>;
+
+const readyAuth = new WeakMap<AuthEnv, Auth>();
+
+/**
+ * The Better Auth instance for an environment, one per isolate: building one
+ * costs more than reading a session. Every option comes from `env`; nothing here
+ * may hold on to a request. An instance is shared only once it has started up,
+ * because in Workers a request that awaits another request's pending promise can
+ * hang when that one is cancelled.
+ */
+export const createAuth = (env: AuthEnv): Auth => {
+  const ready = readyAuth.get(env);
+  if (ready) {
+    return ready;
+  }
+  const auth = buildAuth(env);
+  auth.$context.then(
+    () => {
+      readyAuth.set(env, auth);
+    },
+    // The request that built it reports the failure.
+    () => undefined,
+  );
+  return auth;
+};
+
+/**
+ * Auth instance for the env-vault step-up. `verifyPasskeyAuthentication` is a
+ * sign-in: it always calls `createSession`, and a step-up must not leave that
+ * extra session behind.
+ */
+export const createStepUpAuth = (env: AuthEnv) =>
+  buildAuth(env, createReadOnlyKvSecondaryStorage(env.SESSION_KV));

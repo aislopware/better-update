@@ -1,7 +1,11 @@
 import { toDbNull } from "@better-update/type-guards";
 import { Context, Effect, Layer } from "effect";
 
+import { readSessionAccess } from "../auth/memberships";
+import { cloudflareEnv } from "../cloudflare/context";
 import { kyselyDb } from "../cloudflare/db";
+
+import type { SessionAccess } from "../auth/memberships";
 
 export interface AuthMetaUser {
   readonly id: string;
@@ -18,6 +22,11 @@ export interface AuthMetaOrganization {
 export interface AuthMetaRepository {
   readonly findUserById: (id: string) => Effect.Effect<AuthMetaUser | null>;
   readonly findOrganizationById: (id: string) => Effect.Effect<AuthMetaOrganization | null>;
+  /** Account state and membership of the active organization, for the auth middleware. */
+  readonly findSessionAccess: (params: {
+    readonly userId: string;
+    readonly organizationId: string | null;
+  }) => Effect.Effect<SessionAccess>;
 }
 
 export class AuthMetaRepo extends Context.Service<AuthMetaRepo, AuthMetaRepository>()(
@@ -48,5 +57,10 @@ export const AuthMetaRepoLive = Layer.succeed(AuthMetaRepo, {
           .executeTakeFirst(),
       );
       return toDbNull(row);
+    }),
+  findSessionAccess: (params) =>
+    Effect.gen(function* () {
+      const env = yield* cloudflareEnv;
+      return yield* Effect.promise(async () => readSessionAccess(env.DB, params));
     }),
 });

@@ -17,7 +17,7 @@ import { Effect } from "effect";
 import { Forbidden } from "../errors";
 import { AppleTeamRepo } from "../repositories/apple-teams";
 import { ProjectCredentialBindingRepo } from "../repositories/project-credential-bindings";
-import { bindingHint } from "./binding-hint";
+import { bindingHint, sharedCredentialDeleteDenied } from "./binding-hint";
 import { CurrentActor } from "./current-actor";
 import {
   boundCredentialAllowed,
@@ -150,22 +150,20 @@ export const filterByAppleTeamRead = <T>(
     if (ctx.isSuperadmin || ctx.isOwner || ctx.orgRole === "admin") {
       return items;
     }
-    const teams = yield* (yield* AppleTeamRepo).listByOrg({
-      organizationId: ctx.organizationId,
-    });
+    const teamRepo = yield* AppleTeamRepo;
     const bindings = yield* ProjectCredentialBindingRepo;
-    const teamBindings = yield* bindings.boundProjectIdsByResource({
-      organizationId: ctx.organizationId,
-      resourceType: "appleTeam",
-    });
+    const { organizationId } = ctx;
     const teamlessBindingIdOf = opts?.teamlessBindingIdOf;
-    const ascKeyBindings =
-      teamlessBindingIdOf === undefined
-        ? {}
-        : yield* bindings.boundProjectIdsByResource({
-            organizationId: ctx.organizationId,
-            resourceType: "ascApiKey",
-          });
+    const [teams, teamBindings, ascKeyBindings] = yield* Effect.all(
+      [
+        teamRepo.listByOrg({ organizationId }),
+        bindings.boundProjectIdsByResource({ organizationId, resourceType: "appleTeam" }),
+        teamlessBindingIdOf === undefined
+          ? Effect.succeed<Readonly<Record<string, readonly string[]>>>({})
+          : bindings.boundProjectIdsByResource({ organizationId, resourceType: "ascApiKey" }),
+      ],
+      { concurrency: "unbounded" },
+    );
     const teamRowIds = new Set(teams.map((team) => team.id));
     return items.filter((item) => {
       const rowId = teamRowIdOf(item);
@@ -189,7 +187,8 @@ export const filterByAppleTeamRead = <T>(
  * (cascading from its team) and enforce the (protected-aware) bound-rank
  * ladder. `credentialIsProtected` is the row's OWN flag — the team's flag
  * does not raise the gate here; it only guards team-level interactions like
- * creating new credentials ({@link assertAppleCredentialCreate}).
+ * creating new credentials ({@link assertAppleCredentialCreate}). A credential
+ * whose binding covers all projects is only deleted by an admin.
  * Owner/superadmin/org-admin skip the lookups — the gate would bypass
  * anyway. For TEAM-LESS ASC keys pass `ascApiKeyId` so their own binding set
  * applies; other team-less rows are admin-only.
@@ -206,13 +205,24 @@ export const assertAppleCredentialAccess = (params: {
       return;
     }
     const isProtected = params.credentialIsProtected;
+    const binding = bindingRefOf(params);
     const bound = yield* resolveBoundProjectIds({
       organizationId: ctx.organizationId,
       appleTeamRowId: params.appleTeamRowId,
       ascApiKeyId: params.ascApiKeyId,
     });
     if (!holdsCredentialRank(ctx, params.action, isProtected, bound)) {
-      return yield* credentialDenied(params.action, isProtected, bindingRefOf(params));
+      return yield* credentialDenied(params.action, isProtected, binding);
+    }
+    if (params.action === "delete" && binding !== undefined) {
+      const repo = yield* ProjectCredentialBindingRepo;
+      const allProjects = yield* repo.findAllProjectsBinding({
+        organizationId: ctx.organizationId,
+        ...binding,
+      });
+      if (allProjects !== null) {
+        return yield* sharedCredentialDeleteDenied("appleCredential");
+      }
     }
   });
 

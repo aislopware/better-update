@@ -7,22 +7,25 @@ import type { Invitation } from "@better-update/api";
 import { ManagementApi } from "../api";
 import { logAudit } from "../audit/logger";
 import { CurrentActor } from "../auth/current-actor";
+import { assertLiveSession } from "../auth/live-session";
 import { assertAccess } from "../auth/policy";
 import { effectiveProjectRole, projectRoleAtLeast } from "../auth/role-matrix";
 import { cloudflareEnv } from "../cloudflare/context";
 import { EmailService } from "../domain/email-service";
 import { Forbidden, NotFound } from "../errors";
-import { toApiForbiddenEffect, toApiReadEffect } from "../http/to-api-effect";
+import { toApiCrudEffect, toApiForbiddenEffect, toApiReadEffect } from "../http/to-api-effect";
 import { renderInviteEmail } from "../lib/email-templates";
 import { structuredLog } from "../middleware/logging";
 import { AuthMetaRepo } from "../repositories/auth-meta";
-import { InvitationProjectGrantRepo } from "../repositories/invitation-project-grants";
 import { InvitationRepo } from "../repositories/invitations";
 import { ProjectRepo } from "../repositories/projects";
 
 import type { ProjectRole } from "../models";
-import type { InvitationProjectGrantModel } from "../repositories/invitation-project-grants";
-import type { InvitationModel } from "../repositories/invitations";
+import type {
+  InvitationModel,
+  InvitationProjectGrantModel,
+  ReplacedInvitation,
+} from "../repositories/invitations";
 
 const DEFAULT_ROLE = "member";
 
@@ -44,15 +47,17 @@ const validateProjectGrants = (grants: readonly InvitationProjectGrantModel[]) =
   Effect.gen(function* () {
     const ctx = yield* CurrentActor;
     const projectRepo = yield* ProjectRepo;
-    yield* Effect.all(
-      grants.map((grant) =>
+    const projectById = yield* projectRepo.findByIds({
+      ids: grants.map((grant) => grant.projectId),
+    });
+    yield* Effect.forEach(
+      grants,
+      (grant) =>
         Effect.gen(function* () {
-          const project = yield* projectRepo.findById({ id: grant.projectId }).pipe(
-            Effect.filterOrFail(
-              (found) => found.organizationId === ctx.organizationId,
-              () => new NotFound({ message: `Project not found: ${grant.projectId}` }),
-            ),
-          );
+          const project = projectById.get(grant.projectId);
+          if (project === undefined || project.organizationId !== ctx.organizationId) {
+            return yield* new NotFound({ message: `Project not found: ${grant.projectId}` });
+          }
           if (
             !ctx.isOwner &&
             !ctx.isSuperadmin &&
@@ -62,58 +67,62 @@ const validateProjectGrants = (grants: readonly InvitationProjectGrantModel[]) =
               message: `Cannot grant access to a project you do not maintain: ${project.name}`,
             });
           }
+          return undefined;
         }),
-      ),
+      { discard: true },
     );
   });
 
-// Persist the grants an invitation carries (per-project + org-wide) plus one
-// audit row covering both kinds. No-op when the invitation grants nothing.
-const writeInvitationGrants = (params: {
-  readonly invitationId: string;
-  readonly email: string;
+// One row for the invitation, one for the grants it carries, and one for each
+// pending invitation it cancelled: with both roles, so that nobody can quietly
+// turn an admin invitation into a member one.
+const auditCreatedInvitation = (params: {
+  readonly invitation: InvitationModel;
+  readonly replaced: readonly ReplacedInvitation[];
   readonly grants: readonly InvitationProjectGrantModel[];
   readonly allProjectsRole: ProjectRole | null;
 }) =>
   Effect.gen(function* () {
-    if (params.grants.length === 0 && params.allProjectsRole === null) {
-      return;
-    }
-    const ctx = yield* CurrentActor;
-    const grantRepo = yield* InvitationProjectGrantRepo;
-    const grantedAt = new Date().toISOString();
-    if (params.grants.length > 0) {
-      yield* grantRepo.setForInvitation({
-        invitationId: params.invitationId,
-        organizationId: ctx.organizationId,
-        grants: params.grants,
-        createdAt: grantedAt,
-      });
-    }
-    if (params.allProjectsRole !== null) {
-      yield* grantRepo.setAllProjectsForInvitation({
-        invitationId: params.invitationId,
-        organizationId: ctx.organizationId,
-        role: params.allProjectsRole,
-        createdAt: grantedAt,
-      });
-    }
+    const { invitation, replaced, grants, allProjectsRole } = params;
     yield* logAudit({
-      action: "invitation.grants_set",
+      action: "invitation.create",
       resourceType: "invitation",
-      resourceId: params.invitationId,
-      metadata: compact({
-        email: params.email,
-        projects: params.grants.length > 0 ? params.grants : undefined,
-        allProjectsRole: toOptional(params.allProjectsRole),
-      }),
+      resourceId: invitation.id,
+      metadata: { email: invitation.email, role: invitation.role },
     });
+    if (grants.length > 0 || allProjectsRole !== null) {
+      yield* logAudit({
+        action: "invitation.grants_set",
+        resourceType: "invitation",
+        resourceId: invitation.id,
+        metadata: compact({
+          email: invitation.email,
+          projects: grants.length > 0 ? grants : undefined,
+          allProjectsRole: toOptional(allProjectsRole),
+        }),
+      });
+    }
+    yield* Effect.forEach(
+      replaced,
+      (old) =>
+        logAudit({
+          action: "invitation.replace",
+          resourceType: "invitation",
+          resourceId: old.id,
+          metadata: {
+            email: invitation.email,
+            from: old.role,
+            to: invitation.role,
+            newInvitationId: invitation.id,
+          },
+        }),
+      { discard: true },
+    );
   });
 
-// Build + send the invite email, reusing auth.ts's template + EmailService.
-// A delivery failure is logged and swallowed (never fails the request): the
-// pending invitation row is already written, so the user can still accept via a
-// re-sent link. Mirrors the `sendInvitationEmail` hook in auth.ts.
+// Build + send the invite email. A delivery failure is logged and swallowed
+// (never fails the request): the pending invitation row is already written, so
+// an admin can invite the address again, which replaces it.
 const sendInviteEmail = (params: {
   readonly invitationId: string;
   readonly recipientEmail: string;
@@ -133,7 +142,7 @@ const sendInviteEmail = (params: {
       acceptUrl,
     });
     yield* emailService.send({
-      // Mirrors auth.ts: the deployment's verified sender (a config `vars` entry).
+      // The deployment's verified sender (a config `vars` entry).
       from: env.EMAIL_SENDER_ADDRESS,
       to: params.recipientEmail,
       subject: rendered.subject,
@@ -171,9 +180,10 @@ export const InvitationsGroupLive = HttpApiBuilder.group(ManagementApi, "invitat
       ),
     )
     .handle("create", ({ payload }) =>
-      toApiReadEffect(
+      toApiCrudEffect(
         Effect.gen(function* () {
           yield* assertAccess("invitation", "create");
+          yield* assertLiveSession;
           const ctx = yield* CurrentActor;
           // The `invitation.inviter_id` column FK-references `user(id)` and
           // better-auth's accept flow creates the member from this row, so the
@@ -216,19 +226,15 @@ export const InvitationsGroupLive = HttpApiBuilder.group(ManagementApi, "invitat
           const metaRepo = yield* AuthMetaRepo;
           const repo = yield* InvitationRepo;
 
-          const created = yield* repo.create({
+          const { invitation: created, replaced } = yield* repo.create({
             organizationId: ctx.organizationId,
             email: payload.email,
             role,
             inviterUserId: ctx.userId,
-          });
-
-          yield* writeInvitationGrants({
-            invitationId: created.id,
-            email: created.email,
             grants,
             allProjectsRole,
           });
+          yield* auditCreatedInvitation({ invitation: created, replaced, grants, allProjectsRole });
 
           const inviter = yield* metaRepo.findUserById(ctx.userId);
           const organization = yield* metaRepo.findOrganizationById(ctx.organizationId);
@@ -240,12 +246,6 @@ export const InvitationsGroupLive = HttpApiBuilder.group(ManagementApi, "invitat
             organizationName: organization ? organization.name : ctx.organizationId,
           });
 
-          yield* logAudit({
-            action: "invitation.create",
-            resourceType: "invitation",
-            resourceId: created.id,
-            metadata: { email: created.email, role: created.role },
-          });
           return toApiInvitation(created);
         }),
       ),
@@ -263,10 +263,6 @@ export const InvitationsGroupLive = HttpApiBuilder.group(ManagementApi, "invitat
           if (!canceled) {
             return yield* new NotFound({ message: "Invitation not found" });
           }
-          // Grants die with their invitation (the better-auth cancel/reject
-          // hooks cover the plugin routes; this covers the IAM endpoint).
-          const grantRepo = yield* InvitationProjectGrantRepo;
-          yield* grantRepo.deleteForInvitation({ invitationId: params.id });
           yield* logAudit({
             action: "invitation.cancel",
             resourceType: "invitation",

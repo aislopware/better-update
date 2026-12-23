@@ -16,6 +16,7 @@ export const CurrentActor = pipe(
     projectRoles: ctx.projectRoles,
     source: ctx.source,
     transport: ctx.transport,
+    cliSession: ctx.cliSession,
     sessionId: ctx.sessionId,
     actorEmail: ctx.actorEmail,
     isSuperadmin: ctx.isSuperadmin,

@@ -25,6 +25,37 @@ export const isSuperadminEmail = (
   return superadmins.has(email.trim().toLowerCase());
 };
 
+/**
+ * What a new user starts with beyond what the sign-up sent. A SUPERADMIN_EMAILS
+ * address becomes an approved superadmin, but only when the provider vouches for
+ * the address: the match on it is the whole proof. Test mode has no provider
+ * (email/password sign-ups are never verified), and approves everyone so the
+ * suites exercise the app as approved users.
+ */
+export const newUserAccess = (
+  user: { readonly email: string; readonly emailVerified?: boolean | undefined },
+  options: { readonly superadminEmails: ReadonlySet<string>; readonly testMode: boolean },
+): { readonly role?: "admin"; readonly approved?: true } => {
+  const trusted = options.testMode || user.emailVerified === true;
+  if (trusted && isSuperadminEmail(user.email, options.superadminEmails)) {
+    return { role: "admin", approved: true };
+  }
+  return options.testMode ? { approved: true } : {};
+};
+
+/**
+ * Whether to refuse an identity whose address the provider has not verified. It
+ * would block the real owner of the address later. Someone who already has an
+ * account keeps signing in.
+ */
+export const isUnverifiedIdentity = (
+  user: { readonly emailVerified?: unknown },
+  source: { readonly method: string; readonly action: string },
+): boolean =>
+  source.method === "oauth" &&
+  (source.action === "create-user" || source.action === "link-account") &&
+  user.emailVerified !== true;
+
 export const roleIsSuperadmin = (role: string | null | undefined): boolean => {
   if (!role) {
     return false;

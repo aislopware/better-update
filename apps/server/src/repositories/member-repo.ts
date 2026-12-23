@@ -1,7 +1,10 @@
 import { toDbNull } from "@better-update/type-guards";
 import { Context, Effect, Layer } from "effect";
 
-import { kyselyDb } from "../cloudflare/db";
+import { d1Batch, kyselyDb } from "../cloudflare/db";
+import { auditDeleteQuery } from "./audit-logs";
+
+import type { AuditLogEntry } from "./audit-logs";
 
 // -- MemberRepo: membership-meta reads --------------------------------------
 
@@ -32,19 +35,24 @@ export interface MemberRepository {
   }) => Effect.Effect<MemberRow | null>;
 
   /**
-   * Count the org's owners (`member.role === "owner"`). Used by the remove guard
-   * to reject removing the LAST owner — forward-compatible with a future
-   * ownership-transfer flow that could create a second owner.
+   * Take the owner role from a member, in one statement that needs another owner
+   * in the org: of two owners who go at the same moment, only one can. Returns
+   * `false`, and changes nothing, for the last owner.
    */
-  readonly countOwners: (params: { readonly organizationId: string }) => Effect.Effect<number>;
+  readonly releaseOwner: (params: {
+    readonly id: string;
+    readonly organizationId: string;
+  }) => Effect.Effect<boolean>;
 
   /**
-   * Delete a member, scoped to its org so no caller can remove another org's
+   * Delete a member and their project roles, explicit and org-wide, and store
+   * `audit`, in one batch. Scoped to its org so no caller can remove another org's
    * member. Returns `false` when the id is absent in this org.
    */
   readonly remove: (params: {
     readonly id: string;
     readonly organizationId: string;
+    readonly audit: AuditLogEntry;
   }) => Effect.Effect<boolean>;
 
   /** Set a member's org role (admin ⇄ member; owners are guarded by the handler). */
@@ -58,30 +66,6 @@ export interface MemberRepository {
   readonly listByOrg: (params: {
     readonly organizationId: string;
   }) => Effect.Effect<readonly MemberRow[]>;
-
-  /**
-   * Every member's underlying user id in an org. The env-vault cutover/rotate uses
-   * it to enumerate the org's account-key recipients (account keys are per-user, so
-   * the relevant set is "the account keys of this org's members").
-   */
-  readonly listUserIds: (params: {
-    readonly organizationId: string;
-  }) => Effect.Effect<readonly string[]>;
-
-  /**
-   * The member id + member-role + user-role for a `(userId, org)` pair, or `null`
-   * if the user is not a member of the org. The vault reconcile uses it to decide
-   * off-request whether a recipient still has vault access: `owner`/superadmin
-   * bypass mirror the request-time gate, otherwise effective statements decide.
-   */
-  readonly findAuthRoleByUser: (params: {
-    readonly userId: string;
-    readonly organizationId: string;
-  }) => Effect.Effect<{
-    readonly memberId: string;
-    readonly memberRole: string;
-    readonly userRole: string | null;
-  } | null>;
 }
 
 export class MemberRepo extends Context.Service<MemberRepo, MemberRepository>()("api/MemberRepo") {}
@@ -114,31 +98,61 @@ export const MemberRepoLive = Layer.succeed(MemberRepo, {
       return row ? { id: row.id, role: row.role, userId: row.user_id } : null;
     }),
 
-  countOwners: (params) =>
+  releaseOwner: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
-      const row = yield* Effect.promise(async () =>
+      const result = yield* Effect.promise(async () =>
         db
-          .selectFrom("member")
+          .updateTable("member")
+          .set({ role: "admin" })
+          .where("id", "=", params.id)
           .where("organization_id", "=", params.organizationId)
           .where("role", "=", "owner")
-          .select((eb) => eb.fn.countAll<number>().as("owner_count"))
-          .executeTakeFirstOrThrow(),
+          .where((eb) =>
+            eb.exists(
+              eb
+                .selectFrom("member as other")
+                .select(eb.lit(1).as("one"))
+                .where("other.organization_id", "=", params.organizationId)
+                .where("other.role", "=", "owner")
+                .where("other.id", "<>", params.id),
+            ),
+          )
+          .executeTakeFirst(),
       );
-      return row.owner_count;
+      return Number(result.numUpdatedRows) > 0;
     }),
 
   remove: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
-      const result = yield* Effect.promise(async () =>
+      const { 1: removed } = yield* d1Batch([
+        auditDeleteQuery(
+          db,
+          params.audit,
+          db
+            .selectFrom("member")
+            .select("id")
+            .where("id", "=", params.id)
+            .where("organization_id", "=", params.organizationId),
+        ),
         db
           .deleteFrom("member")
           .where("id", "=", params.id)
           .where("organization_id", "=", params.organizationId)
-          .executeTakeFirst(),
-      );
-      return Number(result.numDeletedRows) > 0;
+          .returning("id"),
+        db
+          .deleteFrom("project_member")
+          .where("organization_id", "=", params.organizationId)
+          .where("principal_type", "=", "member")
+          .where("principal_id", "=", params.id),
+        db
+          .deleteFrom("org_project_member")
+          .where("organization_id", "=", params.organizationId)
+          .where("principal_type", "=", "member")
+          .where("principal_id", "=", params.id),
+      ]);
+      return removed.length > 0;
     }),
 
   updateRole: (params) =>
@@ -165,35 +179,5 @@ export const MemberRepoLive = Layer.succeed(MemberRepo, {
           .execute(),
       );
       return rows.map((row) => ({ id: row.id, role: row.role, userId: row.user_id }));
-    }),
-
-  listUserIds: (params) =>
-    Effect.gen(function* () {
-      const db = yield* kyselyDb;
-      const rows = yield* Effect.promise(async () =>
-        db
-          .selectFrom("member")
-          .select("user_id")
-          .where("organization_id", "=", params.organizationId)
-          .execute(),
-      );
-      return rows.map((row) => row.user_id);
-    }),
-
-  findAuthRoleByUser: (params) =>
-    Effect.gen(function* () {
-      const db = yield* kyselyDb;
-      const row = yield* Effect.promise(async () =>
-        db
-          .selectFrom("member as m")
-          .innerJoin("user as u", "u.id", "m.user_id")
-          .select(["m.id as memberId", "m.role as memberRole", "u.role as userRole"])
-          .where("m.user_id", "=", params.userId)
-          .where("m.organization_id", "=", params.organizationId)
-          .executeTakeFirst(),
-      );
-      return row
-        ? { memberId: row.memberId, memberRole: row.memberRole, userRole: row.userRole }
-        : null;
     }),
 });

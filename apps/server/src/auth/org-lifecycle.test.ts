@@ -92,10 +92,10 @@ describe(applyInvitationGrants, () => {
     expect(insert?.args).toContain("member-4");
     expect(insert?.args).toContain("maintainer");
     const audit = calls.find((call) => call.sql.includes("'member.grants_applied'"));
-    expect(String(audit?.args.at(-1))).toContain('"allProjectsRole":"maintainer"');
+    expect(audit?.args.map(String).join(" ")).toContain('"allProjectsRole":"maintainer"');
   });
 
-  it("just sweeps when the invitation carried no grants", async () => {
+  it("just closes the invitation when it carried no grants", async () => {
     const { db, calls } = makeFakeD1([]);
     await applyInvitationGrants(db, {
       invitationId: "inv-2",
@@ -104,9 +104,10 @@ describe(applyInvitationGrants, () => {
       actorEmail: "new@example.com",
     });
     const writes = calls.filter((call) => !call.sql.trimStart().startsWith("SELECT"));
-    expect(writes).toHaveLength(2);
+    expect(writes).toHaveLength(3);
     expect(writes[0]?.sql).toContain('DELETE FROM "invitation_project_grant"');
     expect(writes[1]?.sql).toContain('DELETE FROM "invitation_org_project_grant"');
+    expect(writes[2]?.sql).toContain(`UPDATE "invitation" SET "status" = 'accepted'`);
   });
 });
 

@@ -2,33 +2,24 @@ import { safeJsonParse } from "@better-update/safe-json";
 import { Effect } from "effect";
 import { HttpRouter, HttpServerResponse } from "effect/http";
 
-/** Convert PascalCase to UPPER_SNAKE_CASE: "OrgRequired" → "ORG_REQUIRED" */
+/** Convert PascalCase to UPPER_SNAKE_CASE: "BadRequest" → "BAD_REQUEST" */
 export const pascalToUpperSnake = (str: string): string =>
   str.replaceAll(/(?<lower>[a-z0-9])(?<upper>[A-Z])/gu, "$1_$2").toUpperCase();
 
 const isTaggedObject = (value: unknown): value is Record<string, unknown> & { _tag: string } =>
-  typeof value === "object" &&
-  value !== null &&
-  "_tag" in value &&
-  typeof value["_tag"] === "string";
+  typeof value === "object" && value !== null && "_tag" in value && typeof value._tag === "string";
 
-const toUnifiedBody = (obj: Record<string, unknown>): Record<string, unknown> => {
-  const tag = String(obj["_tag"]);
-  const code = tag === "HttpApiDecodeError" ? "VALIDATION_ERROR" : pascalToUpperSnake(tag);
-  // `_tag` is kept alongside `code`: the dashboard and Better Auth read `code`,
-  // while the CLI decodes the body against the declared `HttpApi` error schemas,
-  // which are `Schema.TaggedError` and therefore require `_tag`. Dropping it
-  // turned every recoverable CLI error into a fatal decode failure.
-  const body: Record<string, unknown> = {
-    _tag: tag,
-    code,
-    message: obj["message"] ?? "An error occurred",
-  };
-  if (tag === "HttpApiDecodeError" && Array.isArray(obj["issues"])) {
-    body["issues"] = obj["issues"];
-  }
-  return body;
-};
+// `_tag` is kept alongside `code`: the dashboard and Better Auth read `code`,
+// while the CLI decodes the body against the declared `HttpApi` error schemas,
+// which are `Schema.TaggedError` and therefore require `_tag`. Dropping it
+// turned every recoverable CLI error into a fatal decode failure.
+const toUnifiedBody = (
+  obj: Record<string, unknown> & { _tag: string },
+): Record<string, unknown> => ({
+  _tag: obj._tag,
+  code: pascalToUpperSnake(obj._tag),
+  message: obj["message"] ?? "An error occurred",
+});
 
 /**
  * Rewrite a single error response from `{ _tag, message, ... }` to

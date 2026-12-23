@@ -6,6 +6,7 @@ import type { ProjectMember } from "@better-update/api";
 import { ManagementApi } from "../api";
 import { logAudit } from "../audit/logger";
 import { CurrentActor } from "../auth/current-actor";
+import { assertLiveSession } from "../auth/live-session";
 import { assertOrgOwnership } from "../auth/ownership";
 import { assertAccess } from "../auth/policy";
 import { effectiveProjectRole, projectRoleAtLeast } from "../auth/role-matrix";
@@ -38,7 +39,7 @@ const loadProject = (projectId: string) =>
   Effect.gen(function* () {
     const repo = yield* ProjectRepo;
     const project = yield* repo.findById({ id: projectId });
-    yield* assertOrgOwnership(project.organizationId);
+    yield* assertOrgOwnership(project.organizationId, "Project");
     return project;
   });
 
@@ -101,9 +102,10 @@ const upsertRole = (params: {
   readonly action: "projectMember.add" | "projectMember.role_update";
 }) =>
   Effect.gen(function* () {
+    yield* assertLiveSession;
     const ctx = yield* CurrentActor;
     const repo = yield* ProjectMemberRepo;
-    yield* repo.upsert({
+    const stored = yield* repo.upsert({
       id: crypto.randomUUID(),
       organizationId: ctx.organizationId,
       projectId: params.projectId,
@@ -112,6 +114,10 @@ const upsertRole = (params: {
       role: params.role,
       now: new Date().toISOString(),
     });
+    // Removed from the organization since the checks above.
+    if (!stored) {
+      return yield* new NotFound({ message: "Member not found in this organization" });
+    }
     yield* logAudit({
       action: params.action,
       resourceType: "member",
@@ -123,6 +129,16 @@ const upsertRole = (params: {
         role: params.role,
       },
     });
+    // Vault participation = ≥ developer on SOME project, so a downgrade to
+    // reporter can strip it — reconcile the recipient set (no-op when the
+    // member still qualifies elsewhere; never fails the mutation). `add` is an
+    // upsert, so it can downgrade an existing member too.
+    if (params.role === "reporter") {
+      yield* reconcileVaultAccess({
+        organizationId: ctx.organizationId,
+        reason: `project-member-role-change:${params.principalId}`,
+      });
+    }
     return yield* findDetail({
       organizationId: ctx.organizationId,
       projectId: params.projectId,
@@ -186,15 +202,6 @@ export const ProjectMembersGroupLive = HttpApiBuilder.group(
               role: payload.role,
               action: "projectMember.role_update",
             });
-            // Vault participation = ≥ developer on SOME project, so a downgrade
-            // to reporter can strip it — reconcile the recipient set (no-op when
-            // the member still qualifies elsewhere; never fails the mutation).
-            if (payload.role === "reporter") {
-              yield* reconcileVaultAccess({
-                organizationId: ctx.organizationId,
-                reason: `project-member-role-change:${params.principalId}`,
-              });
-            }
             return toApiProjectMember(detail);
           }),
         ),
