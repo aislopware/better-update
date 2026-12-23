@@ -111,6 +111,8 @@ export const ListDevicesParams = Schema.Struct({
    * Portal (`appleDevicePortalId` set), "false" = not registered yet.
    */
   synced: Schema.optional(Schema.Literals(["true", "false"])),
+  /** "false" lists the devices kept out of new provisioning profiles. */
+  enabled: Schema.optional(Schema.Literals(["true", "false"])),
 });
 
 export const DeviceRegistrationRequest = Schema.Struct({

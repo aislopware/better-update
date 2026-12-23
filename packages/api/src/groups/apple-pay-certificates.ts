@@ -50,7 +50,8 @@ export const ApplePayCertificatesGroup = HttpApiGroup.make("applePayCertificates
     }).annotateMerge(
       OpenApi.annotations({
         title: "Download Apple Pay certificate",
-        description: "Fetch the decrypted .p12 Apple Pay certificate for local use (audit-logged)",
+        description:
+          "Return the encrypted .p12 Apple Pay certificate envelope (ciphertext, wrapped DEK, vault version); the client decrypts locally (audit-logged)",
       }),
     ),
     HttpApiEndpoint.put("protect", "/api/apple/pay-certificates/:id/protection", {

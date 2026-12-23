@@ -71,6 +71,13 @@ export interface AuthContextShape {
    */
   readonly transport: "bearer" | "cookie";
   /**
+   * A login of the CLI: a session the server minted for it (never the browser's
+   * own), sent as a bearer. With robots, the only callers exempt from the
+   * browser's passkey step-up. Decide that by this, not by `transport`, which any
+   * client chooses.
+   */
+  readonly cliSession: boolean;
+  /**
    * The better-auth `session.id` for a real user session, or `null` for a
    * robot-account principal (no session). Used to scope a WebAuthn step-up to
    * the exact browser session that proved it (see the web-vault step-up gate),

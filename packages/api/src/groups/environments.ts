@@ -47,7 +47,7 @@ export const EnvironmentsGroup = HttpApiGroup.make("environments")
       OpenApi.annotations({
         title: "Rename environment",
         description:
-          "Rename a user-defined environment. Built-ins cannot be renamed. Env vars referencing the old name are re-pointed at the new name.",
+          "Rename a user-defined environment. Built-ins cannot be renamed, nor can an environment still used by env vars: their values are encrypted for its name.",
       }),
     ),
     HttpApiEndpoint.make("DELETE")("delete", "/api/environments/:name", {

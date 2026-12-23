@@ -50,7 +50,8 @@ export const AndroidUploadKeystoresGroup = HttpApiGroup.make("androidUploadKeyst
     }).annotateMerge(
       OpenApi.annotations({
         title: "Download Android keystore",
-        description: "Fetch the decrypted keystore + passwords for local use (audit-logged)",
+        description:
+          "Return the encrypted keystore + passwords envelope (ciphertext, wrapped DEK, vault version); the client decrypts locally (audit-logged)",
       }),
     ),
     HttpApiEndpoint.put("protect", "/api/android/upload-keystores/:id/protection", {

@@ -45,6 +45,7 @@ import { UpdatesGroup } from "./groups/updates";
 import { UserEncryptionKeysGroup } from "./groups/user-encryption-keys";
 import { WebVaultGroup } from "./groups/web-vault";
 import { WebhooksGroup } from "./groups/webhooks";
+import { RequestValidation } from "./request-validation";
 
 export class ManagementApi extends HttpApi.make("management-api")
   .add(ProjectsGroup)
@@ -91,6 +92,9 @@ export class ManagementApi extends HttpApi.make("management-api")
   .add(CredentialBindingsGroup)
   .add(OrganizationGroup)
   .add(AdminGroup)
+  // The last middleware added runs first: a caller without credentials gets a 401
+  // before anything is said about the request.
+  .middleware(RequestValidation)
   .middleware(Authentication)
   .annotateMerge(
     OpenApi.annotations({

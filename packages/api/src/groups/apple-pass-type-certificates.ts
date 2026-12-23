@@ -51,7 +51,7 @@ export const ApplePassTypeCertificatesGroup = HttpApiGroup.make("applePassTypeCe
       OpenApi.annotations({
         title: "Download Pass Type ID certificate",
         description:
-          "Fetch the decrypted .p12 Pass Type ID certificate for local use (audit-logged)",
+          "Return the encrypted .p12 Pass Type ID certificate envelope (ciphertext, wrapped DEK, vault version); the client decrypts locally (audit-logged)",
       }),
     ),
     HttpApiEndpoint.put("protect", "/api/apple/pass-type-certificates/:id/protection", {

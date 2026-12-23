@@ -13,6 +13,8 @@ import {
   WebhookWithSecret,
 } from "../domain/webhook";
 
+const NOT_DELIVERED = "Webhook events are not delivered yet; this subscription is only stored.";
+
 export const WebhooksGroup = HttpApiGroup.make("webhooks")
   .add(
     HttpApiEndpoint.get("list", "/api/webhooks", {
@@ -31,8 +33,7 @@ export const WebhooksGroup = HttpApiGroup.make("webhooks")
     }).annotateMerge(
       OpenApi.annotations({
         title: "Create webhook",
-        description:
-          "Create a webhook subscription. The `secret` is returned once on creation — store it client-side.",
+        description: `Create a webhook subscription. The \`secret\` is returned once on creation — store it client-side. ${NOT_DELIVERED}`,
       }),
     ),
     HttpApiEndpoint.get("get", "/api/webhooks/:id", {
@@ -67,6 +68,6 @@ export const WebhooksGroup = HttpApiGroup.make("webhooks")
   .annotateMerge(
     OpenApi.annotations({
       title: "Webhooks",
-      description: "User-configured HTTPS event subscriptions",
+      description: `User-configured event subscriptions. ${NOT_DELIVERED}`,
     }),
   );

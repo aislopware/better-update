@@ -6,6 +6,7 @@ import {
   DateTimeString,
   DeletedResult,
   Id,
+  JsonRecord,
   PaginationParams,
   Platform,
   sortParam,
@@ -59,6 +60,7 @@ export const ListUpdatesParams = Schema.Struct({
   branchId: Schema.optional(csvList(Id)),
   platform: Schema.optional(Platform),
   runtimeVersion: Schema.optional(Schema.String),
+  fingerprintHash: Schema.optional(Schema.String),
   // Case-insensitive substring match on the publish message or git commit SHA.
   query: Schema.optional(Schema.String),
   // Omitted/false = published updates only; true = embedded baselines only.
@@ -111,8 +113,18 @@ export const UpdateAssetEntry = Schema.Struct({
   contentChecksum: Schema.NullOr(Schema.String),
 });
 
+const RolloutPercentage = Schema.Number.check(
+  Schema.isInt(),
+  Schema.isBetween({ minimum: 1, maximum: 100 }),
+);
+
 export const CreateUpdateBody = Schema.Struct({
   branch: Schema.String.check(Schema.isMinLength(1)),
+  // Destination branch by id. When present it is AUTHORITATIVE: `branch` is
+  // ignored, and no branch or channel is created. A name cannot target a branch
+  // that was renamed, or that a channel of another name serves. Send `branch`
+  // too, for servers that do not know this field.
+  branchId: Schema.optional(Id),
   // Destination project. `projectId` is AUTHORITATIVE and always wins: it is the
   // same id every read command (`status`, `branches`, `env`) resolves through, so
   // reads and writes can no longer disagree about which project is being touched.
@@ -128,9 +140,11 @@ export const CreateUpdateBody = Schema.Struct({
   runtimeVersion: Schema.String.check(Schema.isMinLength(1)),
   platform: Platform,
   message: Schema.String,
+  // One id per publish, shared by its platforms. A group stays on one branch and
+  // holds one update per platform and runtime version; anything else is a 409.
   groupId: Schema.String.check(Schema.isMinLength(1)),
-  metadata: Schema.Record(Schema.String, Schema.Unknown),
-  extra: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+  metadata: JsonRecord,
+  extra: Schema.optional(JsonRecord),
   assets: Schema.Array(AssetRef),
   // Client-supplied deterministic update id. Two distinct contracts share this
   // one optional field; which one applies is decided by `isEmbedded`:
@@ -139,8 +153,9 @@ export const CreateUpdateBody = Schema.Struct({
   //    own `id` field must be known BEFORE signing, so the CLI generates the id
   //    and the server persists THAT id (rather than generating one), keeping the
   //    served row id, the manifest id, and the bundle-route id all equal to the
-  //    signed value. Permissive shape (any `Id`); omitted on the unsigned path
-  //    (server generates).
+  //    signed value. The server takes the row id from `manifestBody.id`, so this
+  //    field may be omitted, and a different value is refused. Permissive shape
+  //    (any `Id`); omitted on the unsigned path (server generates).
   //
   //  • embedded baseline (isEmbedded:true): id MUST be the lowercase
   //    `app.manifest` UUID baked into the native binary at build time (the value
@@ -154,14 +169,14 @@ export const CreateUpdateBody = Schema.Struct({
   // where `id` and `isEmbedded` are correlated.
   id: Schema.optional(Id),
   manifestBody: Schema.optional(Schema.String),
+  // Needed for a signed rollback, or one with a chosen commitTime. Without it the
+  // server dates the rollback just after the live update and renders the directive.
   directiveBody: Schema.optional(Schema.String),
   isRollback: Schema.optional(Schema.Boolean),
   // The FULL `expo-signature` SFV string (sig/keyid/alg), not bare base64.
   signature: Schema.optional(Schema.String),
   certificateChain: Schema.optional(Schema.String),
-  rolloutPercentage: Schema.optional(
-    Schema.Number.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: 100 })),
-  ),
+  rolloutPercentage: Schema.optional(RolloutPercentage),
   fingerprintHash: Schema.optional(Schema.String.check(Schema.isMinLength(1))),
   // Git provenance captured at publish time (mirrors EAS gitCommitHash +
   // isGitWorkingTreeDirty, and the builds path). Both optional — present only
@@ -185,6 +200,10 @@ export const RepublishBody = Schema.Struct({
   destinationBranchId: Schema.optional(Id),
   destinationChannel: Schema.optional(Schema.String.check(Schema.isMinLength(1))),
   message: Schema.optional(Schema.String),
+  // Rollout of every copy from the moment it exists; absent means 100.
+  rolloutPercentage: Schema.optional(RolloutPercentage),
+  // Each replacement manifest's own `id` becomes the new update's id, so it must
+  // not belong to an existing update (the source included).
   signedUpdates: Schema.optional(
     Schema.Array(
       Schema.Struct({

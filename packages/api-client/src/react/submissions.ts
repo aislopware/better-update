@@ -1,7 +1,7 @@
 import { compact } from "@better-update/type-guards";
 import { queryOptions } from "@tanstack/react-query";
 
-import type { CreateSubmissionBody, Platform } from "@better-update/api";
+import type { Platform } from "@better-update/api";
 
 import { runApi } from "../index";
 
@@ -61,9 +61,3 @@ export const submissionQueryOptions = (orgId: string, submissionId: string) =>
       runApi((api) => api.submissions.get({ params: { id: submissionId } }), signal),
     staleTime: 5000,
   });
-
-export const createSubmission = async (projectId: string, body: typeof CreateSubmissionBody.Type) =>
-  runApi((api) => api.submissions.create({ params: { projectId }, payload: body }));
-
-export const deleteSubmission = async (submissionId: string) =>
-  runApi((api) => api.submissions.delete({ params: { id: submissionId } }));

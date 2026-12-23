@@ -27,7 +27,7 @@ export const FingerprintsGroup = HttpApiGroup.make("fingerprints").add(
     OpenApi.annotations({
       title: "Get fingerprint",
       description:
-        "Fetch builds and updates compatible with a given fingerprint hash within a project.",
+        "Fetch the newest 100 builds and the newest 100 updates with a given fingerprint hash within a project. To page through all of them, list builds or updates with the fingerprintHash filter.",
     }),
   ),
 );

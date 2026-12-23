@@ -22,13 +22,13 @@ export const BuildCredentialsGroup = HttpApiGroup.make("buildCredentials")
       OpenApi.annotations({
         title: "Resolve build credentials",
         description:
-          "Return decrypted signing assets for a project build. Regenerates the iOS provisioning profile via Apple ASC when the registered device roster has changed since the profile was last generated.",
+          "Return the encrypted signing envelopes for a project build, plus the provisioning profile on iOS; the client decrypts locally. `profileStale` says the registered device roster changed since the profile was generated: the server never contacts Apple, the CLI regenerates the profile.",
       }),
     ),
   )
   .annotateMerge(
     OpenApi.annotations({
       title: "Build Credentials",
-      description: "Materialize signing assets needed by a CLI build run",
+      description: "Resolve the encrypted signing assets a CLI build run needs",
     }),
   );

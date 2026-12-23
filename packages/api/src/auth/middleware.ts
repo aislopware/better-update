@@ -10,13 +10,13 @@ const cookieSecurity = HttpApiSecurity.apiKey({
   in: "cookie",
 });
 
-/** @effect-expect-leaking HttpServerRequest | ParsedSearchParams | RouteContext */
 export class Authentication extends HttpApiMiddleware.Service<
   Authentication,
   { provides: AuthContext }
 >()("api/Authentication", {
-  // `Unauthorized` (401): no/invalid credential. `Forbidden` (403): a valid
-  // session whose user is not yet approved by a superadmin (the dev-phase gate).
+  // `Unauthorized` (401): no/invalid credential, which a new login may fix.
+  // `Forbidden` (403): a valid session whose user is not yet approved by a
+  // superadmin, has no active organization, or is no longer a member of it.
   error: [Unauthorized, Forbidden],
   security: { bearer: bearerSecurity, cookie: cookieSecurity },
 }) {}

@@ -50,7 +50,8 @@ export const GoogleServiceAccountKeysGroup = HttpApiGroup.make("googleServiceAcc
     }).annotateMerge(
       OpenApi.annotations({
         title: "Download service account key",
-        description: "Fetch the decrypted JSON for local use (audit-logged)",
+        description:
+          "Return the encrypted service account JSON envelope (ciphertext, wrapped DEK, vault version); the client decrypts locally (audit-logged)",
       }),
     ),
     HttpApiEndpoint.put("protect", "/api/google/service-account-keys/:id/protection", {

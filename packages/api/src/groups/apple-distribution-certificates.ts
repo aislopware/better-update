@@ -51,7 +51,8 @@ export const AppleDistributionCertificatesGroup = HttpApiGroup.make("appleDistri
     }).annotateMerge(
       OpenApi.annotations({
         title: "Download distribution certificate",
-        description: "Fetch the decrypted .p12 + password for local use (audit-logged)",
+        description:
+          "Return the encrypted .p12 + password envelope (ciphertext, wrapped DEK, vault version); the client decrypts locally (audit-logged)",
       }),
     ),
     HttpApiEndpoint.put("protect", "/api/apple/distribution-certificates/:id/protection", {

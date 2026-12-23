@@ -30,7 +30,8 @@ export const DesktopReleasesGroup = HttpApiGroup.make("desktopReleases")
     }).annotateMerge(
       OpenApi.annotations({
         title: "List desktop releases",
-        description: "Releases published to the project's macOS update feeds, newest first",
+        description:
+          "Releases published to the project's macOS, Windows and Linux update feeds, newest first",
       }),
     ),
     HttpApiEndpoint.post("create", "/api/projects/:projectId/desktop-releases", {
@@ -41,7 +42,8 @@ export const DesktopReleasesGroup = HttpApiGroup.make("desktopReleases")
     }).annotateMerge(
       OpenApi.annotations({
         title: "Release a build",
-        description: "Publish a macOS Developer ID build to an update-feed channel",
+        description:
+          "Publish a macOS (Developer ID), Windows or Linux build to an update-feed channel",
       }),
     ),
     HttpApiEndpoint.get("get", "/api/desktop-releases/:id", {
@@ -105,6 +107,6 @@ export const DesktopReleasesGroup = HttpApiGroup.make("desktopReleases")
     OpenApi.annotations({
       title: "Desktop releases",
       description:
-        "macOS builds published to Sparkle / electron-updater feeds, with channels and staged rollout",
+        "macOS, Windows and Linux builds published to desktop update feeds, with channels and staged rollout",
     }),
   );

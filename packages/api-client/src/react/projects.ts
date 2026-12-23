@@ -59,14 +59,19 @@ export const updateAssetsQueryKey = (orgId: string, projectId: string, updateId:
 export const updateSourcemapQueryKey = (orgId: string, projectId: string, updateId: string) =>
   ["org", orgId, "projects", projectId, "updates", updateId, "sourcemap"] as const;
 
+// The two detail prefixes stay outside updatesQueryKey, so that refreshing the
+// lists after a delete does not refetch the page of what was deleted.
+export const updateDetailsQueryKey = (orgId: string, projectId: string) =>
+  ["org", orgId, "projects", projectId, "update"] as const;
+
 export const updateQueryKey = (orgId: string, projectId: string, updateId: string) =>
-  ["org", orgId, "projects", projectId, "update", updateId] as const;
+  [...updateDetailsQueryKey(orgId, projectId), updateId] as const;
+
+export const updateGroupDetailsQueryKey = (orgId: string, projectId: string) =>
+  ["org", orgId, "projects", projectId, "update-group"] as const;
 
 export const updateGroupQueryKey = (orgId: string, projectId: string, groupId: string) =>
-  ["org", orgId, "projects", projectId, "update-group", groupId] as const;
-
-export const fingerprintDetailQueryKey = (orgId: string, projectId: string, hash: string) =>
-  ["org", orgId, "projects", projectId, "fingerprints", hash] as const;
+  [...updateGroupDetailsQueryKey(orgId, projectId), groupId] as const;
 
 export type ProjectSortColumn = typeof ProjectSortColumnSchema.Type;
 export type ProjectSort = typeof ProjectSortSchema.Type;
@@ -253,6 +258,7 @@ export interface UpdatesFilters {
   readonly branchId?: readonly string[];
   readonly platform?: PlatformValue;
   readonly runtimeVersion?: string;
+  readonly fingerprintHash?: string;
   readonly query?: string;
   readonly page?: number;
   readonly limit?: number;
@@ -271,6 +277,7 @@ export const updatesQueryOptions = (orgId: string, projectId: string, filters?: 
               branchId: filters?.branchId,
               platform: filters?.platform,
               runtimeVersion: filters?.runtimeVersion,
+              fingerprintHash: filters?.fingerprintHash,
               query: filters?.query,
               page: filters?.page,
               limit: filters?.limit,
@@ -317,14 +324,6 @@ export const updateGroupQueryOptions = (orgId: string, projectId: string, groupI
     queryFn: async ({ signal }) =>
       runApi((api) => api.updates.getGroup({ params: { groupId } }), signal),
     staleTime: 30_000,
-  });
-
-export const fingerprintDetailQueryOptions = (orgId: string, projectId: string, hash: string) =>
-  queryOptions({
-    queryKey: fingerprintDetailQueryKey(orgId, projectId, hash),
-    queryFn: async ({ signal }) =>
-      runApi((api) => api.fingerprints.get({ params: { projectId, hash } }), signal),
-    staleTime: 60_000,
   });
 
 export const createProject = async (body: typeof CreateProjectBody.Type) =>
@@ -427,12 +426,3 @@ export const deleteUpdateGroup = async (groupId: string) =>
 
 export const republishUpdate = async (body: typeof RepublishBody.Type) =>
   runApi((api) => api.updates.republish({ payload: body }));
-
-export const editUpdateRollout = async (id: string, body: { percentage: number }) =>
-  runApi((api) => api.updates.editRollout({ params: { id }, payload: body }));
-
-export const completeUpdateRollout = async (id: string) =>
-  runApi((api) => api.updates.completeRollout({ params: { id } }));
-
-export const revertUpdateRollout = async (id: string) =>
-  runApi((api) => api.updates.revertRollout({ params: { id } }));

@@ -26,11 +26,15 @@ export const AuditLogResourceType = Schema.Literals([
   "invitation",
   "member",
   "organization",
+  // Only on old rows: replaced by `robotAccount` and the per-platform credential types.
+  "apiKey",
+  "credential",
 ]);
 
 export type AuditLogResourceType = typeof AuditLogResourceType.Type;
 
-export const AuditLogSource = Schema.Literals(["session", "robot"]);
+// `api-key` is only on old rows, written before robot accounts replaced API keys.
+export const AuditLogSource = Schema.Literals(["session", "robot", "api-key"]);
 
 export const AuditLog = Schema.Struct({
   id: Id,

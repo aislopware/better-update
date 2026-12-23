@@ -35,7 +35,7 @@ export const RobotAccountsGroup = HttpApiGroup.make("robot-accounts")
       OpenApi.annotations({
         title: "Create robot account",
         description:
-          "Mint a new org-owned robot account: registers the given vault public key as a machine recipient and mints a bearer secret. Both secrets are returned ONCE",
+          "Mint a new org-owned robot account: registers the given vault public key as a machine recipient and mints a bearer secret, which is returned ONCE",
       }),
     ),
     HttpApiEndpoint.patch("update", "/api/robot-accounts/:id", {
@@ -69,7 +69,7 @@ export const RobotAccountsGroup = HttpApiGroup.make("robot-accounts")
       OpenApi.annotations({
         title: "Revoke robot account",
         description:
-          "Delete a robot account by id (org-scoped; no cross-organization deletes). Any linked vault identity's own recipient row is untouched — revoke its vault access separately",
+          "Delete a robot account by id (org-scoped; no cross-organization deletes). Its vault access ends with it: if it held any, credential reads of the whole organization return 409 until an admin rotates each affected vault",
       }),
     ),
   )

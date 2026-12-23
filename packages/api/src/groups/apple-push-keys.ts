@@ -50,7 +50,8 @@ export const ApplePushKeysGroup = HttpApiGroup.make("applePushKeys")
     }).annotateMerge(
       OpenApi.annotations({
         title: "Download push key",
-        description: "Fetch the decrypted .p8 push key for local use (audit-logged)",
+        description:
+          "Return the encrypted .p8 push key envelope (ciphertext, wrapped DEK, vault version); the client decrypts locally (audit-logged)",
       }),
     ),
     HttpApiEndpoint.put("protect", "/api/apple/push-keys/:id/protection", {

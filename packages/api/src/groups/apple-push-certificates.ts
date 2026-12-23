@@ -50,7 +50,8 @@ export const ApplePushCertificatesGroup = HttpApiGroup.make("applePushCertificat
     }).annotateMerge(
       OpenApi.annotations({
         title: "Download push certificate",
-        description: "Fetch the decrypted .p12 push certificate for local use (audit-logged)",
+        description:
+          "Return the encrypted .p12 push certificate envelope (ciphertext, wrapped DEK, vault version); the client decrypts locally (audit-logged)",
       }),
     ),
     HttpApiEndpoint.put("protect", "/api/apple/push-certificates/:id/protection", {

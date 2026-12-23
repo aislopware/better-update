@@ -35,6 +35,7 @@ export interface BuildsFilters {
   readonly platform?: readonly BuildPlatformValue[];
   readonly profile?: string;
   readonly runtimeVersion?: string;
+  readonly fingerprintHash?: string;
   readonly distribution?: readonly BuildDistribution[];
   readonly audience?: BuildAudience;
   readonly query?: string;
@@ -55,6 +56,7 @@ export const buildsQueryOptions = (orgId: string, projectId: string, filters?: B
               platform: filters?.platform,
               profile: filters?.profile,
               runtimeVersion: filters?.runtimeVersion,
+              fingerprintHash: filters?.fingerprintHash,
               distribution: filters?.distribution,
               audience: filters?.audience,
               query: filters?.query,

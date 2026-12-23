@@ -35,9 +35,24 @@ export const ListChannelsParams = Schema.Struct({
   sort: Schema.optional(ChannelSort),
 });
 
+/**
+ * The name of a channel about to be created. Devices ask for it in the
+ * `expo-channel-name` header, so a name that no header value can carry would never
+ * be reached. Channels stored before this rule may break it.
+ */
+export const NewChannelName = Schema.String.check(
+  Schema.isMinLength(1),
+  Schema.makeFilter(
+    (name) =>
+      // eslint-disable-next-line no-control-regex -- the point is to reject control characters
+      (name.trim() === name && !/[\u0000-\u001F\u007F]/u.test(name)) ||
+      "A channel name must not start or end with whitespace or contain control characters",
+  ),
+);
+
 export const CreateChannelBody = Schema.Struct({
   projectId: Id,
-  name: Schema.String.check(Schema.isMinLength(1)),
+  name: NewChannelName,
   branchId: Id,
 });
 

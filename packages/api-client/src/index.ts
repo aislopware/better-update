@@ -1,9 +1,22 @@
 import { ManagementApi } from "@better-update/api";
-import { Effect, Ref } from "effect";
-import { FetchHttpClient } from "effect/http";
+import { Effect } from "effect";
+import { FetchHttpClient, HttpClientError } from "effect/http";
 import { HttpApiClient } from "effect/http-api";
 
-const baseUrlRef = Effect.runSync(Ref.make<string>(""));
+const makeClient = (baseUrl: string) =>
+  Effect.runSync(
+    HttpApiClient.make(ManagementApi, { baseUrl }).pipe(Effect.provide(FetchHttpClient.layer)),
+  );
+
+export type ApiClient = ReturnType<typeof makeClient>;
+
+const api: { baseUrl: string; client: ApiClient | undefined } = { baseUrl: "", client: undefined };
+
+/** Built on first use and kept: building walks every endpoint, on the main thread. */
+const getClient = (): ApiClient => {
+  api.client ??= makeClient(api.baseUrl);
+  return api.client;
+};
 
 /**
  * Configures the absolute base URL used when issuing typed API requests.
@@ -15,27 +28,20 @@ const baseUrlRef = Effect.runSync(Ref.make<string>(""));
  * server worker.
  */
 export const configureApiBaseUrl = (baseUrl: string): void => {
-  Effect.runSync(Ref.set(baseUrlRef, baseUrl));
+  api.baseUrl = baseUrl;
+  api.client = undefined;
 };
-
-const getClient = Effect.flatMap(Ref.get(baseUrlRef), (baseUrl) =>
-  HttpApiClient.make(ManagementApi, { baseUrl }),
-);
-
-export type ApiClient = Effect.Success<typeof getClient>;
 
 export const runApi = async <Success, Failure>(
   fn: (api: ApiClient) => Effect.Effect<Success, Failure>,
   signal?: AbortSignal,
 ): Promise<Success> =>
   Effect.runPromise(
-    getClient.pipe(
-      Effect.flatMap(fn),
-      Effect.provide(FetchHttpClient.layer),
+    Effect.suspend(() => fn(getClient())).pipe(
+      // Read per request, so it need not be there when the client is built.
       Effect.provideService(FetchHttpClient.RequestInit, {
         credentials: "include",
       }),
-      Effect.scoped,
     ),
     signal ? { signal } : undefined,
   )
@@ -52,10 +58,10 @@ export const runApi = async <Success, Failure>(
     });
 
 /**
- * Extracts a typed API error from a `runApi` rejection. Effect v4 rejects with
- * the squashed cause — the tagged error value itself — so the rejection IS the
- * `Conflict` / `NotFound` / `BadRequest` instance; no FiberFailure unwrapping.
- * Returns its `_tag` and `message`, or null for anything untagged.
+ * The `_tag` and `message` of a `runApi` rejection, or null for anything
+ * untagged. Effect v4 rejects with the squashed cause, the tagged error value
+ * itself: a declared `Conflict` / `NotFound` / `BadRequest`, but also Effect's own
+ * `HttpClientError` (see `isTransientApiError`) and `SchemaError`.
  *
  * `UnknownError` is intentionally skipped: it's the wrapper Effect uses when a
  * `tryPromise` lacks a `catch` mapper, and its `message` is generic. The real
@@ -76,6 +82,31 @@ export const getTypedApiError = (
   return null;
 };
 
+/**
+ * Whether the same read may succeed a moment later: the request never got an
+ * answer, or the server was overloaded or failing. An error the API declares,
+ * and a response it cannot decode, stay the same on a retry.
+ */
+export const isTransientApiError = (error: unknown): boolean => {
+  if (!HttpClientError.isHttpClientError(error)) {
+    return false;
+  }
+  const status = error.response?.status;
+  return status === undefined
+    ? error.reason._tag === "TransportError"
+    : status === 429 || status >= 500;
+};
+
+/** Effect's text names the method and the URL, which mean nothing in a toast. */
+const describeHttpClientError = (error: HttpClientError.HttpClientError): string => {
+  if (error.response !== undefined) {
+    return `The server returned an unexpected response (${error.response.status}).`;
+  }
+  return error.reason._tag === "TransportError"
+    ? "Could not reach the server. Check your connection and try again."
+    : error.message;
+};
+
 const extractMessage = (value: unknown): string | null => {
   if (value instanceof Error) {
     return value.message;
@@ -88,6 +119,9 @@ const extractMessage = (value: unknown): string | null => {
 };
 
 export const getApiError = (error: unknown): string => {
+  if (HttpClientError.isHttpClientError(error)) {
+    return describeHttpClientError(error);
+  }
   const typed = getTypedApiError(error);
   if (typed) {
     return typed.message;

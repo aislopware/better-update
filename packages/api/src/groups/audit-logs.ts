@@ -3,7 +3,12 @@ import { HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/http-api";
 
 import { Forbidden } from "../auth/errors";
 import { AuditLog, AuditLogResourceType } from "../domain/audit-log";
-import { csvList, CursorPaginationParams, cursorPageResult } from "../domain/common";
+import {
+  csvList,
+  CursorPaginationParams,
+  cursorPageResult,
+  TimestampParam,
+} from "../domain/common";
 
 export const AuditLogsGroup = HttpApiGroup.make("audit-logs")
   .add(
@@ -11,8 +16,8 @@ export const AuditLogsGroup = HttpApiGroup.make("audit-logs")
       query: Schema.Struct({
         projectId: Schema.optional(Schema.String),
         resourceType: Schema.optional(csvList(AuditLogResourceType)),
-        from: Schema.optional(Schema.String),
-        to: Schema.optional(Schema.String),
+        from: Schema.optional(TimestampParam),
+        to: Schema.optional(TimestampParam),
         ...CursorPaginationParams.fields,
       }),
       success: cursorPageResult(AuditLog),

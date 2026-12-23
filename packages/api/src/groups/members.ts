@@ -42,7 +42,7 @@ export const MembersGroup = HttpApiGroup.make("members")
       OpenApi.annotations({
         title: "Remove member",
         description:
-          "Remove a member from the active organization by member id (org-scoped; no cross-organization removes). Rejects removing the last owner (409). Also drops the member's project_member rows.",
+          "Remove a member from the active organization by member id (org-scoped; no cross-organization removes). Requires member:delete, except to remove oneself, which any member may do. Only an owner or a platform superadmin can remove an admin, only an owner an owner. Rejects removing the last owner (409). Also drops the member's project memberships and vault wraps.",
       }),
     ),
     HttpApiEndpoint.get("listProjectMemberships", "/api/members/project-memberships", {
@@ -52,7 +52,7 @@ export const MembersGroup = HttpApiGroup.make("members")
       OpenApi.annotations({
         title: "List member project memberships",
         description:
-          "Every member's project memberships in the active org: explicit project_member rows (project names embedded) plus the org-wide 'all projects' role when granted. Org owner/admin are implicit maintainers everywhere and carry no rows. Requires member:read (any org member).",
+          "Every member's project memberships in the active org: explicit project_member rows (project names embedded), only of projects the caller can read, plus the org-wide 'all projects' role when granted. Org owner/admin are implicit maintainers everywhere and carry no rows. Requires member:read (any org member).",
       }),
     ),
     HttpApiEndpoint.put("setAllProjects", "/api/members/:id/all-projects", {

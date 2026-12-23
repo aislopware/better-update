@@ -113,17 +113,18 @@ export const UpdatesGroup = HttpApiGroup.make("updates")
       params: { ...idParam },
       payload: UpdateRolloutBody,
       success: Update,
-      error: [BadRequest, NotFound, Forbidden],
+      error: [Conflict, BadRequest, NotFound, Forbidden],
     }).annotateMerge(
       OpenApi.annotations({
         title: "Edit per-update rollout",
-        description: "Change the rollout percentage for a specific update",
+        description:
+          "Change the rollout percentage of an update that devices still receive. Answers 409 while a newer update is live; 1 to 99 percent needs the newest update.",
       }),
     ),
     HttpApiEndpoint.post("completeRollout", "/api/updates/:id/rollout/complete", {
       params: { ...idParam },
       success: Update,
-      error: [BadRequest, NotFound, Forbidden],
+      error: [Conflict, BadRequest, NotFound, Forbidden],
     }).annotateMerge(
       OpenApi.annotations({
         title: "Complete per-update rollout",
@@ -175,7 +176,7 @@ export const UpdatesGroup = HttpApiGroup.make("updates")
     HttpApiEndpoint.post("revertRollout", "/api/updates/:id/rollout/revert", {
       params: { ...idParam },
       success: Update,
-      error: [BadRequest, NotFound, Forbidden],
+      error: [Conflict, BadRequest, NotFound, Forbidden],
     }).annotateMerge(
       OpenApi.annotations({
         title: "Revert per-update rollout",

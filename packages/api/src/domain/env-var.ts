@@ -125,6 +125,9 @@ export const BulkImportEntry = Schema.Struct({
   value: EnvVarValueEnvelope,
 });
 
+/** Bounds the D1 work of one bulk import request; a client splits a larger import. */
+export const BULK_IMPORT_MAX_ENTRIES = 300;
+
 /**
  * Bulk import already-sealed entries. The CLI parses the dotenv file, seals each
  * value per (key, environment) locally, and sends the envelopes — the server
@@ -133,7 +136,10 @@ export const BulkImportEntry = Schema.Struct({
 export const BulkImportEnvVarsBody = Schema.Struct({
   scope: EnvVarScope,
   projectId: Schema.optional(Id),
-  entries: Schema.Array(BulkImportEntry).check(Schema.isMinLength(1), Schema.isMaxLength(300)),
+  entries: Schema.Array(BulkImportEntry).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(BULK_IMPORT_MAX_ENTRIES),
+  ),
 });
 
 export const BulkImportResult = Schema.Struct({

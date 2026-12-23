@@ -1,5 +1,3 @@
-import { queryOptions } from "@tanstack/react-query";
-
 import type { CredentialBinding, CredentialBindingTypeValue } from "@better-update/api";
 
 import { runApi } from "../index";
@@ -11,19 +9,6 @@ export type CredentialBindingItem = typeof CredentialBinding.Type;
 
 export const credentialBindingsQueryKey = (orgId: string, projectId: string) =>
   ["org", orgId, "project", projectId, "credential-bindings"] as const;
-
-export const credentialBindingsQueryOptions = (orgId: string, projectId: string) =>
-  queryOptions({
-    queryKey: credentialBindingsQueryKey(orgId, projectId),
-    queryFn: async ({ signal }) => {
-      const result = await runApi(
-        (api) => api["credential-bindings"].list({ params: { id: projectId } }),
-        signal,
-      );
-      return result.items;
-    },
-    staleTime: 30_000,
-  });
 
 export const bindCredentialToProject = async (params: {
   readonly projectId: string;

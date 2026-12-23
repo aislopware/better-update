@@ -32,6 +32,59 @@ export const DateTimeString = Schema.String.annotate({
 
 export const Platform = Schema.Literals(["ios", "android"]);
 
+const ISO_DATE_TIME =
+  /^\d{4}(?:-\d{2}(?:-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?)?)?$/u;
+
+const isIsoInstant = (value: string): boolean => {
+  if (!ISO_DATE_TIME.test(value) || Number.isNaN(Date.parse(value))) {
+    return false;
+  }
+  // `Date` reads 30 February as 2 March.
+  const day = value.slice(0, 10);
+  return new Date(day).toISOString().startsWith(day);
+};
+
+/**
+ * A point in time in a query, decoded to the form rows are stored with
+ * (`2026-01-01T00:00:00.000Z`): the database compares them as text, so another
+ * offset or a missing fraction would match other rows. A value without a time is
+ * midnight, one without an offset is UTC.
+ */
+export const TimestampParam = Schema.String.check(
+  Schema.makeFilter(
+    (value) =>
+      isIsoInstant(value) || "must be an ISO 8601 date or datetime, such as 2026-01-01T00:00:00Z",
+  ),
+).pipe(
+  Schema.decode({
+    decode: SchemaGetter.transform((value: string) => new Date(value).toISOString()),
+    encode: SchemaGetter.passthrough(),
+  }),
+  Schema.annotateEncoded({
+    description: "ISO 8601 date or datetime; UTC unless it carries an offset",
+  }),
+);
+
+const MAX_JSON_DEPTH = 64;
+
+/** Never looks deeper than `levels`, so it is safe on any input. */
+const nestsWithin = (value: unknown, levels: number): boolean =>
+  typeof value !== "object" ||
+  value === null ||
+  (levels > 0 && Object.values(value).every((nested) => nestsWithin(nested, levels - 1)));
+
+/**
+ * Free-form JSON from a client. Nesting is bounded because storing and comparing
+ * it recurses, and some thousand levels overflow the call stack.
+ */
+export const JsonRecord = Schema.Record(Schema.String, Schema.Unknown).check(
+  Schema.makeFilter(
+    (value) =>
+      nestsWithin(value, MAX_JSON_DEPTH) ||
+      `must not be nested deeper than ${String(MAX_JSON_DEPTH)} levels`,
+  ),
+);
+
 /** Non-empty, user-facing resource name capped at 120 chars. */
 export const Name120 = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(120));
 
@@ -39,25 +92,46 @@ export const Name120 = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLe
  * Comma-separated multi-value filter param (e.g. `?platform=ios,android`).
  * Decodes the CSV wire string into a validated array of `item`; a single bare
  * value stays wire-compatible with the scalar params these filters replaced.
+ * Repeats are dropped: each value ends up as a bound parameter, and D1 limits those.
  */
 export const csvList = <Value extends string>(item: Schema.Codec<Value, string>) =>
   Schema.String.pipe(
     Schema.decodeTo(Schema.Array(item), {
       // The split is unvalidated on purpose: `Schema.Array(item)` narrows each
       // element to `Value` right after this getter runs.
-      decode: SchemaGetter.split(),
+      decode: SchemaGetter.split().pipe(
+        SchemaGetter.compose(
+          SchemaGetter.transform((values: readonly string[]) => [...new Set(values)]),
+        ),
+      ),
       encode: SchemaGetter.transform((values: readonly string[]) => values.join(",")),
     }),
   );
 
+/**
+ * A `page` / `limit` query value. No maximum here: the server lowers a large
+ * `limit` to what the list allows, so a client asking for more still gets a page
+ * instead of an error. The OpenAPI document renders the string on the wire, which
+ * carries none of these checks, so the bounds are described on that side.
+ */
+const positiveIntFromString = (description: string) =>
+  Schema.FiniteFromString.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(1)).pipe(
+    Schema.annotateEncoded({ description }),
+  );
+
+const PageParam = positiveIntFromString("Page number: a whole number, at least 1");
+const LimitParam = positiveIntFromString(
+  "Items per page: a whole number, at least 1; values above 100 are lowered to 100",
+);
+
 export const PaginationParams = Schema.Struct({
-  page: Schema.optional(Schema.NumberFromString),
-  limit: Schema.optional(Schema.NumberFromString),
+  page: Schema.optional(PageParam),
+  limit: Schema.optional(LimitParam),
 });
 
 export const CursorPaginationParams = Schema.Struct({
   cursor: Schema.optional(Schema.String),
-  limit: Schema.optional(Schema.NumberFromString),
+  limit: Schema.optional(LimitParam),
 });
 
 export const cursorPageResult = <T, Encoded>(itemSchema: Schema.Codec<T, Encoded>) =>

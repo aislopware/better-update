@@ -20,7 +20,6 @@ import type {
   Environment,
   EnvVaultRecipientRef,
   GoogleServiceAccountKey,
-  IosAppMetadata,
   IosBundleConfiguration,
   PeriodLiteral,
   Platform,
@@ -54,7 +53,6 @@ export type IosBundleConfigurationItem = IosBundleConfiguration;
 export type AndroidApplicationIdentifierItem = AndroidApplicationIdentifier;
 export type AndroidUploadKeystoreItem = AndroidUploadKeystore;
 export type AndroidBuildCredentialsItem = AndroidBuildCredentials;
-export type IosAppMetadataItem = IosAppMetadata;
 export type SubmissionItem = Submission;
 export type UserEncryptionKeyItem = UserEncryptionKey;
 export type EncryptionKeyKindValue = EncryptionKeyKind;

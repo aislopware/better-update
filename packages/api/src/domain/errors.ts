@@ -11,9 +11,3 @@ export class Conflict extends Schema.TaggedError<Conflict>()(
   { message: Schema.String },
   { httpApiStatus: 409 },
 ) {}
-
-export class NotAcceptable extends Schema.TaggedError<NotAcceptable>()(
-  "NotAcceptable",
-  { message: Schema.String },
-  { httpApiStatus: 406 },
-) {}

@@ -79,6 +79,14 @@ export const CredentialBindingPlan = Schema.Struct({
 export const boundProjectIdsField = {
   boundProjectIds: Schema.Array(Id),
   /**
+   * The explicitly bound projects by name, limited to the ones the caller may
+   * read, so it can be shorter than `boundProjectIds`. Empty when bound
+   * org-wide, and from a server that predates the field.
+   */
+  boundProjects: Schema.Array(Schema.Struct({ id: Id, name: Schema.String })).pipe(
+    Schema.withDecodingDefaultType(Effect.succeed([])),
+  ),
+  /**
    * True when the credential (or, for team-scoped rows, its Apple team) is
    * bound org-wide — `boundProjectIds` then already contains every project id,
    * and projects created later are covered automatically.

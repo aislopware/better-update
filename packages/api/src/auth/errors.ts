@@ -11,9 +11,3 @@ export class Forbidden extends Schema.TaggedError<Forbidden>()(
   { message: Schema.String },
   { httpApiStatus: 403 },
 ) {}
-
-export class OrgRequired extends Schema.TaggedError<OrgRequired>()(
-  "OrgRequired",
-  { message: Schema.String },
-  { httpApiStatus: 400 },
-) {}

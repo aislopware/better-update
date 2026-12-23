@@ -1,6 +1,7 @@
 import { queryOptions } from "@tanstack/react-query";
 
 import type { Me, MemberProjectMemberships } from "@better-update/api";
+import type { QueryClient } from "@tanstack/react-query";
 
 import { runApi } from "../index";
 
@@ -12,11 +13,14 @@ import type { ProjectMemberRoleValue } from "./project-members";
 // authorization gate.
 export type MeResult = typeof Me.Type;
 
-export const meQueryKey = ["me"] as const;
+//
+// The endpoint answers for the session's active organization, so the key names
+// it: another organization must never read this one's role or capabilities.
+export const meQueryKey = (orgId: string) => ["org", orgId, "me"] as const;
 
-export const meQueryOptions = () =>
+export const meQueryOptions = (orgId: string) =>
   queryOptions({
-    queryKey: meQueryKey,
+    queryKey: meQueryKey(orgId),
     queryFn: async ({ signal }) => runApi((api) => api.me.get(), signal),
     staleTime: 30_000,
   });
@@ -49,6 +53,24 @@ export const memberProjectMembershipsQueryOptions = (orgId: string) =>
     },
     staleTime: 30_000,
   });
+
+/**
+ * Refresh both views of who is in which project: the org summary above and
+ * every project's member list. All of the lists, because an org-wide role or a
+ * removed member changes each of them; only the mounted ones refetch.
+ */
+export const invalidateProjectMemberships = async (
+  queryClient: QueryClient,
+  orgId: string,
+): Promise<void> => {
+  await Promise.all([
+    queryClient.invalidateQueries({ queryKey: memberProjectMembershipsQueryKey(orgId) }),
+    queryClient.invalidateQueries({
+      // Matches `projectMembersQueryKey` of any project.
+      predicate: ({ queryKey }) => queryKey[0] === "project" && queryKey[2] === "members",
+    }),
+  ]);
+};
 
 // Grant-or-update a member's org-wide ("all projects") role — every project,
 // present and future, resolved at query time like org-wide credential

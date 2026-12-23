@@ -31,4 +31,8 @@ export const createBetterUpdateAuthClient = (baseURL: string) =>
 
 export type BetterUpdateAuthClient = ReturnType<typeof createBetterUpdateAuthClient>;
 
-export { rejectOnAuthClientError } from "./reject-on-error";
+export {
+  AuthClientError,
+  isSessionNotFreshError,
+  rejectOnAuthClientError,
+} from "./reject-on-error";
