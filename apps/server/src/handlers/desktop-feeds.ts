@@ -37,8 +37,6 @@ import type { DesktopPlatform } from "@better-update/api";
 
 import { provideCloudflareEnv } from "../cloudflare/context";
 import { CryptoService } from "../domain/crypto-service";
-import { DesktopAnalytics } from "../domain/desktop-analytics";
-import { desktopClientVersion } from "../domain/desktop-client-version";
 import { feedDeltaPath, feedDownloadPath } from "../domain/desktop-feed-files";
 import { renderAppcast, renderWinSparkleAppcast } from "../domain/desktop-feeds-appcast";
 import {
@@ -65,19 +63,20 @@ import { toOptional } from "../lib/nullable";
 import { DesktopBuildDeltaRepo } from "../repositories/desktop-build-deltas";
 import { DesktopReleaseRepo } from "../repositories/desktop-releases";
 import { aptEffect } from "./apt-repository";
+import { feedClientOf, recordCheck, servedOf } from "./desktop-feed-client";
 import { downloadEffect } from "./desktop-feed-downloads";
 
 import type { DesktopFeedEntry } from "../desktop-release-models";
-import type { DesktopCheckEvent } from "../domain/desktop-analytics";
 import type { DeltaUrl, DownloadUrl } from "../domain/desktop-feed-files";
 import type { TauriArch } from "../domain/desktop-feeds-tauri";
 import type { ServerInfrastructure } from "../infrastructure-layer";
+import type { FeedClient } from "./desktop-feed-client";
 
 const FEED_ROUTE =
   /^\/feeds\/(?<projectId>[^/]+)\/(?<scope>macos|windows|linux|tauri)\/(?<rest>.+)$/u;
 const INDEX_ROUTE = /^\/feeds\/(?<projectId>[^/]+)\/releases\.json$/u;
 const CHANNEL = /^[a-z0-9][a-z0-9._-]{0,39}$/u;
-/** Releases a feed considers; older ones are what a held-back client falls back to. */
+/** Releases a feed considers per channel; older ones are what a held-back client falls back to. */
 const FEED_LIMIT = 25;
 
 const DESKTOP_PLATFORMS: readonly DesktopPlatform[] = ["macos", "windows", "linux"];
@@ -115,48 +114,12 @@ const inRollout = (entry: DesktopFeedEntry, installId: string | null) =>
     return fraction < entry.rolloutPercentage / 100;
   });
 
-/** The install id a client bucketed itself with, from the query or a header. */
-const installIdOf = (request: Request, url: URL): string | null =>
-  url.searchParams.get("installId") ?? request.headers.get("x-install-id");
-
-/** Who is asking a feed: what rollout bucketing and telemetry need from the request. */
-interface FeedClient {
-  readonly installId: string | null;
-  readonly clientVersion: string | undefined;
-  /** Only a GET is a check; a HEAD is a probe. */
-  readonly counted: boolean;
-}
-
-const feedClientOf = (request: Request, url: URL): FeedClient => ({
-  installId: installIdOf(request, url),
-  clientVersion: desktopClientVersion({
-    userAgent: request.headers.get("user-agent"),
-    query: url.searchParams,
-  }),
-  counted: request.method === "GET",
-});
-
-const servedOf = (entry: DesktopFeedEntry | undefined) =>
-  entry === undefined ? undefined : { releaseId: entry.id, version: entry.appVersion };
-
-/** One feed check, best-effort (see `DesktopAnalytics`). */
-const recordCheck = (
-  client: FeedClient,
-  event: Omit<DesktopCheckEvent, "installId" | "clientVersion">,
-) =>
-  client.counted
-    ? Effect.gen(function* () {
-        yield* (yield* DesktopAnalytics).recordCheck({
-          ...event,
-          installId: client.installId,
-          clientVersion: client.clientVersion,
-        });
-      })
-    : Effect.void;
-
-// Per-install answers must not be shared; the bare feed may be.
-const feedCacheControl = (installId: string | null) =>
-  installId === null ? "public, max-age=60" : "private, max-age=60";
+/**
+ * For every feed that records a check, with or without an install id: a copy in
+ * Workers Cache would skip the count, and would answer clients that send their
+ * id as a header, which its key ignores, with the feed of one that sends none.
+ */
+const FEED_CACHE_CONTROL = "private, max-age=60";
 
 /** Absolute download URLs, each under its own platform's feed directory. */
 const downloadUrlFor =
@@ -183,11 +146,11 @@ const visibleReleases = (
     return yield* Effect.filter(entries, (entry) => inRollout(entry, installId));
   });
 
-const xmlResponse = (body: string, installId: string | null) =>
+const xmlResponse = (body: string) =>
   new Response(body, {
     headers: {
       "content-type": "application/rss+xml; charset=utf-8",
-      "cache-control": feedCacheControl(installId),
+      "cache-control": FEED_CACHE_CONTROL,
     },
   });
 
@@ -225,7 +188,7 @@ const serveAppcast = (projectId: string, platform: DesktopPlatform, url: URL, cl
         entries,
         deltas: { byBuild, url: deltaUrl },
       });
-      return xmlResponse(appcast, installId);
+      return xmlResponse(appcast);
     }
     const channel = queryChannel(url);
     if (platform !== "windows" || channel === undefined) {
@@ -240,19 +203,16 @@ const serveAppcast = (projectId: string, platform: DesktopPlatform, url: URL, cl
       arch: undefined,
       served: servedOf(entries[0]),
     });
-    return xmlResponse(
-      renderWinSparkleAppcast({ title: "Updates", downloadUrl, entries }),
-      installId,
-    );
+    return xmlResponse(renderWinSparkleAppcast({ title: "Updates", downloadUrl, entries }));
   });
 
-const tauriResponse = (body: string | undefined, installId: string | null) =>
+const tauriResponse = (body: string | undefined) =>
   body === undefined
-    ? new Response(null, { status: 204, headers: { "cache-control": feedCacheControl(installId) } })
+    ? new Response(null, { status: 204, headers: { "cache-control": FEED_CACHE_CONTROL } })
     : new Response(body, {
         headers: {
           "content-type": "application/json; charset=utf-8",
-          "cache-control": feedCacheControl(installId),
+          "cache-control": FEED_CACHE_CONTROL,
         },
       });
 
@@ -282,16 +242,17 @@ const serveTauriJson = (
     if (typeof parsed === "string") {
       return badRequest(parsed);
     }
-    // eslint-disable-next-line unicorn/no-array-method-this-argument -- false positive: Effect.forEach(array, f) is not Array.prototype.forEach
-    const lists = yield* Effect.forEach(platforms, (platform) =>
-      visibleReleases(projectId, platform, channel, installId),
+    const lists = yield* Effect.forEach(
+      platforms,
+      (platform) => visibleReleases(projectId, platform, channel, installId),
+      { concurrency: "unbounded" },
     );
     // Newest first across platforms, as one feed.
     const entries = lists
       .flat()
       .toSorted((left, right) => right.createdAt.localeCompare(left.createdAt));
     const downloadUrl = downloadUrlFor(url.origin, projectId);
-    const body =
+    const feed =
       parsed.arch === null
         ? renderTauriStatic(entries, downloadUrl)
         : renderTauriDynamic(
@@ -299,9 +260,8 @@ const serveTauriJson = (
             { arch: parsed.arch, bundleType: toOptional(url.searchParams.get("bundle_type")) },
             downloadUrl,
           );
-    const served = body === undefined ? undefined : entries.find((entry) => entry.tauriSignature);
     const [onlyPlatform] = platforms;
-    const platform = platforms.length === 1 ? onlyPlatform : served?.platform;
+    const platform = platforms.length === 1 ? onlyPlatform : feed?.entry.platform;
     if (platform !== undefined) {
       yield* recordCheck(client, {
         projectId,
@@ -309,10 +269,10 @@ const serveTauriJson = (
         updater: "tauri",
         channel,
         arch: toOptional(parsed.arch),
-        served: servedOf(served),
+        served: servedOf(feed?.entry),
       });
     }
-    return tauriResponse(body, installId);
+    return tauriResponse(feed?.body);
   });
 
 /** The cross-platform Tauri feed: `?target={{target}}` narrows it to one OS. */
@@ -342,12 +302,21 @@ const serveElectronYml = (
     if (file === undefined) {
       return notFound();
     }
-    const picked = pickElectronRelease(yield* listFeed(projectId, platform, file.channel), file);
+    const repo = yield* DesktopReleaseRepo;
+    const { channel, formats } = file;
+    const [entries, critical] = yield* Effect.all(
+      [
+        listFeed(projectId, platform, channel),
+        repo.listCritical({ projectId, platform, channel, formats, limit: FEED_LIMIT }),
+      ],
+      { concurrency: "unbounded" },
+    );
+    const picked = pickElectronRelease(entries, critical, file);
     yield* recordCheck(client, {
       projectId,
       platform,
       updater: "electron",
-      channel: file.channel,
+      channel,
       arch: file.arch,
       served: servedOf(picked?.files[0]),
     });
@@ -357,7 +326,7 @@ const serveElectronYml = (
     return new Response(renderElectronYml(picked), {
       headers: {
         "content-type": "text/yaml; charset=utf-8",
-        "cache-control": "public, max-age=60",
+        "cache-control": FEED_CACHE_CONTROL,
       },
     });
   });
@@ -407,9 +376,10 @@ const serveReleaseIndex = (projectId: string, url: URL) =>
     if (channel === undefined) {
       return badRequest("Invalid channel");
     }
-    // eslint-disable-next-line unicorn/no-array-method-this-argument -- false positive: Effect.forEach(array, f) is not Array.prototype.forEach
-    const lists = yield* Effect.forEach(DESKTOP_PLATFORMS, (platform) =>
-      listFeed(projectId, platform, channel),
+    const lists = yield* Effect.forEach(
+      DESKTOP_PLATFORMS,
+      (platform) => listFeed(projectId, platform, channel),
+      { concurrency: "unbounded" },
     );
     const body = renderReleaseIndex({
       channel,

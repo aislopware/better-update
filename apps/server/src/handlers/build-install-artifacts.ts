@@ -8,10 +8,11 @@ import { assertProjectOwnership } from "../auth/ownership";
 import { assertAccess } from "../auth/policy";
 import { BuildRuntime } from "../cloudflare/build-runtime";
 import { createDirectUploadHeaders } from "../cloudflare/signed-url";
-import { BadRequest, NotFound } from "../errors";
+import { BadRequest } from "../errors";
 import { toApiBadRequestReadEffect } from "../http/to-api-effect";
 import { BuildRepo, InstallArtifactRepo } from "../repositories";
 import {
+  completedUpload,
   completionMatchesReservation,
   KV_RESERVATION_TTL,
   parseReservation,
@@ -51,7 +52,7 @@ const assertAabBuildAccess = (buildId: string) =>
   Effect.gen(function* () {
     const repo = yield* BuildRepo;
     const build = yield* repo.findById({ id: buildId });
-    yield* assertProjectOwnership(build.projectId);
+    yield* assertProjectOwnership(build.projectId, "Build");
     yield* assertAccess("build", "create", {
       kind: "build",
       projectId: build.projectId,
@@ -128,9 +129,12 @@ export const handleCompleteInstallArtifact = ({
       const reservationId = installReservationId(params.id);
       const reservationJson = yield* runtime.getReservation({ id: reservationId });
       if (!reservationJson) {
-        return yield* new NotFound({
-          message: "Install artifact reservation not found or expired",
-        });
+        const stored = yield* completedUpload(
+          payload,
+          build.installArtifact,
+          "Install artifact reservation",
+        );
+        return { buildId: params.id, ...stored };
       }
       const reservation = yield* parseReservation(
         reservationJson,
@@ -156,14 +160,15 @@ export const handleCompleteInstallArtifact = ({
         sha256: reservation.sha256,
       });
 
-      yield* runtime.deleteReservation({ id: reservationId });
-
       yield* logAudit({
         action: "build.install_artifact.upload",
         resourceType: "build",
         resourceId: params.id,
         projectId: build.projectId,
       });
+
+      // Last: without the reservation a repeated completion skips the steps above.
+      yield* runtime.deleteReservation({ id: reservationId });
 
       return { buildId: params.id, ...artifact };
     }),

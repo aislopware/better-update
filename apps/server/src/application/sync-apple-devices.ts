@@ -5,6 +5,7 @@ import { DeviceRepo } from "../repositories/devices";
 
 import type { Conflict } from "../errors";
 import type { DeviceClass, DeviceModel } from "../models";
+import type { DeviceLink } from "../repositories/devices";
 
 export interface SyncDeviceEntry {
   readonly identifier: string;
@@ -69,22 +70,19 @@ export const syncAppleDevices = (params: {
       return [{ ...device, identifier }];
     });
 
-    const zero: SyncDevicesSummary = { created: 0, linked: 0, unchanged: 0 };
+    const planned = deduped.map((incoming) => {
+      const group = byIdentifier.get(incoming.identifier) ?? [];
+      // A row already on the target team wins (link in place); otherwise a
+      // team-less row is adopted; a row on *another* team is ignored so we
+      // register a fresh one for this team.
+      const onTeam = group.find((row) => row.appleTeamId === params.appleTeamId);
+      return { incoming, local: onTeam ?? group.find((row) => row.appleTeamId === null) };
+    });
 
-    return yield* Effect.reduce(
-      deduped,
-      () => zero,
-      (summary, incoming) =>
-        Effect.gen(function* () {
-          const group = byIdentifier.get(incoming.identifier) ?? [];
-          // A row already on the target team wins (link in place); otherwise a
-          // team-less row is adopted; a row on *another* team is ignored so we
-          // register a fresh one for this team.
-          const onTeam = group.find((row) => row.appleTeamId === params.appleTeamId);
-          const local = onTeam ?? group.find((row) => row.appleTeamId === null);
-
-          if (local === undefined) {
-            yield* repo.insert({
+    const inserts = planned.flatMap(({ incoming, local }): DeviceModel[] =>
+      local === undefined
+        ? [
+            {
               id: crypto.randomUUID(),
               organizationId: params.organizationId,
               appleTeamId: params.appleTeamId,
@@ -96,35 +94,28 @@ export const syncAppleDevices = (params: {
               appleDevicePortalId: incoming.appleDevicePortalId,
               createdAt: now,
               updatedAt: now,
-            });
-            return { ...summary, created: summary.created + 1 };
-          }
-
-          if (local.appleTeamId === params.appleTeamId) {
-            if (local.appleDevicePortalId === incoming.appleDevicePortalId) {
-              return { ...summary, unchanged: summary.unchanged + 1 };
-            }
-            yield* repo.setApplePortalId({
-              id: local.id,
-              appleDevicePortalId: incoming.appleDevicePortalId,
-              updatedAt: now,
-            });
-            return { ...summary, linked: summary.linked + 1 };
-          }
-
-          // Adopt the team-less row into the synced team, then link its portal id,
-          // so subsequent syncs find it under the team.
-          yield* repo.update({
-            id: local.id,
-            appleTeamId: params.appleTeamId,
-            updatedAt: now,
-          });
-          yield* repo.setApplePortalId({
-            id: local.id,
-            appleDevicePortalId: incoming.appleDevicePortalId,
-            updatedAt: now,
-          });
-          return { ...summary, linked: summary.linked + 1 };
-        }),
+            },
+          ]
+        : [],
     );
+    const links = planned.flatMap(({ incoming, local }): DeviceLink[] =>
+      local === undefined ||
+      (local.appleTeamId === params.appleTeamId &&
+        local.appleDevicePortalId === incoming.appleDevicePortalId)
+        ? []
+        : [
+            {
+              id: local.id,
+              appleTeamId: params.appleTeamId,
+              appleDevicePortalId: incoming.appleDevicePortalId,
+            },
+          ],
+    );
+
+    const { created } = yield* repo.applySync({ inserts, links, updatedAt: now });
+    return {
+      created,
+      linked: links.length,
+      unchanged: planned.length - inserts.length - links.length,
+    };
   });

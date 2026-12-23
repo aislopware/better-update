@@ -1,7 +1,7 @@
 import { Context, Effect, Layer } from "effect";
 
 import { cloudflareEnv } from "../cloudflare/context";
-import { r2Operation } from "../cloudflare/r2-live";
+import { r2DeleteKeys } from "../cloudflare/r2-live";
 
 // -- Port ------------------------------------------------------------------
 
@@ -25,10 +25,7 @@ export class BuildStorageRepo extends Context.Service<BuildStorageRepo, BuildSto
 export const BuildStorageRepoLive = Layer.succeed(BuildStorageRepo, {
   deleteObjects: (params) =>
     Effect.gen(function* () {
-      if (params.keys.length === 0) {
-        return;
-      }
       const env = yield* cloudflareEnv;
-      yield* r2Operation(async () => env.BUILD_BUCKET.delete([...params.keys]));
+      yield* r2DeleteKeys(env.BUILD_BUCKET, params.keys);
     }),
 });

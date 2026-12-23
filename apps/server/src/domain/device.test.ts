@@ -1,4 +1,9 @@
-import { inferDeviceClass, isValidIdentifier, normalizeIdentifier } from "./device";
+import {
+  deviceClassFromProduct,
+  inferDeviceClass,
+  isValidIdentifier,
+  normalizeIdentifier,
+} from "./device";
 
 describe(normalizeIdentifier, () => {
   it("trims whitespace", () => {
@@ -59,5 +64,20 @@ describe(inferDeviceClass, () => {
 
   it("normalizes before inferring (uppercase UUID → MAC)", () => {
     expect(inferDeviceClass("ABCDEF01-2345-6789-ABCD-EF0123456789")).toBe("MAC");
+  });
+});
+
+describe(deviceClassFromProduct, () => {
+  it.each([
+    ["iPad13,4", "IPAD"],
+    ["iPhone14,2", "IPHONE"],
+    ["iPod9,1", "IPHONE"],
+    ["MacBookPro18,1", "MAC"],
+    ["Mac14,2", "MAC"],
+    ["iMac21,1", "MAC"],
+    ["AppleTV11,1", null],
+    [null, null],
+  ])("maps %s to %s", (product, expected) => {
+    expect(deviceClassFromProduct(product)).toBe(expected);
   });
 });

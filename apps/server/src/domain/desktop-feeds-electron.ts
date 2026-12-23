@@ -4,19 +4,23 @@
  * - macOS `<channel>-mac.yml`: the newest `.zip` version (Squirrel.Mac
  *   installs only zips), its arm64-only zip and its other one — the updater
  *   gives Apple silicon the file whose name says `arm64`.
- * - Windows `<channel>.yml`: the newest NSIS `.exe` version, one installer per
- *   architecture (the updater prefers the URL naming `process.arch`).
+ * - Windows `<channel>.yml`: the newest NSIS `.exe` version that has an x64
+ *   installer, one installer per architecture. The updater prefers the URL
+ *   naming `process.arch` but takes any other when there is none, so a version
+ *   released for arm64 alone would break x64 machines.
  * - Linux `<channel>-linux[-arm64|-arm|-ia32].yml`, one file per CPU
  *   architecture: the newest version's AppImage, deb and rpm (the updater
  *   takes the AppImage, or the package type the app was installed as).
  *
- * Staged rollout is the client-side `stagingPercentage`; `minimumSystemVersion`
- * is the kernel version the updater compares `os.release()` with.
+ * Staged rollout is the client-side `stagingPercentage`. A channel file has one
+ * for all its files, so a version is staged by the lowest percentage among them.
+ * `minimumSystemVersion` is the kernel version the updater compares `os.release()` with.
  *
  * `minimumSupportedVersion` is ours, not electron-updater's (which passes
  * unknown keys through to the app): the newest critical release's version. An
  * app older than it treats the update as required, so a critical release stays
  * required after later, non-critical ones replace it at the top of the file.
+ * It counts once fully rolled out: before that, most installs cannot get it.
  */
 import type { DesktopArch, DesktopArtifactFormat, DesktopPlatform } from "@better-update/api";
 
@@ -52,6 +56,8 @@ export interface ElectronFeedFile {
   readonly formats: readonly DesktopArtifactFormat[];
   /** Linux: the architecture the file is for. */
   readonly arch?: DesktopArch;
+  /** Windows: the architecture a version must cover to be served, if any version does. */
+  readonly anchorArch?: DesktopArch;
 }
 
 /** The channel file a request names, or undefined when it is not one of `platform`'s. */
@@ -73,14 +79,14 @@ export const parseElectronFeedFile = (
       : { channel, formats: ["appimage", "deb", "rpm"], arch };
   }
   const channel = WINDOWS_FILE.exec(fileName)?.groups?.["channel"];
-  return channel === undefined ? undefined : { channel, formats: ["exe"] };
+  return channel === undefined ? undefined : { channel, formats: ["exe"], anchorArch: "x64" };
 };
 
 export interface ElectronRelease {
   readonly version: string;
-  /** The version's newest file per format and architecture set, newest first. */
+  /** The version's newest file per format and architecture set, the one that chose it first. */
   readonly files: readonly [DesktopFeedEntry, ...DesktopFeedEntry[]];
-  /** The newest critical release's version, when the file's releases have one. */
+  /** The version of the newest critical release up to this one, when there is one. */
   readonly minimumSupportedVersion?: string;
 }
 
@@ -97,37 +103,68 @@ const fileKey = (entry: DesktopFeedEntry): string => {
   return `${entry.artifactFormat}:${[...architectures].toSorted().join(",")}`;
 };
 
-/**
- * The newest version electron-updater can install from `file` — releases in
- * its formats (and architecture) with an app version, which it compares with
- * the running app's — and that version's files.
- */
-export const pickElectronRelease = (
-  entries: readonly DesktopFeedEntry[],
-  file: Pick<ElectronFeedFile, "formats" | "arch">,
-): ElectronRelease | undefined => {
-  const candidates = entries.filter(
+type FeedFileFilter = Pick<ElectronFeedFile, "formats" | "arch" | "anchorArch">;
+
+/** Releases electron-updater can install from `file`: it compares app versions. */
+const installableFrom = (entries: readonly DesktopFeedEntry[], file: FeedFileFilter) =>
+  entries.filter(
     (entry) =>
       file.formats.includes(entry.artifactFormat) &&
       entry.appVersion !== null &&
       (file.arch === undefined || runsOn(entry, file.arch)),
   );
-  const [newest] = candidates;
-  const version = newest?.appVersion;
-  if (newest === undefined || version === undefined || version === null) {
+
+/** Whether `entry` was released before `other`, in the order feeds list releases. */
+const isOlder = (entry: DesktopFeedEntry, other: DesktopFeedEntry): boolean =>
+  entry.createdAt === other.createdAt ? entry.id < other.id : entry.createdAt < other.createdAt;
+
+/** The share of installs a channel file offers its version to. */
+const stagingPercentage = (files: ElectronRelease["files"]): number =>
+  Math.min(...files.map((entry) => entry.rolloutPercentage));
+
+/**
+ * Whether the served version satisfies `critical`: a release after it does; its
+ * own version does unless only part of the installs can get it.
+ */
+const satisfiesCritical = (served: ElectronRelease["files"], critical: DesktopFeedEntry): boolean =>
+  critical.appVersion === served[0].appVersion
+    ? stagingPercentage(served) === 100
+    : isOlder(critical, served[0]);
+
+/**
+ * The newest version `file` can serve and that version's files. `entries` are
+ * the channel's newest releases and `critical` its fully rolled-out critical
+ * ones, which may be older than every one of them; both newest first.
+ */
+export const pickElectronRelease = (
+  entries: readonly DesktopFeedEntry[],
+  critical: readonly DesktopFeedEntry[],
+  file: FeedFileFilter,
+): ElectronRelease | undefined => {
+  const candidates = installableFrom(entries, file);
+  const { anchorArch } = file;
+  const served =
+    (anchorArch === undefined
+      ? undefined
+      : candidates.find((entry) => runsOn(entry, anchorArch))) ?? candidates[0];
+  const version = served?.appVersion;
+  if (served === undefined || version === undefined || version === null) {
     return undefined;
   }
-  const files = candidates
+  const alternatives = candidates
     .filter((entry) => entry.appVersion === version)
     .reduce<readonly DesktopFeedEntry[]>(
       (picked, entry) =>
         picked.some((chosen) => fileKey(chosen) === fileKey(entry)) ? picked : [...picked, entry],
       [],
     );
-  const minimumSupportedVersion = candidates.find((entry) => entry.critical)?.appVersion;
+  const files = [served, ...alternatives.filter((entry) => entry !== served)] as const;
+  const minimumSupportedVersion = installableFrom(critical, file).find((entry) =>
+    satisfiesCritical(files, entry),
+  )?.appVersion;
   return {
     version,
-    files: [newest, ...files.filter((entry) => entry !== newest)],
+    files,
     ...(typeof minimumSupportedVersion === "string" ? { minimumSupportedVersion } : {}),
   };
 };
@@ -141,6 +178,7 @@ export const renderElectronYml = ({
   minimumSupportedVersion,
 }: ElectronRelease): string => {
   const [newest] = files;
+  const percentage = stagingPercentage(files);
   // Files of one version share one minimum; whichever build recorded it.
   const minimumSystemVersion = files
     .map((entry) => electronMinimumSystemVersion(entry))
@@ -165,9 +203,7 @@ export const renderElectronYml = ({
     ...(minimumSystemVersion === undefined
       ? []
       : [`minimumSystemVersion: ${yamlString(minimumSystemVersion)}`]),
-    ...(newest.rolloutPercentage < 100
-      ? [`stagingPercentage: ${String(newest.rolloutPercentage)}`]
-      : []),
+    ...(percentage < 100 ? [`stagingPercentage: ${String(percentage)}`] : []),
     ...(minimumSupportedVersion === undefined
       ? []
       : [`minimumSupportedVersion: ${yamlString(minimumSupportedVersion)}`]),

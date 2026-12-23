@@ -14,7 +14,7 @@ import {
   renderElectronYml,
 } from "./desktop-feeds-electron";
 import { renderTauriDynamic, renderTauriStatic, TAURI_FEED_FILE } from "./desktop-feeds-tauri";
-import { pickLatestDownload, renderReleaseIndex } from "./desktop-release-index";
+import { archFromAlias, pickLatestDownload, renderReleaseIndex } from "./desktop-release-index";
 
 import type { DesktopFeedEntry, SparkleDeltaModel } from "../desktop-release-models";
 
@@ -128,6 +128,21 @@ describe(renderAppcast, () => {
     expect(xml).not.toContain("edSignature");
   });
 
+  it("drops characters XML forbids, which would void the feed for every client", () => {
+    const xml = renderAppcast({
+      title: "Updates",
+      downloadUrl,
+      entries: [
+        entry({
+          releaseNotes: "\u001B[31mred\u001B[0m\u0000\tok\nnext\u000C\uFFFF",
+          appVersion: "1.4\u0008",
+        }),
+      ],
+    });
+    expect(xml).toContain("<![CDATA[<p>[31mred[0m\tok<br/>next</p>]]>");
+    expect(xml).toContain("<sparkle:shortVersionString>1.4</sparkle:shortVersionString>");
+  });
+
   it("requires Apple silicon for an arm64-only build and phases by the hour", () => {
     const xml = renderAppcast({
       title: "Updates",
@@ -222,6 +237,7 @@ describe(pickElectronRelease, () => {
     expect(
       pickElectronRelease(
         [entry({ artifactFormat: "dmg" }), zip, entry({ artifactFormat: "zip" })],
+        [],
         MAC_ZIP,
       ),
     ).toStrictEqual({ version: "1.4.0", files: [zip] });
@@ -244,7 +260,7 @@ describe(pickElectronRelease, () => {
       metadataJson: withArchitectures(["x86_64"]),
     });
     const previous = entry({ id: "previous", artifactFormat: "zip", appVersion: "1.3.0" });
-    expect(pickElectronRelease([arm, intel, olderIntel, previous], MAC_ZIP)).toStrictEqual({
+    expect(pickElectronRelease([arm, intel, olderIntel, previous], [], MAC_ZIP)).toStrictEqual({
       version: "1.4.0",
       files: [arm, intel],
     });
@@ -253,29 +269,57 @@ describe(pickElectronRelease, () => {
   it("skips a newer zip without a version", () => {
     const zip = entry({ id: "versioned", artifactFormat: "zip" });
     expect(
-      pickElectronRelease([entry({ artifactFormat: "zip", appVersion: null }), zip], MAC_ZIP),
+      pickElectronRelease([entry({ artifactFormat: "zip", appVersion: null }), zip], [], MAC_ZIP),
     ).toStrictEqual({ version: "1.4.0", files: [zip] });
   });
 
+  const critical = (appVersion: string, createdAt: string) =>
+    entry({
+      id: `critical-${appVersion}`,
+      artifactFormat: "zip",
+      critical: true,
+      appVersion,
+      createdAt,
+    });
+
   it("names the newest critical release's version, however many releases followed it", () => {
     const newest = entry({ id: "newest", artifactFormat: "zip", appVersion: "1.5.0" });
-    const critical = entry({ id: "critical", artifactFormat: "zip", critical: true });
-    const olderCritical = entry({
-      id: "older-critical",
-      artifactFormat: "zip",
-      appVersion: "1.2.0",
-      critical: true,
-    });
-    expect(pickElectronRelease([newest, critical, olderCritical], MAC_ZIP)).toStrictEqual({
+    // Neither is among the channel's newest releases any more.
+    const older = [
+      critical("1.4.0", "2026-09-05T10:00:00.000Z"),
+      critical("1.2.0", "2026-08-05T10:00:00.000Z"),
+    ];
+    expect(pickElectronRelease([newest], older, MAC_ZIP)).toStrictEqual({
       version: "1.5.0",
       files: [newest],
       minimumSupportedVersion: "1.4.0",
     });
   });
 
+  it("names a critical release's own version once every install can get it", () => {
+    const arm = entry({
+      ...critical("2.0.0", "2026-10-05T10:00:00.000Z"),
+      metadataJson: withArchitectures(["arm64"]),
+    });
+    const intel = { ...arm, id: "intel", metadataJson: withArchitectures(["x86_64"]) };
+    const previous = critical("1.5.0", "2026-09-05T10:00:00.000Z");
+    expect(
+      pickElectronRelease([intel, arm], [intel, arm, previous], MAC_ZIP)?.minimumSupportedVersion,
+    ).toBe("2.0.0");
+    // The file stages all of 2.0.0 by its lowest release: 10 % of the installs get it.
+    const stagedIntel = { ...intel, rolloutPercentage: 10 };
+    expect(
+      pickElectronRelease([stagedIntel, arm], [arm, previous], MAC_ZIP)?.minimumSupportedVersion,
+    ).toBe("1.5.0");
+    const stagedArm = { ...arm, rolloutPercentage: 10 };
+    expect(
+      pickElectronRelease([intel, stagedArm], [intel, previous], MAC_ZIP)?.minimumSupportedVersion,
+    ).toBe("1.5.0");
+  });
+
   it("has nothing without a versioned zip", () => {
     expect(
-      pickElectronRelease([entry({ artifactFormat: "zip", appVersion: null })], MAC_ZIP),
+      pickElectronRelease([entry({ artifactFormat: "zip", appVersion: null })], [], MAC_ZIP),
     ).toBeUndefined();
   });
 });
@@ -305,6 +349,24 @@ describe(renderElectronYml, () => {
         "",
       ].join("\n"),
     );
+  });
+
+  it("stages every file of a version by the lowest percentage among them", () => {
+    const yml = renderElectronYml({
+      version: "1.4.0",
+      files: [
+        entry({ id: "intel", artifactFormat: "zip", metadataJson: withArchitectures(["x86_64"]) }),
+        entry({
+          id: "arm",
+          artifactFormat: "zip",
+          metadataJson: withArchitectures(["arm64"]),
+          rolloutPercentage: 10,
+        }),
+      ],
+    });
+    // Leaving the staged file out would give Apple silicon the Intel zip.
+    expect(yml).toContain("download/arm/");
+    expect(yml).toContain("stagingPercentage: 10");
   });
 
   it("tells apps older than the minimum supported version that the update is required", () => {
@@ -359,7 +421,8 @@ describe(renderTauriStatic, () => {
 
   it("serves a universal build under both Mac architectures", () => {
     const json: unknown = JSON.parse(
-      renderTauriStatic([tarball({ id: "rel-u", releaseNotes: "Notes" })], downloadUrl) ?? "null",
+      renderTauriStatic([tarball({ id: "rel-u", releaseNotes: "Notes" })], downloadUrl)?.body ??
+        "null",
     );
     const platform = {
       url: `${base}download/rel-u/Example-Desktop-1.4.0.app.tar.gz`,
@@ -392,7 +455,7 @@ describe(renderTauriStatic, () => {
           tarball({ id: "older", appVersion: "1.3.0" }),
         ],
         downloadUrl,
-      ) ?? "null",
+      )?.body ?? "null",
     ) as { readonly version: string; readonly platforms: Record<string, { url: string }> };
     expect(json.version).toBe("1.4.0");
     expect(json.platforms["darwin-aarch64"]?.url).toContain("download/arm/");
@@ -423,9 +486,10 @@ describe(renderTauriDynamic, () => {
       tauriSignature: "SU5URUw=",
       metadataJson: withArchitectures(["x86_64"]),
     });
-    expect(
-      JSON.parse(renderTauriDynamic([arm, intel], { arch: "x86_64" }, downloadUrl) ?? "null"),
-    ).toStrictEqual({
+    const feed = renderTauriDynamic([arm, intel], { arch: "x86_64" }, downloadUrl);
+    // What the check records: the release answered with, not the newest one.
+    expect(feed?.entry.id).toBe("intel");
+    expect(JSON.parse(feed?.body ?? "null")).toStrictEqual({
       version: "1.4.0",
       pub_date: "2026-10-05T10:00:00.000Z",
       url: `${base}download/intel/Example-Desktop-1.4.0-x64.app.tar.gz`,
@@ -558,6 +622,7 @@ describe("electron-updater on Windows and Linux", () => {
     expect(parseElectronFeedFile("windows", "latest.yml")).toStrictEqual({
       channel: "latest",
       formats: ["exe"],
+      anchorArch: "x64",
     });
     expect(parseElectronFeedFile("linux", "latest-linux.yml")).toStrictEqual({
       channel: "latest",
@@ -569,11 +634,35 @@ describe("electron-updater on Windows and Linux", () => {
     expect(parseElectronFeedFile("linux", "latest.yml")).toBeUndefined();
   });
 
+  const WINDOWS_EXE = { formats: ["exe"], anchorArch: "x64" } as const;
+  const armOnly = { architectures: ["arm64"] };
+
+  it("keeps serving a version x64 machines can run while a newer one has only arm64 files", () => {
+    const newerArm = windowsEntry(
+      {
+        id: "newer-arm",
+        appVersion: "1.5.0",
+        createdAt: "2026-10-06T10:00:00.000Z",
+        critical: true,
+      },
+      armOnly,
+    );
+    const arm = windowsEntry({ id: "arm" }, armOnly);
+    const x64 = windowsEntry({ id: "x64" });
+    const picked = pickElectronRelease([newerArm, arm, x64], [newerArm], WINDOWS_EXE);
+    expect(picked?.version).toBe("1.4.0");
+    // The x64 file leads: it is the one clients that read a single file get.
+    expect(picked?.files.map((file) => file.id)).toStrictEqual(["x64", "arm"]);
+    // A version the file does not offer cannot be required.
+    expect(picked?.minimumSupportedVersion).toBeUndefined();
+    expect(pickElectronRelease([newerArm, arm], [], WINDOWS_EXE)?.version).toBe("1.5.0");
+  });
+
   it("lists one NSIS installer per architecture, never an MSI", () => {
     const x64 = windowsEntry({ id: "x64" });
     const arm = windowsEntry({ id: "arm" }, { architectures: ["arm64"] });
     const msi = windowsEntry({ id: "msi", artifactFormat: "msi" });
-    const picked = pickElectronRelease([msi, x64, arm], { formats: ["exe"] });
+    const picked = pickElectronRelease([msi, x64, arm], [], WINDOWS_EXE);
     expect(picked?.files.map((file) => file.id)).toStrictEqual(["x64", "arm"]);
   });
 
@@ -590,7 +679,7 @@ describe("electron-updater on Windows and Linux", () => {
     const appImage = linuxEntry({ id: "appimage" }, { blockMapSize: 9876 });
     const deb = linuxEntry({ id: "deb", artifactFormat: "deb" });
     const arm = linuxEntry({ id: "arm" }, { architectures: ["arm64"] });
-    const x64 = pickElectronRelease([arm, appImage, deb], {
+    const x64 = pickElectronRelease([arm, appImage, deb], [], {
       formats: ["appimage", "deb", "rpm"],
       arch: "x64",
     });
@@ -598,7 +687,7 @@ describe("electron-updater on Windows and Linux", () => {
     const yml = renderElectronYml(x64 ?? { version: "", files: [appImage] });
     expect(yml).toContain("    blockMapSize: 9876");
     expect(yml).not.toContain("minimumSystemVersion");
-    const arm64 = pickElectronRelease([arm, appImage, deb], {
+    const arm64 = pickElectronRelease([arm, appImage, deb], [], {
       formats: ["appimage", "deb", "rpm"],
       arch: "arm64",
     });
@@ -616,7 +705,7 @@ describe("Tauri on Windows and Linux", () => {
       { id: "deb", artifactFormat: "deb", ...signed },
       { architectures: ["arm64"] },
     );
-    const json = JSON.parse(renderTauriStatic([msi, nsis, deb], downloadUrl) ?? "null") as {
+    const json = JSON.parse(renderTauriStatic([msi, nsis, deb], downloadUrl)?.body ?? "null") as {
       readonly platforms: Record<string, { readonly url: string }>;
     };
     expect(Object.keys(json.platforms).toSorted()).toStrictEqual([
@@ -634,13 +723,13 @@ describe("Tauri on Windows and Linux", () => {
     const appImage = linuxEntry({ id: "appimage", appVersion: "2.0.0", ...signed });
     const deb = linuxEntry({ id: "deb", artifactFormat: "deb", ...signed });
     const forDeb = JSON.parse(
-      renderTauriDynamic([appImage, deb], { arch: "x86_64", bundleType: "deb" }, downloadUrl) ??
-        "null",
+      renderTauriDynamic([appImage, deb], { arch: "x86_64", bundleType: "deb" }, downloadUrl)
+        ?.body ?? "null",
     ) as { readonly version: string };
     expect(forDeb.version).toBe("1.4.0");
     const unknown = JSON.parse(
-      renderTauriDynamic([appImage, deb], { arch: "x86_64", bundleType: "unknown" }, downloadUrl) ??
-        "null",
+      renderTauriDynamic([appImage, deb], { arch: "x86_64", bundleType: "unknown" }, downloadUrl)
+        ?.body ?? "null",
     ) as { readonly version: string };
     expect(unknown.version).toBe("2.0.0");
     expect(
@@ -690,6 +779,33 @@ describe(pickLatestDownload, () => {
 
   it("treats a Mac build with no recorded architecture as universal", () => {
     expect(pickLatestDownload([entry()], { formats: ["dmg"], arch: "arm64" })?.id).toBe(entry().id);
+  });
+
+  it("gives a link without an architecture the x64 build, never an ARM one", () => {
+    const arm = windowsEntry({ id: "arm" }, { architectures: ["arm64"] });
+    const pick = (entries: readonly DesktopFeedEntry[]) =>
+      pickLatestDownload(entries, { formats: ["exe"], arch: undefined })?.id;
+    expect(pick([arm, windowsEntry({ id: "x64" })])).toBe("x64");
+    expect(pick([arm])).toBeUndefined();
+  });
+
+  it("prefers a universal Mac build when the link names no architecture", () => {
+    const arm = entry({ id: "arm", metadataJson: withArchitectures(["arm64"]) });
+    const universal = entry({
+      id: "universal",
+      metadataJson: withArchitectures(["arm64", "x86_64"]),
+    });
+    expect(pickLatestDownload([arm, universal], { formats: ["dmg"], arch: undefined })?.id).toBe(
+      "universal",
+    );
+  });
+});
+
+describe(archFromAlias, () => {
+  it("accepts the usual spellings and nothing else", () => {
+    expect(archFromAlias("AMD64")).toBe("x64");
+    expect(archFromAlias("aarch64")).toBe("arm64");
+    expect(archFromAlias("riscv64")).toBeUndefined();
   });
 });
 

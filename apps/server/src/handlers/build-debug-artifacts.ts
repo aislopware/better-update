@@ -16,6 +16,7 @@ import { BadRequest, NotFound } from "../errors";
 import { toApiBadRequestReadEffect } from "../http/to-api-effect";
 import { BuildRepo, DebugArtifactRepo } from "../repositories";
 import {
+  completedUpload,
   completionMatchesReservation,
   DOWNLOAD_EXPIRY_SECONDS,
   downloadExpiresAtIso,
@@ -76,7 +77,7 @@ const assertBuildAccess = (buildId: string, action: "create" | "read") =>
   Effect.gen(function* () {
     const repo = yield* BuildRepo;
     const build = yield* repo.findById({ id: buildId });
-    yield* assertProjectOwnership(build.projectId);
+    yield* assertProjectOwnership(build.projectId, "Build");
     yield* assertAccess("build", action, {
       kind: "build",
       projectId: build.projectId,
@@ -148,9 +149,12 @@ export const handleCompleteDebugArtifact = ({
       const reservationId = debugReservationId(params.id, payload.type);
       const reservationJson = yield* runtime.getReservation({ id: reservationId });
       if (!reservationJson) {
-        return yield* new NotFound({
-          message: "Debug artifact reservation not found or expired",
-        });
+        const stored = yield* DebugArtifactRepo.use((repo) =>
+          repo.findByBuildIdAndType({ buildId: params.id, type: payload.type }),
+        );
+        return toApiDebugArtifact(
+          yield* completedUpload(payload, stored, "Debug artifact reservation"),
+        );
       }
       const reservation = yield* parseReservation(
         reservationJson,
@@ -174,8 +178,6 @@ export const handleCompleteDebugArtifact = ({
         sha256: reservation.sha256,
       });
 
-      yield* runtime.deleteReservation({ id: reservationId });
-
       yield* logAudit({
         action: "build.debug_artifact.upload",
         resourceType: "build",
@@ -183,6 +185,9 @@ export const handleCompleteDebugArtifact = ({
         projectId: build.projectId,
         metadata: { type: payload.type },
       });
+
+      // Last: without the reservation a repeated completion skips the steps above.
+      yield* runtime.deleteReservation({ id: reservationId });
 
       return toApiDebugArtifact(artifact);
     }),

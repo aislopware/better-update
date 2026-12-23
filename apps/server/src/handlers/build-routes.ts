@@ -1,14 +1,16 @@
 import { isOtaInstallableDistribution } from "@better-update/api";
 import { Effect } from "effect";
 
-import { createAuth } from "../auth";
-import { getUserAuthState, resolveProjectRoles, toOrgRole } from "../auth/middleware";
-import { matrixAllows } from "../auth/policy";
+import { AuthContext } from "../auth/context";
+import { resolveActor } from "../auth/middleware";
+import { assertAccess } from "../auth/policy";
 import { BuildRuntime } from "../cloudflare/build-runtime";
 import { provideCloudflareEnv } from "../cloudflare/context";
 import { verifyInstallToken } from "../domain/install-token";
+import { NotFound } from "../errors";
 import { ServerInfrastructureLayer } from "../infrastructure-layer";
 import { escapeXml } from "../lib/xml";
+import { pascalToUpperSnake } from "../middleware/error-format";
 import { BuildRepo, InstallArtifactRepo } from "../repositories";
 
 import type { ServerInfrastructure } from "../infrastructure-layer";
@@ -31,7 +33,7 @@ interface ArtifactAccessInfo {
 /**
  * Which builds-bucket object a download route serves. The primary artifact
  * and the universal APK attached to an `aab` build share one authorization
- * story (signed install token, or a session holding `build:read` on the
+ * story (signed install token, or a caller holding `build:read` on the
  * project); only the lookups differ.
  */
 interface ArtifactSource {
@@ -73,41 +75,26 @@ const installApkSource: ArtifactSource = {
     }),
 };
 
-// Session-fallback authorization for the artifact download (the signed-token
-// path is device-facing and already scoped by the token). This raw route runs
-// outside the Effect HttpApi middleware, so it re-derives the same decision the
-// middleware caches into CurrentActor: owner/superadmin bypass, otherwise the
-// caller's effective project role must satisfy `build:read` (reporter) on the
-// build's project. Without this, any org member could download any build's
-// artifact by id, defeating project-membership scoping.
-const isBuildReadAuthorized = (params: {
-  readonly userId: string;
-  readonly organizationId: string;
-  readonly memberId: string;
-  readonly role: string;
-  readonly projectId: string;
-  readonly buildId: string;
-}) =>
+// Artifact download without a signed token. The route runs outside the HttpApi
+// middleware, so it resolves the caller and checks `build:read` itself, through
+// the same two functions the management API uses.
+const findArtifactForCaller = (request: Request, buildId: string, source: ArtifactSource) =>
   Effect.gen(function* () {
-    const orgRole = toOrgRole(params.role);
-    if (orgRole === "owner") {
-      return true;
+    // The answer is a redirect or an error, neither of which returns a cookie.
+    const { actor } = yield* resolveActor(request.headers, { refresh: false });
+    const access = yield* source.findAccessInfoByIdAndOrg(buildId, actor.organizationId);
+    if (access === null) {
+      return yield* new NotFound({ message: source.notFoundMessage });
     }
-    const authState = yield* getUserAuthState(params.userId);
-    if (authState.isSuperadmin) {
-      return true;
-    }
-    const projectRoles = yield* resolveProjectRoles({
-      organizationId: params.organizationId,
-      orgRole,
-      memberId: params.memberId,
-    });
-    return matrixAllows({ orgRole, projectRoles }, "build", "read", {
+    yield* assertAccess("build", "read", {
       kind: "build",
-      projectId: params.projectId,
-      buildId: params.buildId,
-    });
+      projectId: access.projectId,
+      buildId,
+    }).pipe(Effect.provideService(AuthContext, actor));
+    return access.r2Key;
   });
+
+const ERROR_STATUS = { Unauthorized: 401, Forbidden: 403, NotFound: 404 } as const;
 
 const findInstallInfoById = (buildId: string) =>
   Effect.gen(function* () {
@@ -160,68 +147,26 @@ const verifySignedToken = async (
   );
 };
 
-// Session-transport artifact download: verify the browser/CLI session, then
-// enforce the same `build:read` policy the HttpApi handlers do (see
-// isBuildReadAuthorized). Extracted from handleBuildArtifactDownload so each
-// stays within the statement budget.
-const handleArtifactDownloadViaSession = async (
+const handleArtifactDownloadForCaller = async (
   request: Request,
   env: Env,
   buildId: string,
   source: ArtifactSource,
-): Promise<Response> => {
-  const auth = createAuth(env);
-  const session = await auth.api.getSession({ headers: request.headers });
-  if (!session) {
-    return Response.json(
-      { code: "UNAUTHORIZED", message: "Authentication required" },
-      { status: 401 },
-    );
-  }
-
-  const orgId = session.session.activeOrganizationId;
-  if (!orgId) {
-    return Response.json(
-      { code: "FORBIDDEN", message: "Organization context required" },
-      { status: 403 },
-    );
-  }
-
-  const member = await auth.api.getActiveMember({ headers: request.headers });
-  // eslint-disable-next-line typescript-eslint/no-unnecessary-condition -- runtime null when membership revoked while session alive
-  if (!member) {
-    return Response.json(
-      { code: "FORBIDDEN", message: "Not a member of this organization" },
-      { status: 403 },
-    );
-  }
-
-  const access = await runBuildRouteEffect(source.findAccessInfoByIdAndOrg(buildId, orgId), env);
-  if (!access) {
-    return Response.json({ code: "NOT_FOUND", message: source.notFoundMessage }, { status: 404 });
-  }
-
-  const authorized = await runBuildRouteEffect(
-    isBuildReadAuthorized({
-      userId: session.user.id,
-      organizationId: orgId,
-      memberId: member.id,
-      role: member.role,
-      projectId: access.projectId,
-      buildId,
-    }),
+): Promise<Response> =>
+  runBuildRouteEffect(
+    findArtifactForCaller(request, buildId, source).pipe(
+      Effect.flatMap(createBuildDownloadUrl),
+      Effect.match({
+        onSuccess: (url) => Response.redirect(url, 302),
+        onFailure: ({ _tag, message }) =>
+          Response.json(
+            { code: pascalToUpperSnake(_tag), message },
+            { status: ERROR_STATUS[_tag] },
+          ),
+      }),
+    ),
     env,
   );
-  if (!authorized) {
-    return Response.json(
-      { code: "FORBIDDEN", message: "You do not have access to this build" },
-      { status: 403 },
-    );
-  }
-
-  const downloadUrl = await resolveBuildDownloadUrl(request, env, access.r2Key);
-  return Response.redirect(downloadUrl, 302);
-};
 
 export const handleBuildArtifactDownload = async (
   request: Request,
@@ -241,7 +186,7 @@ export const handleBuildArtifactDownload = async (
     : false;
 
   if (!tokenValid) {
-    return handleArtifactDownloadViaSession(request, env, buildId, source);
+    return handleArtifactDownloadForCaller(request, env, buildId, source);
   }
 
   const r2Key = await runBuildRouteEffect(source.findR2KeyById(buildId), env);

@@ -33,84 +33,73 @@ const entry = (overrides: Partial<SyncDeviceEntry>): SyncDeviceEntry => ({
   ...overrides,
 });
 
-interface Spy {
-  inserts: string[];
-  updates: { id: string; appleTeamId: string | null | undefined }[];
-  portalSets: { id: string; appleDevicePortalId: string }[];
-}
+type SyncPlan = Parameters<DeviceRepository["applySync"]>[0];
 
-const makeSpy = (): Spy => ({ inserts: [], updates: [], portalSets: [] });
-
-const makeRepo = (existing: readonly DeviceModel[], spy: Spy) => {
-  const repo: Pick<DeviceRepository, "findAllByOrg" | "insert" | "update" | "setApplePortalId"> = {
-    findAllByOrg: () => Effect.succeed(existing),
-    insert: (params) => {
-      spy.inserts.push(params.identifier);
-      return Effect.void;
-    },
-    update: (params) => {
-      spy.updates.push({ id: params.id, appleTeamId: params.appleTeamId });
-      return Effect.void;
-    },
-    setApplePortalId: (params) => {
-      spy.portalSets.push({ id: params.id, appleDevicePortalId: params.appleDevicePortalId });
-      return Effect.void;
-    },
-  };
-  return DeviceRepo.of(repo as DeviceRepository);
-};
-
-const run = (existing: readonly DeviceModel[], devices: readonly SyncDeviceEntry[], spy: Spy) =>
-  syncAppleDevices({ organizationId: "org-1", appleTeamId: "team-1", devices }).pipe(
-    Effect.provideService(DeviceRepo, makeRepo(existing, spy)),
-  );
+const run = (existing: readonly DeviceModel[], devices: readonly SyncDeviceEntry[]) =>
+  Effect.gen(function* () {
+    const plans: SyncPlan[] = [];
+    const repo: Pick<DeviceRepository, "findAllByOrg" | "applySync"> = {
+      findAllByOrg: () => Effect.succeed(existing),
+      applySync: (plan) =>
+        Effect.sync(() => {
+          plans.push(plan);
+          return { created: plan.inserts.length };
+        }),
+    };
+    const summary = yield* syncAppleDevices({
+      organizationId: "org-1",
+      appleTeamId: "team-1",
+      devices,
+    }).pipe(Effect.provideService(DeviceRepo, DeviceRepo.of(repo as DeviceRepository)));
+    const [plan] = plans;
+    return { summary, inserts: plan?.inserts ?? [], links: plan?.links ?? [] };
+  });
 
 // Apple can list the same UDID under two device records; without dedup the
 // second occurrence re-inserts the row the first just created and the unique
 // index aborts the whole sync.
 it.effect("collapses duplicate Apple UDIDs into a single insert", () =>
   Effect.gen(function* () {
-    const spy = makeSpy();
-    const summary = yield* run(
+    const { summary, inserts } = yield* run(
       [],
       [entry({ appleDevicePortalId: "A" }), entry({ appleDevicePortalId: "B" })],
-      spy,
     );
-    expect(spy.inserts).toStrictEqual([UDID]);
+    expect(inserts).toMatchObject([{ identifier: UDID, appleTeamId: "team-1" }]);
     expect(summary).toStrictEqual({ created: 1, linked: 0, unchanged: 0 });
   }),
 );
 
 it.effect("adopts a team-less local row into the synced team", () =>
   Effect.gen(function* () {
-    const spy = makeSpy();
     const local = device({ id: "null-row", appleTeamId: null, appleDevicePortalId: null });
-    const summary = yield* run([local], [entry({ appleDevicePortalId: "P" })], spy);
-    expect(spy.updates).toStrictEqual([{ id: "null-row", appleTeamId: "team-1" }]);
-    expect(spy.portalSets).toStrictEqual([{ id: "null-row", appleDevicePortalId: "P" }]);
-    expect(spy.inserts).toStrictEqual([]);
+    const { summary, inserts, links } = yield* run([local], [entry({ appleDevicePortalId: "P" })]);
+    expect(links).toStrictEqual([
+      { id: "null-row", appleTeamId: "team-1", appleDevicePortalId: "P" },
+    ]);
+    expect(inserts).toStrictEqual([]);
     expect(summary).toStrictEqual({ created: 0, linked: 1, unchanged: 0 });
   }),
 );
 
 it.effect("leaves an already-linked on-team device unchanged", () =>
   Effect.gen(function* () {
-    const spy = makeSpy();
     const local = device({ id: "t", appleTeamId: "team-1", appleDevicePortalId: "P" });
-    const summary = yield* run([local], [entry({ appleDevicePortalId: "P" })], spy);
-    expect(spy.portalSets).toStrictEqual([]);
-    expect(spy.updates).toStrictEqual([]);
+    const { summary, inserts, links } = yield* run([local], [entry({ appleDevicePortalId: "P" })]);
+    expect(links).toStrictEqual([]);
+    expect(inserts).toStrictEqual([]);
     expect(summary).toStrictEqual({ created: 0, linked: 0, unchanged: 1 });
   }),
 );
 
 it.effect("relinks an on-team device whose Apple portal id changed", () =>
   Effect.gen(function* () {
-    const spy = makeSpy();
     const local = device({ id: "t", appleTeamId: "team-1", appleDevicePortalId: "OLD" });
-    const summary = yield* run([local], [entry({ appleDevicePortalId: "NEW" })], spy);
-    expect(spy.portalSets).toStrictEqual([{ id: "t", appleDevicePortalId: "NEW" }]);
-    expect(spy.updates).toStrictEqual([]);
+    const { summary, inserts, links } = yield* run(
+      [local],
+      [entry({ appleDevicePortalId: "NEW" })],
+    );
+    expect(links).toStrictEqual([{ id: "t", appleTeamId: "team-1", appleDevicePortalId: "NEW" }]);
+    expect(inserts).toStrictEqual([]);
     expect(summary).toStrictEqual({ created: 0, linked: 1, unchanged: 0 });
   }),
 );
@@ -119,12 +108,10 @@ it.effect("relinks an on-team device whose Apple portal id changed", () =>
 // resource; the target team gets its own fresh row rather than stealing it.
 it.effect("registers a fresh row when the UDID belongs to another team", () =>
   Effect.gen(function* () {
-    const spy = makeSpy();
     const local = device({ id: "other", appleTeamId: "team-2", appleDevicePortalId: "X" });
-    const summary = yield* run([local], [entry({ appleDevicePortalId: "Y" })], spy);
-    expect(spy.inserts).toStrictEqual([UDID]);
-    expect(spy.updates).toStrictEqual([]);
-    expect(spy.portalSets).toStrictEqual([]);
+    const { summary, inserts, links } = yield* run([local], [entry({ appleDevicePortalId: "Y" })]);
+    expect(inserts).toMatchObject([{ identifier: UDID, appleTeamId: "team-1" }]);
+    expect(links).toStrictEqual([]);
     expect(summary).toStrictEqual({ created: 1, linked: 0, unchanged: 0 });
   }),
 );

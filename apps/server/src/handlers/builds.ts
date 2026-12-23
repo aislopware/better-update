@@ -1,31 +1,25 @@
 import {
-  ArtifactFormat,
-  BuildPlatform,
-  Distribution,
   INTERNAL_DISTRIBUTIONS,
   isOtaInstallableDistribution,
   STORE_DISTRIBUTIONS,
 } from "@better-update/api";
-import { Effect, Schema } from "effect";
+import { Effect } from "effect";
 import { HttpApiBuilder } from "effect/http-api";
 
-import type { CompleteBuildBody, CreateBuildBody, BuildAudience } from "@better-update/api";
+import type { BuildAudience, Distribution } from "@better-update/api";
 
 import { ManagementApi } from "../api";
-import { logAudit } from "../audit/logger";
-import { CurrentActor } from "../auth/current-actor";
+import { auditEntry } from "../audit/logger";
 import { assertProjectOwnership } from "../auth/ownership";
 import { assertAccess } from "../auth/policy";
 import { BuildRuntime } from "../cloudflare/build-runtime";
 import { cloudflareEnv } from "../cloudflare/context";
-import { createDirectUploadHeaders } from "../cloudflare/signed-url";
 import { generateInstallToken } from "../domain/install-token";
-import { BadRequest, NotFound } from "../errors";
+import { BadRequest } from "../errors";
 import { toApiBuild, toApiBuildCompatibilityMatrix } from "../http/to-api";
 import { toApiBadRequestReadEffect } from "../http/to-api-effect";
-import { toDbNull } from "../lib/nullable";
 import { parsePagination } from "../lib/pagination";
-import { BuildRepo, CompatibilityRepo, DebugArtifactRepo, ProjectRepo } from "../repositories";
+import { BuildRepo, CompatibilityRepo, DebugArtifactRepo } from "../repositories";
 import {
   handleCompleteDebugArtifact,
   handleGetDebugArtifactDownload,
@@ -36,14 +30,7 @@ import {
   handleCompleteInstallArtifact,
   handleReserveInstallArtifact,
 } from "./build-install-artifacts";
-import {
-  completionMatchesReservation,
-  KV_RESERVATION_TTL,
-  parseReservation,
-  sha256HexToBase64,
-  UPLOAD_EXPIRY_SECONDS,
-  uploadExpiresAtIso,
-} from "./upload-reservation";
+import { handleCompleteBuild, handleReserveBuild } from "./build-upload";
 
 import type { BuildWithArtifactModel } from "../models";
 import type { BuildSortKey, BuildSortOrder } from "../repositories/builds";
@@ -67,27 +54,6 @@ const parseBuildSort = (
   }
 };
 
-const FORMAT_CONTENT_TYPES: Record<string, string> = {
-  ipa: "application/octet-stream",
-  apk: "application/vnd.android.package-archive",
-  aab: "application/x-authorware-bin",
-  "tar.gz": "application/gzip",
-  dmg: "application/x-apple-diskimage",
-  zip: "application/zip",
-  pkg: "application/vnd.apple.installer+xml",
-  exe: "application/vnd.microsoft.portable-executable",
-  msi: "application/x-msi",
-  appimage: "application/vnd.appimage",
-  deb: "application/vnd.debian.binary-package",
-  rpm: "application/x-rpm",
-};
-
-const formatForContentType = (format: string) =>
-  FORMAT_CONTENT_TYPES[format] ?? "application/octet-stream";
-
-/** The R2 key's extension; an AppImage keeps the capitalisation its tools expect. */
-const artifactExt = (format: string) => (format === "appimage" ? "AppImage" : format);
-
 const resolveAudience = (
   audience: typeof BuildAudience.Type | undefined,
 ): readonly (typeof Distribution.Type)[] | undefined => {
@@ -100,219 +66,12 @@ const resolveAudience = (
   return undefined;
 };
 
-const ReservationSchema = Schema.Struct({
-  buildId: Schema.String,
-  projectId: Schema.String,
-  platform: BuildPlatform,
-  profile: Schema.String,
-  distribution: Distribution,
-  artifactFormat: ArtifactFormat,
-  runtimeVersion: Schema.NullOr(Schema.String),
-  appVersion: Schema.NullOr(Schema.String),
-  buildNumber: Schema.NullOr(Schema.String),
-  bundleId: Schema.NullOr(Schema.String),
-  gitRef: Schema.NullOr(Schema.String),
-  gitCommit: Schema.NullOr(Schema.String),
-  gitDirty: Schema.Boolean,
-  message: Schema.NullOr(Schema.String),
-  metadata: Schema.Record(Schema.String, Schema.Unknown),
-  fingerprintHash: Schema.NullOr(Schema.String).pipe(
-    Schema.withDecodingDefaultType(Effect.succeed(null)),
-  ),
-  sha256: Schema.String,
-  byteSize: Schema.Number,
-  checksumSha256Base64: Schema.String,
-  r2Key: Schema.String,
-  organizationId: Schema.String,
-});
-
-const cleanupBuildObject = (key: string) =>
-  Effect.gen(function* () {
-    const runtime = yield* BuildRuntime;
-    yield* runtime.deleteObjects({ keys: [key] });
-  });
-
-const buildArtifactKey = (params: {
-  organizationId: string;
-  projectId: string;
-  buildId: string;
-  artifactFormat: string;
-}) =>
-  `builds/${params.organizationId}/${params.projectId}/${params.buildId}.${artifactExt(params.artifactFormat)}`;
-
-const handleReserve = ({ payload }: { readonly payload: typeof CreateBuildBody.Type }) =>
-  toApiBadRequestReadEffect(
-    Effect.gen(function* () {
-      yield* assertProjectOwnership(payload.projectId);
-      yield* assertAccess("build", "create", { kind: "build", projectId: payload.projectId });
-
-      const runtime = yield* BuildRuntime;
-      const ctx = yield* CurrentActor;
-      const buildId = crypto.randomUUID();
-      const r2Key = buildArtifactKey({
-        organizationId: ctx.organizationId,
-        projectId: payload.projectId,
-        buildId,
-        artifactFormat: payload.artifactFormat,
-      });
-      const contentType = formatForContentType(payload.artifactFormat);
-      const checksumSha256Base64 = yield* sha256HexToBase64(payload.sha256, "Build");
-      const uploadUrl = yield* runtime.createUploadUrl({
-        key: r2Key,
-        expiresIn: UPLOAD_EXPIRY_SECONDS,
-        contentType,
-        checksumSha256Base64,
-      });
-
-      const uploadExpiresAt = uploadExpiresAtIso();
-      const uploadHeaders = createDirectUploadHeaders({
-        checksumSha256Base64,
-        contentType,
-      });
-
-      const reservation = {
-        buildId,
-        projectId: payload.projectId,
-        platform: payload.platform,
-        profile: payload.profile ?? "production",
-        distribution: payload.distribution,
-        artifactFormat: payload.artifactFormat,
-        runtimeVersion: toDbNull(payload.runtimeVersion),
-        appVersion: toDbNull(payload.appVersion),
-        buildNumber: toDbNull(payload.buildNumber),
-        bundleId: toDbNull(payload.bundleId),
-        gitRef: toDbNull(payload.gitRef),
-        gitCommit: toDbNull(payload.gitCommit),
-        gitDirty: payload.gitDirty ?? false,
-        message: toDbNull(payload.message),
-        metadata: payload.metadata ?? {},
-        fingerprintHash: toDbNull(payload.fingerprintHash),
-        sha256: payload.sha256.toLowerCase(),
-        byteSize: payload.byteSize,
-        checksumSha256Base64,
-        r2Key,
-        organizationId: ctx.organizationId,
-      };
-
-      yield* runtime.putReservation({
-        id: buildId,
-        value: JSON.stringify(reservation),
-        ttlSeconds: KV_RESERVATION_TTL,
-      });
-
-      yield* logAudit({
-        action: "build.reserve",
-        resourceType: "build",
-        resourceId: buildId,
-        projectId: payload.projectId,
-        metadata: { platform: payload.platform, projectId: payload.projectId },
-      });
-
-      return {
-        id: buildId,
-        uploadMode: "single" as const,
-        uploadUrl,
-        uploadExpiresAt,
-        uploadHeaders,
-      };
-    }),
-  );
-
-const handleComplete = ({
-  params,
-  payload,
-}: {
-  readonly params: { readonly id: string };
-  readonly payload: typeof CompleteBuildBody.Type;
-}) =>
-  toApiBadRequestReadEffect(
-    Effect.gen(function* () {
-      const runtime = yield* BuildRuntime;
-
-      const reservationJson = yield* runtime.getReservation({ id: params.id });
-      if (!reservationJson) {
-        return yield* new NotFound({ message: "Build reservation not found or expired" });
-      }
-
-      const reservation = yield* parseReservation(
-        reservationJson,
-        ReservationSchema,
-        "Build reservation payload",
-      );
-
-      yield* assertProjectOwnership(reservation.projectId);
-      yield* assertAccess("build", "create", {
-        kind: "build",
-        projectId: reservation.projectId,
-        buildId: params.id,
-      });
-
-      if (!completionMatchesReservation(payload, reservation)) {
-        return yield* new BadRequest({
-          message: "Build completion payload does not match the reserved artifact metadata",
-        });
-      }
-
-      // Skip server-side R2 head/sha verification: R2 enforces the
-      // x-amz-checksum-sha256 header bound into the presigned PUT URL at
-      // upload time, so a successful upload already proves the bytes match
-      // the reservation's claimed sha. CLI uploads directly to the final
-      // key — no staging copy needed.
-      const [repo, projectRepo] = yield* Effect.all([BuildRepo, ProjectRepo]);
-      const build = yield* repo
-        .insert({
-          id: params.id,
-          projectId: reservation.projectId,
-          platform: reservation.platform,
-          profile: reservation.profile,
-          distribution: reservation.distribution,
-          runtimeVersion: reservation.runtimeVersion,
-          appVersion: reservation.appVersion,
-          buildNumber: reservation.buildNumber,
-          bundleId: reservation.bundleId,
-          gitRef: reservation.gitRef,
-          gitCommit: reservation.gitCommit,
-          gitDirty: reservation.gitDirty,
-          message: reservation.message,
-          metadataJson: JSON.stringify(reservation.metadata),
-          fingerprintHash: reservation.fingerprintHash,
-          artifact: {
-            r2Key: reservation.r2Key,
-            format: reservation.artifactFormat,
-            contentType: formatForContentType(reservation.artifactFormat),
-            byteSize: reservation.byteSize,
-            sha256: reservation.sha256,
-          },
-        })
-        .pipe(
-          Effect.tapError(() => cleanupBuildObject(reservation.r2Key)),
-          Effect.tap((inserted) =>
-            projectRepo.bumpLastActivity({
-              projectId: reservation.projectId,
-              at: inserted.createdAt,
-            }),
-          ),
-        );
-
-      yield* runtime.deleteReservation({ id: params.id });
-
-      yield* logAudit({
-        action: "build.complete",
-        resourceType: "build",
-        resourceId: params.id,
-        projectId: reservation.projectId,
-      });
-
-      return toApiBuild(build);
-    }),
-  );
-
 const handleGet = ({ params }: { readonly params: { readonly id: string } }) =>
   toApiBadRequestReadEffect(
     Effect.gen(function* () {
       const repo = yield* BuildRepo;
       const build = yield* repo.findById({ id: params.id });
-      yield* assertProjectOwnership(build.projectId);
+      yield* assertProjectOwnership(build.projectId, "Build");
       yield* assertAccess("build", "read", {
         kind: "build",
         projectId: build.projectId,
@@ -341,31 +100,34 @@ const handleDelete = ({ params }: { readonly params: { readonly id: string } }) 
     Effect.gen(function* () {
       const repo = yield* BuildRepo;
       const build = yield* repo.findById({ id: params.id });
-      yield* assertProjectOwnership(build.projectId);
+      yield* assertProjectOwnership(build.projectId, "Build");
       yield* assertAccess("build", "delete", {
         kind: "build",
         projectId: build.projectId,
         buildId: params.id,
       });
 
-      // Collect debug-artifact keys BEFORE the delete — the rows cascade away
-      // with the build.
+      // A completion that stopped halfway left its reservation, and would store
+      // the build again when it is repeated.
+      const runtime = yield* BuildRuntime;
+      yield* runtime.deleteReservation({ id: params.id });
+
+      // Objects first: only the rows name them, and they go with the build. When
+      // a delete fails, the build is still there to be deleted again.
       const debugRepo = yield* DebugArtifactRepo;
-      const debugKeys = yield* debugRepo.listR2KeysByBuildIds({ buildIds: [params.id] });
-
-      const { r2Keys } = yield* repo.deleteById({ id: params.id });
-
-      const keysToDelete = [...r2Keys, ...debugKeys];
-      if (keysToDelete.length > 0) {
-        const runtime = yield* BuildRuntime;
-        yield* runtime.deleteObjects({ keys: keysToDelete });
-      }
-
-      yield* logAudit({
-        action: "build.delete",
-        resourceType: "build",
-        resourceId: params.id,
-        projectId: build.projectId,
+      const keys = yield* Effect.all([
+        repo.findOwnedR2Keys({ id: params.id }),
+        debugRepo.listR2KeysByBuildIds({ buildIds: [params.id] }),
+      ]);
+      yield* runtime.deleteObjects({ keys: keys.flat() });
+      yield* repo.deleteById({
+        id: params.id,
+        audit: yield* auditEntry({
+          action: "build.delete",
+          resourceType: "build",
+          resourceId: params.id,
+          projectId: build.projectId,
+        }),
       });
 
       return { deleted: 1 };
@@ -410,7 +172,7 @@ const handleGetInstallLink = ({ params }: { readonly params: { readonly id: stri
     Effect.gen(function* () {
       const repo = yield* BuildRepo;
       const build = yield* repo.findById({ id: params.id });
-      yield* assertProjectOwnership(build.projectId);
+      yield* assertProjectOwnership(build.projectId, "Build");
       yield* assertAccess("build", "read", {
         kind: "build",
         projectId: build.projectId,
@@ -444,8 +206,8 @@ const handleGetInstallLink = ({ params }: { readonly params: { readonly id: stri
 
 export const BuildsGroupLive = HttpApiBuilder.group(ManagementApi, "builds", (handlers) =>
   handlers
-    .handle("reserve", handleReserve)
-    .handle("complete", handleComplete)
+    .handle("reserve", handleReserveBuild)
+    .handle("complete", handleCompleteBuild)
     .handle("list", ({ query }) =>
       toApiBadRequestReadEffect(
         Effect.gen(function* () {
@@ -463,6 +225,7 @@ export const BuildsGroupLive = HttpApiBuilder.group(ManagementApi, "builds", (ha
             ...(query.platform?.length ? { platforms: query.platform } : {}),
             ...(query.profile ? { profile: query.profile } : {}),
             ...(query.runtimeVersion ? { runtimeVersion: query.runtimeVersion } : {}),
+            ...(query.fingerprintHash ? { fingerprintHash: query.fingerprintHash } : {}),
             ...(query.distribution?.length ? { distribution: query.distribution } : {}),
             ...(audienceDistributions ? { distributions: audienceDistributions } : {}),
             ...(query.query ? { query: query.query } : {}),

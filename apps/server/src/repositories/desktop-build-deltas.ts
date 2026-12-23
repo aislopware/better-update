@@ -1,8 +1,11 @@
 import { Context, Effect, Layer } from "effect";
+import { chunk } from "es-toolkit";
 
 import type { Kysely } from "kysely";
 
-import { kyselyDb } from "../cloudflare/db";
+import { D1_IN_PARAM_CHUNK, d1Batch, kyselyDb } from "../cloudflare/db";
+import { NotFound } from "../errors";
+import { onMissingParent } from "./d1-helpers";
 
 import type { DB } from "../db/schema";
 import type { SparkleDeltaModel } from "../desktop-release-models";
@@ -12,7 +15,7 @@ import type { SparkleDeltaModel } from "../desktop-release-models";
 export interface DesktopBuildDeltaRepository {
   /**
    * Store a build's delta from `deltaFrom`, replacing any earlier one from that
-   * version; returns the replaced delta's R2 key, whose object is now unused.
+   * version. NotFound when the build is gone.
    */
   readonly upsert: (params: {
     readonly id: string;
@@ -25,7 +28,13 @@ export interface DesktopBuildDeltaRepository {
     readonly sparkleExecutableSize: number | null;
     readonly sparkleLocales: string | null;
     readonly now: string;
-  }) => Effect.Effect<{ readonly delta: SparkleDeltaModel; readonly replacedR2Key: string | null }>;
+  }) => Effect.Effect<SparkleDeltaModel, NotFound>;
+
+  /** The build's delta from one older version. */
+  readonly findByVersion: (params: {
+    readonly buildId: string;
+    readonly deltaFrom: string;
+  }) => Effect.Effect<SparkleDeltaModel | null>;
 
   /** The deltas of each build, oldest `deltaFrom` first per build. */
   readonly listByBuilds: (params: {
@@ -74,21 +83,10 @@ const toModel = (row: DeltaRow): SparkleDeltaModel => ({
   createdAt: row.created_at,
 });
 
-/** D1 caps bound parameters per statement; a feed never lists more builds than this. */
-const MAX_BUILDS = 90;
-
 export const DesktopBuildDeltaRepoLive = Layer.succeed(DesktopBuildDeltaRepo, {
   upsert: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
-      const previous = yield* Effect.promise(async () =>
-        db
-          .selectFrom("desktop_build_deltas")
-          .select(["r2_key"])
-          .where("build_id", "=", params.buildId)
-          .where("delta_from", "=", params.deltaFrom)
-          .executeTakeFirst(),
-      );
       const values = {
         id: params.id,
         build_id: params.buildId,
@@ -101,7 +99,7 @@ export const DesktopBuildDeltaRepoLive = Layer.succeed(DesktopBuildDeltaRepo, {
         sparkle_locales: params.sparkleLocales,
         created_at: params.now,
       };
-      yield* Effect.promise(async () =>
+      const row = yield* Effect.promise(async () =>
         db
           .insertInto("desktop_build_deltas")
           .values(values)
@@ -117,19 +115,22 @@ export const DesktopBuildDeltaRepoLive = Layer.succeed(DesktopBuildDeltaRepo, {
               created_at: values.created_at,
             }),
           )
-          .execute(),
-      );
+          .returning(DELTA_COLUMNS)
+          .executeTakeFirstOrThrow(),
+      ).pipe(onMissingParent(new NotFound({ message: "Build not found" })));
+      return toModel(row);
+    }),
+
+  findByVersion: (params) =>
+    Effect.gen(function* () {
+      const db = yield* kyselyDb;
       const row = yield* Effect.promise(async () =>
         selectDeltas(db)
           .where("build_id", "=", params.buildId)
           .where("delta_from", "=", params.deltaFrom)
-          .executeTakeFirstOrThrow(),
+          .executeTakeFirst(),
       );
-      const replaced = previous?.r2_key;
-      return {
-        delta: toModel(row),
-        replacedR2Key: replaced === undefined || replaced === params.r2Key ? null : replaced,
-      };
+      return row === undefined ? null : toModel(row);
     }),
 
   listByBuilds: (params) =>
@@ -138,14 +139,12 @@ export const DesktopBuildDeltaRepoLive = Layer.succeed(DesktopBuildDeltaRepo, {
         return [];
       }
       const db = yield* kyselyDb;
-      const rows = yield* Effect.promise(async () =>
-        selectDeltas(db)
-          .where("build_id", "in", [...new Set(params.buildIds)].slice(0, MAX_BUILDS))
-          .orderBy("build_id")
-          .orderBy("created_at")
-          .execute(),
+      const rows = yield* d1Batch(
+        chunk([...new Set(params.buildIds)], D1_IN_PARAM_CHUNK).map((ids) =>
+          selectDeltas(db).where("build_id", "in", ids).orderBy("build_id").orderBy("created_at"),
+        ),
       );
-      return rows.map(toModel);
+      return rows.flat().map(toModel);
     }),
 
   findById: (params) =>

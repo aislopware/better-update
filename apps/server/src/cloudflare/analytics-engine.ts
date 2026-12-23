@@ -116,9 +116,3 @@ export const AnalyticsEngineLive = Layer.succeed(AnalyticsEngine, {
       ),
     ),
 });
-
-export const queryAnalyticsEngine = (sql: string) =>
-  Effect.gen(function* () {
-    const client = yield* AnalyticsEngine;
-    return yield* client.query(sql);
-  });

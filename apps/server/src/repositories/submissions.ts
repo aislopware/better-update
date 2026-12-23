@@ -2,8 +2,9 @@ import { Context, Effect, Layer } from "effect";
 
 import type { Expression, SqlBool, Selectable } from "kysely";
 
-import { kyselyDb } from "../cloudflare/db";
+import { d1Batch, kyselyDb } from "../cloudflare/db";
 import { NotFound } from "../errors";
+import { onMissingParent } from "./d1-helpers";
 
 import type { Submissions } from "../db/schema";
 import type { Platform } from "../models";
@@ -28,30 +29,13 @@ export interface SubmissionInsert {
 }
 
 export interface SubmissionsRepository {
-  readonly insert: (params: SubmissionInsert) => Effect.Effect<void>;
-
   /**
-   * Latest submission recorded for a CFBundleVersion, so a re-run of the same
-   * build updates its row (idempotent per build) instead of appending a duplicate.
+   * Store a submission and return its id. One of a CFBundleVersion that is
+   * already recorded refreshes the newest row instead, so a re-run of the same
+   * build adds no duplicate; both happen in one batch, so neither do two runs at
+   * once. NotFound when the project or build is gone.
    */
-  readonly findLatestByBuildVersion: (params: {
-    readonly projectId: string;
-    readonly platform: Platform;
-    readonly buildVersion: string;
-  }) => Effect.Effect<SubmissionModel | null>;
-
-  /** Refresh a submission's mutable fields on a re-run of the same build. */
-  readonly update: (params: {
-    readonly id: string;
-    readonly profileName: string;
-    readonly archiveSource: SubmissionArchiveSource;
-    readonly buildId: string | null;
-    readonly archiveUrl: string | null;
-    readonly submissionConfigJson: string;
-    readonly metadataComplete: boolean;
-    readonly initiatingUserId: string | null;
-    readonly createdAt: string;
-  }) => Effect.Effect<void>;
+  readonly save: (params: SubmissionInsert) => Effect.Effect<string, NotFound>;
 
   readonly listByProject: (params: {
     readonly projectId: string;
@@ -104,67 +88,69 @@ const toModel = (row: Selectable<Submissions>): SubmissionModel => ({
 });
 
 export const SubmissionsRepoLive = Layer.succeed(SubmissionsRepo, {
-  insert: (params) =>
+  save: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
-      yield* Effect.promise(async () =>
+      const { platform, projectId, buildVersion } = params;
+      const content = {
+        profile_name: params.profileName,
+        archive_source: params.archiveSource,
+        build_id: params.buildId,
+        archive_url: params.archiveUrl,
+        submission_config: params.submissionConfigJson,
+        metadata_complete: params.metadataComplete ? 1 : 0,
+        initiating_user_id: params.initiatingUserId,
+        created_at: params.createdAt,
+      };
+      // Matches nothing for a submission without a version: it names no build.
+      const sameBuild = db
+        .selectFrom("submissions")
+        .select("id")
+        .where("project_id", "=", projectId)
+        .where("platform", "=", platform)
+        .where("build_version", "=", buildVersion === "" ? null : buildVersion)
+        .orderBy("created_at", "desc")
+        .limit(1);
+      const [refreshed] = yield* d1Batch([
+        db.updateTable("submissions").set(content).where("id", "=", sameBuild).returning("id"),
         db
           .insertInto("submissions")
-          .values({
-            id: params.id,
-            organization_id: params.organizationId,
-            project_id: params.projectId,
-            platform: params.platform,
-            profile_name: params.profileName,
-            archive_source: params.archiveSource,
-            build_id: params.buildId,
-            archive_url: params.archiveUrl,
-            submission_config: params.submissionConfigJson,
-            metadata_complete: params.metadataComplete ? 1 : 0,
-            build_version: params.buildVersion,
-            initiating_user_id: params.initiatingUserId,
-            created_at: params.createdAt,
-          })
-          .execute(),
-      );
-    }),
-
-  findLatestByBuildVersion: (params) =>
-    Effect.gen(function* () {
-      const db = yield* kyselyDb;
-      const row = yield* Effect.promise(async () =>
-        db
-          .selectFrom("submissions")
-          .selectAll()
-          .where("project_id", "=", params.projectId)
-          .where("platform", "=", params.platform)
-          .where("build_version", "=", params.buildVersion)
-          .orderBy("created_at", "desc")
-          .limit(1)
-          .executeTakeFirst(),
-      );
-      return row === undefined ? null : toModel(row);
-    }),
-
-  update: (params) =>
-    Effect.gen(function* () {
-      const db = yield* kyselyDb;
-      yield* Effect.promise(async () =>
-        db
-          .updateTable("submissions")
-          .set({
-            profile_name: params.profileName,
-            archive_source: params.archiveSource,
-            build_id: params.buildId,
-            archive_url: params.archiveUrl,
-            submission_config: params.submissionConfigJson,
-            metadata_complete: params.metadataComplete ? 1 : 0,
-            initiating_user_id: params.initiatingUserId,
-            created_at: params.createdAt,
-          })
-          .where("id", "=", params.id)
-          .execute(),
-      );
+          .columns([
+            "id",
+            "organization_id",
+            "project_id",
+            "platform",
+            "profile_name",
+            "archive_source",
+            "build_id",
+            "archive_url",
+            "submission_config",
+            "metadata_complete",
+            "build_version",
+            "initiating_user_id",
+            "created_at",
+          ])
+          .expression(
+            db
+              .selectNoFrom((eb) => [
+                eb.val(params.id).as("id"),
+                eb.val(params.organizationId).as("organization_id"),
+                eb.val(projectId).as("project_id"),
+                eb.val(platform).as("platform"),
+                eb.val(content.profile_name).as("profile_name"),
+                eb.val(content.archive_source).as("archive_source"),
+                eb.val(content.build_id).as("build_id"),
+                eb.val(content.archive_url).as("archive_url"),
+                eb.val(content.submission_config).as("submission_config"),
+                eb.val(content.metadata_complete).as("metadata_complete"),
+                eb.val(buildVersion).as("build_version"),
+                eb.val(content.initiating_user_id).as("initiating_user_id"),
+                eb.val(content.created_at).as("created_at"),
+              ])
+              .where((eb) => eb.not(eb.exists(sameBuild))),
+          ),
+      ]).pipe(onMissingParent(new NotFound({ message: "The project or build no longer exists" })));
+      return refreshed[0]?.id ?? params.id;
     }),
 
   listByProject: (params) =>
@@ -183,18 +169,15 @@ export const SubmissionsRepoLive = Layer.succeed(SubmissionsRepo, {
           ];
           return eb.and(conditions.filter((cond): cond is Expression<SqlBool> => cond !== null));
         });
-      const countRow = yield* Effect.promise(async () =>
-        filtered.select((eb) => eb.fn.countAll<number>().as("count")).executeTakeFirstOrThrow(),
-      );
-      const rows = yield* Effect.promise(async () =>
+      const [[countRow], rows] = yield* d1Batch([
+        filtered.select((eb) => eb.fn.countAll<number>().as("count")),
         filtered
           .selectAll()
           .orderBy("created_at", "desc")
           .limit(params.limit)
-          .offset(params.offset)
-          .execute(),
-      );
-      return { items: rows.map(toModel), total: countRow.count };
+          .offset(params.offset),
+      ]);
+      return { items: rows.map(toModel), total: countRow?.count ?? 0 };
     }),
 
   findById: (params) =>
@@ -235,7 +218,12 @@ export const SubmissionsRepoLive = Layer.succeed(SubmissionsRepo, {
           .where("b.app_version", "is not", null)
           .where((eb) =>
             eb.exists(
-              eb.selectFrom("submissions as s").select("s.id").whereRef("s.build_id", "=", "b.id"),
+              eb
+                .selectFrom("submissions as s")
+                .select("s.id")
+                .whereRef("s.build_id", "=", "b.id")
+                // Older rows can name a build of another project.
+                .whereRef("s.project_id", "=", "b.project_id"),
             ),
           )
           .orderBy("b.created_at", "desc")

@@ -130,6 +130,7 @@ export const DevicesGroupLive = HttpApiBuilder.group(ManagementApi, "devices", (
             appleTeamIdIn: readableTeams === "all" ? undefined : readableTeams,
             query: query.query,
             synced: query.synced === undefined ? undefined : query.synced === "true",
+            enabled: query.enabled === undefined ? undefined : query.enabled === "true",
           });
 
           return { items: items.map(toApiDevice), total, page, limit };
@@ -141,7 +142,7 @@ export const DevicesGroupLive = HttpApiBuilder.group(ManagementApi, "devices", (
         Effect.gen(function* () {
           const repo = yield* DeviceRepo;
           const device = yield* repo.findById({ id: params.id });
-          yield* assertOrgOwnership(device.organizationId);
+          yield* assertOrgOwnership(device.organizationId, "Device");
           yield* assertDeviceAccess({ action: "read", appleTeamRowId: device.appleTeamId });
           return toApiDevice(device);
         }),
@@ -152,10 +153,12 @@ export const DevicesGroupLive = HttpApiBuilder.group(ManagementApi, "devices", (
         Effect.gen(function* () {
           const repo = yield* DeviceRepo;
           const device = yield* repo.findById({ id: params.id });
-          yield* assertOrgOwnership(device.organizationId);
+          yield* assertOrgOwnership(device.organizationId, "Device");
           yield* assertAppleTeamInOrg(payload.appleTeamId);
           yield* assertDeviceAccess({ action: "update", appleTeamRowId: device.appleTeamId });
-          if (payload.appleTeamId !== undefined && payload.appleTeamId !== device.appleTeamId) {
+          const changesTeam =
+            payload.appleTeamId !== undefined && payload.appleTeamId !== device.appleTeamId;
+          if (changesTeam) {
             yield* assertDeviceAccess({
               action: "update",
               appleTeamRowId: payload.appleTeamId,
@@ -190,6 +193,7 @@ export const DevicesGroupLive = HttpApiBuilder.group(ManagementApi, "devices", (
             enabled: payload.enabled === undefined ? device.enabled : payload.enabled,
             appleTeamId:
               payload.appleTeamId === undefined ? device.appleTeamId : payload.appleTeamId,
+            appleDevicePortalId: changesTeam ? null : device.appleDevicePortalId,
             updatedAt: now,
           });
         }),
@@ -200,7 +204,7 @@ export const DevicesGroupLive = HttpApiBuilder.group(ManagementApi, "devices", (
         Effect.gen(function* () {
           const repo = yield* DeviceRepo;
           const device = yield* repo.findById({ id: params.id });
-          yield* assertOrgOwnership(device.organizationId);
+          yield* assertOrgOwnership(device.organizationId, "Device");
           yield* assertDeviceAccess({ action: "delete", appleTeamRowId: device.appleTeamId });
           yield* repo.delete({ id: params.id });
 
@@ -302,6 +306,7 @@ export const DevicesGroupLive = HttpApiBuilder.group(ManagementApi, "devices", (
           const items = yield* repo.findByOrg({
             organizationId: ctx.organizationId,
             activeOnly,
+            appleTeamId: query.appleTeamId,
             now: new Date().toISOString(),
           });
 

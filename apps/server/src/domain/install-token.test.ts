@@ -41,6 +41,10 @@ describe("install-token", () => {
   });
 
   describe(verifyInstallToken, () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
     it.effect("returns true for a valid token", () =>
       Effect.gen(function* () {
         const { token, expires } = yield* generateInstallToken("build-123", TEST_SECRET);
@@ -70,11 +74,23 @@ describe("install-token", () => {
       }).pipe(withCrypto),
     );
 
-    it.effect("returns false for expired token", () =>
+    it.effect("expires one second after `expires`", () =>
       Effect.gen(function* () {
-        const { token } = yield* generateInstallToken("build-123", TEST_SECRET);
-        const expiredTimestamp = Math.floor(Date.now() / 1000) - 1;
-        const valid = yield* verifyInstallToken("build-123", token, expiredTimestamp, TEST_SECRET);
+        vi.useFakeTimers({ toFake: ["Date"] });
+        const { token, expires } = yield* generateInstallToken("build-123", TEST_SECRET);
+        const verify = verifyInstallToken("build-123", token, expires, TEST_SECRET);
+
+        vi.setSystemTime(expires * 1000);
+        expect(yield* verify).toBe(true);
+        vi.setSystemTime((expires + 1) * 1000);
+        expect(yield* verify).toBe(false);
+      }).pipe(withCrypto),
+    );
+
+    it.effect("returns false when `expires` is changed", () =>
+      Effect.gen(function* () {
+        const { token, expires } = yield* generateInstallToken("build-123", TEST_SECRET);
+        const valid = yield* verifyInstallToken("build-123", token, expires + 3600, TEST_SECRET);
         expect(valid).toBe(false);
       }).pipe(withCrypto),
     );

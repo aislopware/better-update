@@ -1,6 +1,8 @@
 import { Context, Effect, Layer } from "effect";
 
 import { kyselyDb } from "../cloudflare/db";
+import { NotFound } from "../errors";
+import { onMissingParent } from "./d1-helpers";
 
 import type { BuildInstallArtifactModel } from "../models";
 
@@ -15,7 +17,7 @@ export interface InstallArtifactRepository {
   /**
    * Insert-or-replace the install artifact of a build. Re-attaching for the
    * same build overwrites the previous record — the R2 key is deterministic,
-   * so the object was overwritten in place too.
+   * so the object was overwritten in place too. NotFound when the build is gone.
    */
   readonly upsert: (params: {
     readonly buildId: string;
@@ -23,7 +25,7 @@ export interface InstallArtifactRepository {
     readonly contentType: string;
     readonly byteSize: number;
     readonly sha256: string;
-  }) => Effect.Effect<BuildInstallArtifactModel>;
+  }) => Effect.Effect<BuildInstallArtifactModel, NotFound>;
 
   readonly findR2KeyByBuildId: (params: {
     readonly buildId: string;
@@ -69,7 +71,7 @@ export const InstallArtifactRepoLive = Layer.succeed(InstallArtifactRepo, {
             }),
           )
           .execute(),
-      );
+      ).pipe(onMissingParent(new NotFound({ message: "Build not found" })));
       return {
         r2Key: params.r2Key,
         contentType: params.contentType,

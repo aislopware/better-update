@@ -1,7 +1,12 @@
 import { Effect } from "effect";
 
 import { provideCloudflareEnv } from "../cloudflare/context";
-import { inferDeviceClass, isValidIdentifier, normalizeIdentifier } from "../domain/device";
+import {
+  deviceClassFromProduct,
+  inferDeviceClass,
+  isValidIdentifier,
+  normalizeIdentifier,
+} from "../domain/device";
 import { ServerInfrastructureLayer } from "../infrastructure-layer";
 import {
   buildDeviceRegistrationProfile,
@@ -11,10 +16,11 @@ import {
   renderRegistrationLandingHtml,
 } from "../lib/mobileconfig";
 import { toDbNull } from "../lib/nullable";
-import { DeviceRegistrationRequestRepo, DeviceRepo } from "../repositories";
+import { extractPlist } from "../lib/plist";
+import { DeviceRegistrationRequestRepo } from "../repositories";
 
 import type { ServerInfrastructure } from "../infrastructure-layer";
-import type { DeviceClass, DeviceRegistrationRequestModel } from "../models";
+import type { DeviceRegistrationRequestModel } from "../models";
 
 const REGISTER_PATH =
   /^\/register-device\/(?<deviceId>[a-f0-9-]{36})(?<suffix>\/profile\.mobileconfig|\/callback)?$/iu;
@@ -107,7 +113,6 @@ interface ConsumeCallbackDeps {
   readonly requestId: string;
   readonly identifier: string;
   readonly deviceName: string;
-  readonly deviceClass: DeviceClass;
   readonly model: string | null;
   readonly now: Date;
 }
@@ -119,7 +124,6 @@ type ConsumeCallbackResult =
 const consumeCallback = (deps: ConsumeCallbackDeps) =>
   Effect.gen(function* () {
     const inviteRepo = yield* DeviceRegistrationRequestRepo;
-    const deviceRepo = yield* DeviceRepo;
 
     const invite = yield* inviteRepo
       .findById({ id: deps.requestId })
@@ -131,12 +135,6 @@ const consumeCallback = (deps: ConsumeCallbackDeps) =>
     if (invite === null) {
       return { ok: false, message: "Registration link not found." } satisfies ConsumeCallbackResult;
     }
-    if (invite.consumedAt !== null) {
-      return {
-        ok: false,
-        message: "Registration link already used.",
-      } satisfies ConsumeCallbackResult;
-    }
     if (isExpired(invite.expiresAt, deps.now)) {
       return {
         ok: false,
@@ -144,46 +142,36 @@ const consumeCallback = (deps: ConsumeCallbackDeps) =>
       } satisfies ConsumeCallbackResult;
     }
 
-    const existing = yield* deviceRepo
-      .findByIdentifier({
-        organizationId: invite.organizationId,
-        appleTeamId: invite.appleTeamId,
-        identifier: deps.identifier,
-      })
-      .pipe(Effect.catchTag("NotFound", () => Effect.succeed(null)));
-
-    const iso = deps.now.toISOString();
-    const deviceId = existing === null ? crypto.randomUUID() : existing.id;
-    if (existing === null) {
-      yield* deviceRepo
-        .insert({
-          id: deviceId,
-          organizationId: invite.organizationId,
-          appleTeamId: invite.appleTeamId,
-          identifier: deps.identifier,
-          name: deps.deviceName,
-          model: deps.model,
-          deviceClass: deps.deviceClass,
-          enabled: true,
-          appleDevicePortalId: null,
-          createdAt: iso,
-          updatedAt: iso,
-        })
-        .pipe(Effect.catchTag("Conflict", () => Effect.void));
-    }
-
-    yield* inviteRepo.markConsumed({
+    const registered = yield* inviteRepo.consumeForDevice({
       id: deps.requestId,
-      consumedDeviceId: deviceId,
-      consumedAt: iso,
+      device: {
+        id: crypto.randomUUID(),
+        identifier: deps.identifier,
+        name: deps.deviceName,
+        model: deps.model,
+        // The hint was given before anyone knew which device would open the link.
+        deviceClass:
+          deviceClassFromProduct(deps.model) ??
+          invite.deviceClassHint ??
+          inferDeviceClass(deps.identifier),
+      },
+      now: deps.now.toISOString(),
     });
+    if (!registered) {
+      return {
+        ok: false,
+        message: "Registration link already used.",
+      } satisfies ConsumeCallbackResult;
+    }
 
     return { ok: true, deviceName: deps.deviceName } satisfies ConsumeCallbackResult;
   });
 
 const handleCallback = async (request: Request, env: Env, id: string): Promise<Response> => {
-  const body = await request.text();
-  const parsed = parseProfileCallbackPlist(body);
+  // iOS posts the plist as a CMS-signed DER document. The signature is not
+  // checked: the invite id in the URL is what grants the registration.
+  const plist = extractPlist(new Uint8Array(await request.arrayBuffer()));
+  const parsed = plist === null ? {} : parseProfileCallbackPlist(plist);
   const rawUdid = parsed["UDID"];
   if (rawUdid === undefined || rawUdid === "") {
     return htmlResponse(renderRegistrationErrorHtml("Missing UDID in callback."), 400);
@@ -200,14 +188,12 @@ const handleCallback = async (request: Request, env: Env, id: string): Promise<R
     deviceNameRaw !== undefined && deviceNameRaw.length > 0
       ? deviceNameRaw
       : (product ?? "Registered device");
-  const deviceClass = inferDeviceClass(identifier);
 
   const result = await runInfra(
     consumeCallback({
       requestId: id,
       identifier,
       deviceName,
-      deviceClass,
       model: product,
       now: new Date(),
     }),

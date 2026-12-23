@@ -30,8 +30,6 @@ import {
 
 import type { BuildWithArtifactModel } from "../models";
 
-const MAX_PAGE = 100;
-
 /** The distribution each desktop platform's releasable builds carry. */
 const RELEASABLE_DISTRIBUTION = {
   macos: "developer-id",
@@ -61,6 +59,7 @@ const requireReleasableBuild = (projectId: string, buildId: string) =>
   Effect.gen(function* () {
     const build = yield* (yield* BuildRepo).findById({ id: buildId });
     if (build.projectId !== projectId) {
+      yield* assertProjectOwnership(build.projectId, "Build");
       return yield* new BadRequest({ message: "The build belongs to another project" });
     }
     const { platform } = build;
@@ -219,7 +218,7 @@ const handleUpdate = ({
     Effect.gen(function* () {
       const repo = yield* DesktopReleaseRepo;
       const release = yield* repo.findById({ id: params.id });
-      yield* assertProjectOwnership(release.projectId);
+      yield* assertProjectOwnership(release.projectId, "Desktop release");
       yield* assertAccess("build", "create", {
         kind: "build",
         projectId: release.projectId,
@@ -248,11 +247,7 @@ export const DesktopReleasesGroupLive = HttpApiBuilder.group(
             yield* assertProjectOwnership(params.projectId);
             yield* assertAccess("build", "read", { kind: "build", projectId: params.projectId });
             const repo = yield* DesktopReleaseRepo;
-            const { page, limit: requested } = parsePagination(query);
-            // One release per build and channel: a page of 100 is every release
-            // a project could reasonably hold; more is a client asking for all.
-            const limit = Math.min(requested, MAX_PAGE);
-            const offset = (page - 1) * limit;
+            const { page, limit, offset } = parsePagination(query);
             const { items, total } = yield* repo.listByProject({
               projectId: params.projectId,
               platform: query.platform,
@@ -270,7 +265,7 @@ export const DesktopReleasesGroupLive = HttpApiBuilder.group(
         toApiCrudEffect(
           Effect.gen(function* () {
             const release = yield* (yield* DesktopReleaseRepo).findById({ id: params.id });
-            yield* assertProjectOwnership(release.projectId);
+            yield* assertProjectOwnership(release.projectId, "Desktop release");
             yield* assertAccess("build", "read", {
               kind: "build",
               projectId: release.projectId,
@@ -286,7 +281,7 @@ export const DesktopReleasesGroupLive = HttpApiBuilder.group(
           Effect.gen(function* () {
             const repo = yield* DesktopReleaseRepo;
             const release = yield* repo.findById({ id: params.id });
-            yield* assertProjectOwnership(release.projectId);
+            yield* assertProjectOwnership(release.projectId, "Desktop release");
             yield* assertAccess("build", "delete", {
               kind: "build",
               projectId: release.projectId,

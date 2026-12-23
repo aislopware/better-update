@@ -1,7 +1,7 @@
 import { Effect, Result } from "effect";
 
 import { runResultWithLayerAndEnv, runWithLayerAndEnv } from "../../tests/helpers/runtime";
-import { AnalyticsEngine, AnalyticsEngineLive, queryAnalyticsEngine } from "./analytics-engine";
+import { AnalyticsEngine, AnalyticsEngineLive } from "./analytics-engine";
 
 const mockEnv = {
   ACCOUNT_ID: "test-account",
@@ -18,16 +18,18 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+const query = (sql: string) =>
+  Effect.gen(function* () {
+    const client = yield* AnalyticsEngine;
+    return yield* client.query(sql);
+  });
+
 const runQuery = async (sql: string) =>
-  runWithLayerAndEnv(queryAnalyticsEngine(sql), AnalyticsEngineLive, mockEnv);
+  runWithLayerAndEnv(query(sql), AnalyticsEngineLive, mockEnv);
 
 /** Every failure mode is the same tagged error; the reason is what differs. */
 const runQueryReason = async (sql: string): Promise<string> => {
-  const result = await runResultWithLayerAndEnv(
-    queryAnalyticsEngine(sql),
-    AnalyticsEngineLive,
-    mockEnv,
-  );
+  const result = await runResultWithLayerAndEnv(query(sql), AnalyticsEngineLive, mockEnv);
   return Result.isFailure(result) ? result.failure.reason : "<succeeded>";
 };
 
@@ -65,7 +67,7 @@ describe("analytics datasets", () => {
   });
 });
 
-describe(queryAnalyticsEngine, () => {
+describe("AnalyticsEngine.query", () => {
   it("returns data rows on successful query", async () => {
     vi.stubGlobal(
       "fetch",

@@ -2,6 +2,8 @@ import { Context, Effect, Layer } from "effect";
 import { chunk } from "es-toolkit";
 
 import { D1_IN_PARAM_CHUNK, kyselyDb } from "../cloudflare/db";
+import { NotFound } from "../errors";
+import { onMissingParent } from "./d1-helpers";
 
 import type {
   BuildDebugArtifactModel,
@@ -15,7 +17,8 @@ export interface DebugArtifactRepository {
   /**
    * Insert-or-replace a build debug artifact. Re-running a capture for the
    * same (build, type) overwrites the previous record — the R2 key is
-   * deterministic, so the object was overwritten in place too.
+   * deterministic, so the object was overwritten in place too. NotFound when
+   * the build is gone.
    */
   readonly upsertBuildArtifact: (params: {
     readonly buildId: string;
@@ -24,7 +27,7 @@ export interface DebugArtifactRepository {
     readonly contentType: string;
     readonly byteSize: number;
     readonly sha256: string;
-  }) => Effect.Effect<BuildDebugArtifactModel>;
+  }) => Effect.Effect<BuildDebugArtifactModel, NotFound>;
 
   readonly listByBuildId: (params: {
     readonly buildId: string;
@@ -39,17 +42,13 @@ export interface DebugArtifactRepository {
     readonly buildIds: readonly string[];
   }) => Effect.Effect<readonly string[]>;
 
-  readonly deleteByBuildIds: (params: {
-    readonly buildIds: readonly string[];
-  }) => Effect.Effect<void>;
-
-  /** Insert-or-replace the sourcemap of an update (one per update). */
+  /** Insert-or-replace the sourcemap of an update (one per update). NotFound when it is gone. */
   readonly upsertUpdateSourcemap: (params: {
     readonly updateId: string;
     readonly r2Key: string;
     readonly byteSize: number;
     readonly sha256: string;
-  }) => Effect.Effect<UpdateSourcemapModel>;
+  }) => Effect.Effect<UpdateSourcemapModel, NotFound>;
 
   readonly findSourcemapByUpdateId: (params: {
     readonly updateId: string;
@@ -114,7 +113,7 @@ export const DebugArtifactRepoLive = Layer.succeed(DebugArtifactRepo, {
             }),
           )
           .execute(),
-      );
+      ).pipe(onMissingParent(new NotFound({ message: "Build not found" })));
       return {
         buildId: params.buildId,
         type: params.type,
@@ -172,19 +171,6 @@ export const DebugArtifactRepoLive = Layer.succeed(DebugArtifactRepo, {
       return batches.flat().map((row) => row.r2_key);
     }),
 
-  deleteByBuildIds: (params) =>
-    Effect.gen(function* () {
-      if (params.buildIds.length === 0) {
-        return;
-      }
-      const db = yield* kyselyDb;
-      yield* Effect.forEach(chunk([...params.buildIds], D1_IN_PARAM_CHUNK), (ids) =>
-        Effect.promise(async () =>
-          db.deleteFrom("build_debug_artifacts").where("build_id", "in", ids).execute(),
-        ),
-      );
-    }),
-
   upsertUpdateSourcemap: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
@@ -208,7 +194,7 @@ export const DebugArtifactRepoLive = Layer.succeed(DebugArtifactRepo, {
             }),
           )
           .execute(),
-      );
+      ).pipe(onMissingParent(new NotFound({ message: "Update not found" })));
       return {
         updateId: params.updateId,
         r2Key: params.r2Key,

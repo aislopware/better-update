@@ -47,7 +47,8 @@ export const makeManifestCacheStorage = (storage: CacheStorage): ManifestCacheSt
         const cache = await storage.open(CACHE_NAME);
         await cache.put(cacheKey, response);
       }).pipe(Effect.catch(warn("write")));
-      // @effect-diagnostics-next-line effect/runEffectInsideEffect:off -- legit Cloudflare boundary: ctx.waitUntil takes a Promise, and the write must stay off the response path
+      // legit Cloudflare boundary: ctx.waitUntil takes a Promise, and the write must stay off the
+      // response path
       ctx.waitUntil(Effect.runPromise(write));
     }),
 });

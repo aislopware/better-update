@@ -1,7 +1,7 @@
 import { fromHex, toBase64 } from "@better-update/encoding";
 import { Effect, Schema } from "effect";
 
-import { BadRequest } from "../errors";
+import { BadRequest, NotFound } from "../errors";
 
 // Shared reserve → presigned PUT → complete machinery for every direct-upload
 // handler (build artifacts, build debug artifacts, update sourcemaps). The
@@ -52,3 +52,19 @@ export const completionMatchesReservation = (
   reservation: { readonly sha256: string; readonly byteSize: number },
 ): boolean =>
   payload.sha256.toLowerCase() === reservation.sha256 && payload.byteSize === reservation.byteSize;
+
+/**
+ * The answer to a completion whose reservation is gone: a client that lost the
+ * first response sends it again, and `stored` is what that completion stored.
+ * When it is missing or something else, there was no such reservation.
+ */
+export const completedUpload = <
+  Stored extends { readonly sha256: string; readonly byteSize: number },
+>(
+  payload: { readonly sha256: string; readonly byteSize: number },
+  stored: Stored | null,
+  label: string,
+): Effect.Effect<Stored, NotFound> =>
+  stored !== null && completionMatchesReservation(payload, stored)
+    ? Effect.succeed(stored)
+    : Effect.fail(new NotFound({ message: `${label} not found or expired` }));

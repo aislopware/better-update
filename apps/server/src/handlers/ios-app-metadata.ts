@@ -73,7 +73,7 @@ export const IosAppMetadataGroupLive = HttpApiBuilder.group(
           Effect.gen(function* () {
             const repo = yield* IosAppMetadataRepo;
             const existing = yield* repo.findById({ id: params.id });
-            yield* assertOrgOwnership(existing.organizationId);
+            yield* assertOrgOwnership(existing.organizationId, "iOS App Store metadata");
             yield* assertAccess("iosAppMetadata", "update", {
               kind: "project",
               projectId: existing.projectId,
@@ -105,7 +105,7 @@ export const IosAppMetadataGroupLive = HttpApiBuilder.group(
           Effect.gen(function* () {
             const repo = yield* IosAppMetadataRepo;
             const existing = yield* repo.findById({ id: params.id });
-            yield* assertOrgOwnership(existing.organizationId);
+            yield* assertOrgOwnership(existing.organizationId, "iOS App Store metadata");
             yield* assertAccess("iosAppMetadata", "delete", {
               kind: "project",
               projectId: existing.projectId,

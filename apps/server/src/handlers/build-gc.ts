@@ -1,6 +1,7 @@
 import { Effect } from "effect";
 import { sum } from "es-toolkit";
 
+import { deleteOrLog } from "../application/update-storage";
 import { BuildRuntime } from "../cloudflare/build-runtime";
 import { provideCloudflareEnv } from "../cloudflare/context";
 import { GC_BATCH_SIZE, computeCutoff, parseRetentionDays } from "../domain/gc-utils";
@@ -38,9 +39,10 @@ const processProfileRetention = (
       return totalDeleted;
     }
 
+    // Rows first: a build that is released while this runs must keep its archive.
     const runtime = yield* BuildRuntime;
-    yield* runtime.deleteObjects({ keys: batch.flatMap((row) => row.r2Keys) });
-    yield* repo.deleteArtifactMetadataBatch({ buildIds: batch.map((row) => row.id) });
+    const keys = yield* repo.claimArtifacts({ buildIds: batch });
+    yield* deleteOrLog(keys, runtime.deleteObjects({ keys }));
 
     return yield* processProfileRetention(profile, cutoff, totalDeleted + batch.length);
   });

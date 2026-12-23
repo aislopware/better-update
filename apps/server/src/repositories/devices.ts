@@ -1,12 +1,28 @@
 import { compact } from "@better-update/type-guards";
 import { Context, Effect, Layer } from "effect";
+import { chunk } from "es-toolkit";
 import { sql } from "kysely";
 
-import type { Expression, ExpressionBuilder, NotNull, Selectable, SqlBool } from "kysely";
+import type {
+  Expression,
+  ExpressionBuilder,
+  Insertable,
+  NotNull,
+  Selectable,
+  SqlBool,
+} from "kysely";
 
-import { kyselyDb } from "../cloudflare/db";
+import { d1Session } from "../cloudflare/context";
+import { D1_IN_PARAM_CHUNK, d1Batch, kyselyDb } from "../cloudflare/db";
 import { NotFound } from "../errors";
-import { d1RunWithUniqueCheck } from "./d1-helpers";
+import {
+  bindForBatch,
+  containsText,
+  d1RunWithUniqueCheck,
+  d1WithUniqueCheck,
+  isOneOf,
+  trigramPhrase,
+} from "./d1-helpers";
 
 import type { DB } from "../db/schema";
 import type { Conflict } from "../errors";
@@ -18,20 +34,15 @@ export type DeviceSortOrder = "asc" | "desc";
 
 // ── Port ──────────────────────────────────────────────────────────
 
+/** A local device to put on a team under the id Apple knows it by. */
+export interface DeviceLink {
+  readonly id: string;
+  readonly appleTeamId: string;
+  readonly appleDevicePortalId: string;
+}
+
 export interface DeviceRepository {
-  readonly insert: (params: {
-    readonly id: string;
-    readonly organizationId: string;
-    readonly appleTeamId: string | null;
-    readonly identifier: string;
-    readonly name: string;
-    readonly model: string | null;
-    readonly deviceClass: DeviceClass;
-    readonly enabled: boolean;
-    readonly appleDevicePortalId: string | null;
-    readonly createdAt: string;
-    readonly updatedAt: string;
-  }) => Effect.Effect<void, Conflict>;
+  readonly insert: (device: DeviceModel) => Effect.Effect<void, Conflict>;
 
   readonly findByOrg: (params: {
     readonly organizationId: string;
@@ -50,6 +61,7 @@ export interface DeviceRepository {
     readonly query?: string | undefined;
     /** Apple-portal sync state: true = has a portal id, false = not registered yet. */
     readonly synced?: boolean | undefined;
+    readonly enabled?: boolean | undefined;
   }) => Effect.Effect<{ readonly items: readonly DeviceModel[]; readonly total: number }>;
 
   readonly findAllByOrg: (params: {
@@ -59,12 +71,10 @@ export interface DeviceRepository {
 
   readonly findById: (params: { readonly id: string }) => Effect.Effect<DeviceModel, NotFound>;
 
-  readonly findByIdentifier: (params: {
-    readonly organizationId: string;
-    readonly appleTeamId: string | null;
-    readonly identifier: string;
-  }) => Effect.Effect<DeviceModel, NotFound>;
-
+  /**
+   * Moving a device to another team clears its portal id: that id belongs to
+   * the account of the team it leaves.
+   */
   readonly update: (params: {
     readonly id: string;
     readonly name?: string | undefined;
@@ -73,11 +83,16 @@ export interface DeviceRepository {
     readonly updatedAt: string;
   }) => Effect.Effect<void, Conflict>;
 
-  readonly setApplePortalId: (params: {
-    readonly id: string;
-    readonly appleDevicePortalId: string;
+  /**
+   * Write the outcome of one Apple portal sync. `created` counts the rows this
+   * call added: a device registered since the plan was made is left alone.
+   * Atomic per chunk only, but running the sync again completes the rest.
+   */
+  readonly applySync: (params: {
+    readonly inserts: readonly DeviceModel[];
+    readonly links: readonly DeviceLink[];
     readonly updatedAt: string;
-  }) => Effect.Effect<void>;
+  }) => Effect.Effect<{ readonly created: number }, Conflict>;
 
   readonly delete: (params: { readonly id: string }) => Effect.Effect<void>;
 }
@@ -108,15 +123,11 @@ const deviceColumns = [
   "devices.updated_at",
 ] as const;
 
-// FTS5 trigram tokenizer requires 3+ char queries. Wrap in phrase quotes so
-// Special chars (-, ", *, etc.) are treated as literal text rather than FTS
-// Operators. Doubling embedded quotes is the standard FTS5 escape.
-const escapeFtsPhrase = (value: string): string => `"${value.replaceAll('"', '""')}"`;
-
-// Search predicate: FTS5 MATCH (via a correlated EXISTS over `devices_fts`) for
-// 3+ char queries, falling back to a LIKE substring scan on name/identifier for
-// shorter queries the trigram index can't tokenize. `null` when there is
-// nothing to filter on.
+// Search predicate: FTS5 MATCH over `devices_fts` for 3+ char queries, a plain
+// substring scan on name/identifier for shorter ones the trigram index can't
+// tokenize. `null` when there is nothing to filter on. The MATCH subquery must
+// stay uncorrelated: `device_id` is UNINDEXED in the FTS table, so correlating
+// on it would walk every match of the instance again for each device row.
 const searchExpression = (
   eb: ExpressionBuilder<DB, "devices">,
   query: string | undefined,
@@ -124,20 +135,20 @@ const searchExpression = (
   if (query === undefined || query.length === 0) {
     return null;
   }
-  if (query.length >= 3) {
-    return eb.exists(
+  const phrase = trigramPhrase(query);
+  if (phrase !== null) {
+    return eb(
+      "devices.id",
+      "in",
       eb
         .selectFrom("devices_fts")
-        .select(sql`1`.as("present"))
-        .whereRef("devices_fts.device_id", "=", "devices.id")
-        .where(sql<SqlBool>`"devices_fts" MATCH ${escapeFtsPhrase(query)}`),
+        .select("devices_fts.device_id")
+        .where(sql<SqlBool>`"devices_fts" MATCH ${phrase}`),
     );
   }
-  // Trigram FTS can't index 1-2 char tokens; LIKE keeps short queries usable.
-  const pattern = `%${query.toLowerCase()}%`;
   return eb.or([
-    eb(eb.fn<string>("lower", ["devices.name"]), "like", pattern),
-    eb(eb.fn<string>("lower", ["devices.identifier"]), "like", pattern),
+    containsText(eb.ref("devices.name"), query),
+    containsText(eb.ref("devices.identifier"), query),
   ]);
 };
 
@@ -151,9 +162,9 @@ const teamScopeExpression = (
     return null;
   }
   if (appleTeamIdIn.length === 0) {
-    return sql<SqlBool>`0`;
+    return eb.lit(0);
   }
-  return eb("devices.apple_team_id", "in", [...appleTeamIdIn]);
+  return isOneOf(eb.ref("devices.apple_team_id"), appleTeamIdIn);
 };
 
 // "Synced" = registered on the Apple Developer Portal (portal id set), the
@@ -181,6 +192,7 @@ const deviceFilter =
     readonly appleTeamIdIn: readonly string[] | undefined;
     readonly query: string | undefined;
     readonly synced: boolean | undefined;
+    readonly enabled: boolean | undefined;
   }) =>
   (eb: ExpressionBuilder<DB, "devices">): Expression<SqlBool> => {
     const conditions = [
@@ -190,22 +202,23 @@ const deviceFilter =
         : eb("devices.device_class", "in", [...filters.deviceClass]),
       filters.appleTeamId === undefined || filters.appleTeamId.length === 0
         ? null
-        : eb("devices.apple_team_id", "in", [...filters.appleTeamId]),
+        : isOneOf(eb.ref("devices.apple_team_id"), filters.appleTeamId),
       teamScopeExpression(eb, filters.appleTeamIdIn),
       searchExpression(eb, filters.query),
       syncStateExpression(eb, filters.synced),
+      filters.enabled === undefined ? null : eb("devices.enabled", "=", Number(filters.enabled)),
     ].filter((condition): condition is Expression<SqlBool> => condition !== null);
     return eb.and(conditions);
   };
 
-// Sort whitelist → ORDER BY expression. `name` collates case-insensitively. The
-// trailing `devices.id` tie-break that keeps pagination stable is applied at the
-// call site.
+// Sort whitelist → ORDER BY reference. The call site collates `name`
+// case-insensitively and adds the trailing `devices.id` tie-break that keeps
+// pagination stable.
 const sortColumns = {
-  name: sql`"devices"."name" collate nocase`,
-  createdAt: sql`"devices"."created_at"`,
-  deviceClass: sql`"devices"."device_class"`,
-} satisfies Record<DeviceSortKey, unknown>;
+  name: "devices.name",
+  createdAt: "devices.created_at",
+  deviceClass: "devices.device_class",
+} as const satisfies Record<DeviceSortKey, string>;
 
 const toDevice = (row: DeviceRow): DeviceModel => ({
   id: row.id,
@@ -221,28 +234,28 @@ const toDevice = (row: DeviceRow): DeviceModel => ({
   updatedAt: row.updated_at,
 });
 
+const toDeviceRow = (device: DeviceModel): Insertable<DB["devices"]> => ({
+  id: device.id,
+  organization_id: device.organizationId,
+  apple_team_id: device.appleTeamId,
+  identifier: device.identifier,
+  name: device.name,
+  model: device.model,
+  device_class: device.deviceClass,
+  enabled: device.enabled ? 1 : 0,
+  apple_device_portal_id: device.appleDevicePortalId,
+  created_at: device.createdAt,
+  updated_at: device.updatedAt,
+});
+
+const TEAM_CONFLICT = "A device with this identifier is already registered in the target team";
+
 export const DeviceRepoLive = Layer.succeed(DeviceRepo, {
   insert: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
       yield* d1RunWithUniqueCheck(
-        async () =>
-          db
-            .insertInto("devices")
-            .values({
-              id: params.id,
-              organization_id: params.organizationId,
-              apple_team_id: params.appleTeamId,
-              identifier: params.identifier,
-              name: params.name,
-              model: params.model,
-              device_class: params.deviceClass,
-              enabled: params.enabled ? 1 : 0,
-              apple_device_portal_id: params.appleDevicePortalId,
-              created_at: params.createdAt,
-              updated_at: params.updatedAt,
-            })
-            .execute(),
+        async () => db.insertInto("devices").values(toDeviceRow(params)).execute(),
         `A device with identifier "${params.identifier}" is already registered`,
       );
     }),
@@ -257,31 +270,29 @@ export const DeviceRepoLive = Layer.succeed(DeviceRepo, {
         appleTeamIdIn: params.appleTeamIdIn,
         query: params.query,
         synced: params.synced,
+        enabled: params.enabled,
       });
 
-      const countRow = yield* Effect.promise(async () =>
+      const [[countRow], rows] = yield* d1Batch([
         db
           .selectFrom("devices")
           .where(where)
-          .select((eb) => eb.fn.countAll<number>().as("count"))
-          .executeTakeFirstOrThrow(),
-      );
-      const total = countRow.count;
-
-      const rows = yield* Effect.promise(async () =>
+          .select((eb) => eb.fn.countAll<number>().as("count")),
         db
           .selectFrom("devices")
           .where(where)
           .select(deviceColumns)
           .$narrowType<{ id: NotNull }>()
-          .orderBy(sortColumns[params.sort], params.order)
+          .orderBy(sortColumns[params.sort], (ob) => {
+            const item = params.sort === "name" ? ob.collate("nocase") : ob;
+            return params.order === "asc" ? item.asc() : item.desc();
+          })
           .orderBy("devices.id", params.order)
           .limit(params.limit)
-          .offset(params.offset)
-          .execute(),
-      );
+          .offset(params.offset),
+      ]);
 
-      return { items: rows.map(toDevice), total };
+      return { items: rows.map(toDevice), total: countRow?.count ?? 0 };
     }),
 
   findAllByOrg: (params) =>
@@ -300,6 +311,7 @@ export const DeviceRepoLive = Layer.succeed(DeviceRepo, {
               appleTeamIdIn: undefined,
               query: undefined,
               synced: undefined,
+              enabled: undefined,
             }),
           )
           .orderBy("devices.created_at", "desc")
@@ -325,27 +337,6 @@ export const DeviceRepoLive = Layer.succeed(DeviceRepo, {
       return toDevice(row);
     }),
 
-  findByIdentifier: (params) =>
-    Effect.gen(function* () {
-      const db = yield* kyselyDb;
-      const row = yield* Effect.promise(async () =>
-        db
-          .selectFrom("devices")
-          .select(deviceColumns)
-          .$narrowType<{ id: NotNull }>()
-          .where("devices.organization_id", "=", params.organizationId)
-          .where(
-            sql<SqlBool>`coalesce("devices"."apple_team_id", '') = coalesce(${params.appleTeamId}, '')`,
-          )
-          .where("devices.identifier", "=", params.identifier)
-          .executeTakeFirst(),
-      );
-      if (!row) {
-        return yield* new NotFound({ message: "Device not found" });
-      }
-      return toDevice(row);
-    }),
-
   update: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
@@ -353,25 +344,49 @@ export const DeviceRepoLive = Layer.succeed(DeviceRepo, {
         name: params.name,
         enabled: typeof params.enabled === "boolean" ? Number(params.enabled) : undefined,
         apple_team_id: params.appleTeamId,
+        apple_device_portal_id:
+          params.appleTeamId === undefined
+            ? undefined
+            : sql<
+                string | null
+              >`CASE WHEN "apple_team_id" IS ${params.appleTeamId} THEN "apple_device_portal_id" END`,
         updated_at: params.updatedAt,
       });
 
       yield* d1RunWithUniqueCheck(
         async () => db.updateTable("devices").set(patch).where("id", "=", params.id).execute(),
-        `A device with this identifier is already registered in the target team`,
+        TEAM_CONFLICT,
       );
     }),
 
-  setApplePortalId: (params) =>
+  applySync: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
-      yield* Effect.promise(async () =>
-        db
-          .updateTable("devices")
-          .set({ apple_device_portal_id: params.appleDevicePortalId, updated_at: params.updatedAt })
-          .where("id", "=", params.id)
-          .execute(),
+      const session = yield* d1Session;
+      const queries = [
+        ...params.inserts.map((device) =>
+          db
+            .insertInto("devices")
+            .values(toDeviceRow(device))
+            .onConflict((oc) => oc.doNothing())
+            .returning("id"),
+        ),
+        ...params.links.map((link) =>
+          db
+            .updateTable("devices")
+            .set({
+              apple_team_id: link.appleTeamId,
+              apple_device_portal_id: link.appleDevicePortalId,
+              updated_at: params.updatedAt,
+            })
+            .where("id", "=", link.id),
+        ),
+      ];
+      const results = yield* Effect.forEach(chunk(queries, D1_IN_PARAM_CHUNK), (batch) =>
+        d1WithUniqueCheck(async () => session.batch(bindForBatch(session, batch)), TEAM_CONFLICT),
       );
+      // Only the inserts return rows.
+      return { created: results.flat().flatMap((result) => result.results).length };
     }),
 
   delete: (params) =>

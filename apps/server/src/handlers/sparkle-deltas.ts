@@ -6,6 +6,7 @@
  */
 import { toDbNull } from "@better-update/type-guards";
 import { Effect, Schema } from "effect";
+import { compact, uniq } from "es-toolkit";
 
 import type {
   CompleteSparkleDeltaBody,
@@ -18,12 +19,13 @@ import { assertProjectOwnership } from "../auth/ownership";
 import { assertAccess } from "../auth/policy";
 import { BuildRuntime } from "../cloudflare/build-runtime";
 import { createDirectUploadHeaders } from "../cloudflare/signed-url";
-import { BadRequest, NotFound } from "../errors";
+import { BadRequest } from "../errors";
 import { toApiSparkleDelta } from "../http/to-api";
 import { toApiBadRequestReadEffect, toApiWriteEffect } from "../http/to-api-effect";
 import { BuildRepo } from "../repositories";
 import { DesktopBuildDeltaRepo } from "../repositories/desktop-build-deltas";
 import {
+  completedUpload,
   completionMatchesReservation,
   KV_RESERVATION_TTL,
   parseReservation,
@@ -48,6 +50,8 @@ const DeltaReservationSchema = Schema.Struct({
   edSignature: Schema.String,
   sparkleExecutableSize: Schema.NullOr(Schema.Number),
   sparkleLocales: Schema.NullOr(Schema.String),
+  // Absent on a reservation made before this field existed.
+  replacedR2Key: Schema.optional(Schema.NullOr(Schema.String)),
 });
 
 /**
@@ -57,7 +61,7 @@ const DeltaReservationSchema = Schema.Struct({
 const requireDeltaBuild = (buildId: string, action: "read" | "create") =>
   Effect.gen(function* () {
     const build = yield* (yield* BuildRepo).findById({ id: buildId });
-    yield* assertProjectOwnership(build.projectId);
+    yield* assertProjectOwnership(build.projectId, "Build");
     yield* assertAccess("build", action, { kind: "build", projectId: build.projectId, buildId });
     const { artifact } = build;
     if (
@@ -109,6 +113,11 @@ export const handleReserveSparkleDelta = ({
         contentType: DELTA_CONTENT_TYPE,
         checksumSha256Base64,
       });
+      // Named before anything replaces it: a completion that lost its answer and
+      // is sent again finds its own delta stored already.
+      const replaced = yield* DesktopBuildDeltaRepo.use((repo) =>
+        repo.findByVersion({ buildId: params.id, deltaFrom: payload.deltaFrom }),
+      );
       yield* runtime.putReservation({
         id: deltaReservationId(params.id, payload.deltaFrom),
         value: JSON.stringify({
@@ -119,6 +128,7 @@ export const handleReserveSparkleDelta = ({
           edSignature: payload.edSignature,
           sparkleExecutableSize: toDbNull(payload.sparkleExecutableSize),
           sparkleLocales: toDbNull(payload.sparkleLocales),
+          replacedR2Key: toDbNull(replaced?.r2Key),
         }),
         ttlSeconds: KV_RESERVATION_TTL,
       });
@@ -144,10 +154,15 @@ export const handleCompleteSparkleDelta = ({
     Effect.gen(function* () {
       const build = yield* requireDeltaBuild(params.id, "create");
       const runtime = yield* BuildRuntime;
+      const repo = yield* DesktopBuildDeltaRepo;
+      const version = { buildId: params.id, deltaFrom: payload.deltaFrom };
       const reservationId = deltaReservationId(params.id, payload.deltaFrom);
       const reservationJson = yield* runtime.getReservation({ id: reservationId });
       if (!reservationJson) {
-        return yield* new NotFound({ message: "Sparkle delta reservation not found or expired" });
+        const stored = yield* repo.findByVersion(version);
+        return toApiSparkleDelta(
+          yield* completedUpload(payload, stored, "Sparkle delta reservation"),
+        );
       }
       const reservation = yield* parseReservation(
         reservationJson,
@@ -161,10 +176,10 @@ export const handleCompleteSparkleDelta = ({
       }
       // R2 enforces the reserved x-amz-checksum-sha256 on the presigned PUT, so
       // a successful upload already proves the stored bytes.
-      const { delta, replacedR2Key } = yield* (yield* DesktopBuildDeltaRepo).upsert({
+      const previous = yield* repo.findByVersion(version);
+      const delta = yield* repo.upsert({
+        ...version,
         id: reservation.id,
-        buildId: params.id,
-        deltaFrom: payload.deltaFrom,
         r2Key: reservation.r2Key,
         byteSize: reservation.byteSize,
         sha256: reservation.sha256,
@@ -173,10 +188,10 @@ export const handleCompleteSparkleDelta = ({
         sparkleLocales: reservation.sparkleLocales,
         now: new Date().toISOString(),
       });
-      yield* runtime.deleteReservation({ id: reservationId });
-      if (replacedR2Key !== null) {
-        yield* runtime.deleteObjects({ keys: [replacedR2Key] });
-      }
+      const replacedKeys = compact([reservation.replacedR2Key, previous?.r2Key]).filter(
+        (key) => key !== reservation.r2Key,
+      );
+      yield* runtime.deleteObjects({ keys: uniq(replacedKeys) });
       yield* logAudit({
         action: "build.sparkle_delta.upload",
         resourceType: "build",
@@ -184,6 +199,8 @@ export const handleCompleteSparkleDelta = ({
         projectId: build.projectId,
         metadata: { deltaFrom: payload.deltaFrom, byteSize: reservation.byteSize },
       });
+      // Last: without the reservation a repeated completion skips the steps above.
+      yield* runtime.deleteReservation({ id: reservationId });
       return toApiSparkleDelta(delta);
     }),
   );

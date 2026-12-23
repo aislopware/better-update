@@ -74,7 +74,9 @@ export const toApiSubmission = (model: SubmissionModel): Submission => {
     profileName: model.profileName,
     archiveSource: model.archiveSource,
     buildId: model.buildId,
-    archiveUrl: model.archiveUrl,
+    // Rows of a stored build can still hold the expired install link they were
+    // recorded with.
+    archiveUrl: model.archiveSource === "build" ? null : model.archiveUrl,
     iosConfig,
     androidConfig,
     metadataComplete: model.metadataComplete,

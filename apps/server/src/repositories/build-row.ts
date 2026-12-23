@@ -1,5 +1,3 @@
-import { Effect } from "effect";
-
 import type { Kysely } from "kysely";
 
 import { artifactBlockmapKey } from "../domain/desktop-feed-files";
@@ -124,44 +122,46 @@ export const toBuildWithArtifact = (row: BuildWithArtifactRow): BuildWithArtifac
 });
 
 /**
- * Every builds-bucket object each build owns: its artifact, the universal APK
- * next to it, the electron-updater blockmap a `.zip` / `.exe` release stores
- * beside the artifact (deleting a key that was never written is a no-op), and
- * its Sparkle deltas — read before a delete cascades their rows away.
+ * The builds-bucket keys behind rows of builds: every artifact, install artifact
+ * and Sparkle delta, and the electron-updater blockmap a `.zip` / `.exe` release
+ * stores beside its artifact (deleting a key that was never written is a no-op).
  */
-export const ownedKeysOf = (
+export const buildObjectKeys = (
+  artifacts: readonly { readonly r2_key: string; readonly format: string }[],
+  attachments: readonly { readonly r2_key: string }[],
+): readonly string[] => [
+  ...artifacts.map((row) => row.r2_key),
+  ...artifacts
+    .filter((row) => row.format === "zip" || row.format === "exe")
+    .map((row) => artifactBlockmapKey(row.r2_key)),
+  ...attachments.map((row) => row.r2_key),
+];
+
+/** Longer than a reservation lives, and with it any completion that may be repeated. */
+const DELETED_BUILD_LOOKBACK_MS = 6 * 60 * 60 * 1000;
+
+/** Drop a build just inserted when its delete, stored as an audit entry, came first. */
+export const undoDeletedBuild = (
   db: Kysely<DB>,
-  rows: readonly {
-    readonly id: string;
-    readonly r2_key: string;
-    readonly format: string;
-    readonly install_r2_key: string | null;
-  }[],
+  build: { readonly id: string; readonly projectId: string },
 ) =>
-  Effect.promise(async () =>
-    rows.length === 0
-      ? []
-      : db
-          .selectFrom("desktop_build_deltas")
-          .select(["build_id", "r2_key"])
+  db
+    .deleteFrom("builds")
+    .where("id", "=", build.id)
+    .where((eb) =>
+      eb.exists(
+        eb
+          .selectFrom("audit_logs as a")
+          .innerJoin("projects as p", "p.organization_id", "a.organization_id")
+          .select("a.id")
+          .where("p.id", "=", build.projectId)
+          .where("a.resource_type", "=", "build")
           .where(
-            "build_id",
-            "in",
-            rows.map((row) => row.id),
+            "a.created_at",
+            ">",
+            new Date(Date.now() - DELETED_BUILD_LOOKBACK_MS).toISOString(),
           )
-          .execute(),
-  ).pipe(
-    Effect.map((deltas) =>
-      rows.map((row) => ({
-        id: row.id,
-        r2Keys: [
-          row.r2_key,
-          ...(row.format === "zip" || row.format === "exe"
-            ? [artifactBlockmapKey(row.r2_key)]
-            : []),
-          ...(row.install_r2_key ? [row.install_r2_key] : []),
-          ...deltas.filter((delta) => delta.build_id === row.id).map((delta) => delta.r2_key),
-        ],
-      })),
-    ),
-  );
+          .where("a.action", "=", "build.delete")
+          .where("a.resource_id", "=", build.id),
+      ),
+    );

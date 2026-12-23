@@ -5,7 +5,7 @@ import { toDbNull } from "../lib/nullable";
 import { toChecksumSha256Base64 } from "../lib/r2-helpers";
 import { cloudflareEnv } from "./context";
 import { r2Checksums, r2ListCursor } from "./r2-accessors";
-import { r2Operation } from "./r2-live";
+import { r2DeleteKeys, r2Operation } from "./r2-live";
 import { generateDownloadUrl, generateUploadUrl } from "./signed-url";
 
 import type { ByteRange, ObjectRead } from "../lib/http-range";
@@ -44,7 +44,6 @@ export interface BuildRuntimeService {
   readonly getReservation: (params: { readonly id: string }) => Effect.Effect<string | null>;
   readonly deleteReservation: (params: { readonly id: string }) => Effect.Effect<void>;
   readonly getObject: (params: { readonly key: string }) => Effect.Effect<StoredBuildBlob | null>;
-  readonly getObjectBytes: (params: { readonly key: string }) => Effect.Effect<Uint8Array | null>;
   /** One byte range of an object (`body` holds just those bytes). */
   readonly getObjectRange: (params: {
     readonly key: string;
@@ -147,16 +146,6 @@ export const BuildRuntimeLive = Layer.succeed(BuildRuntime, {
       return object ? toStoredBuildBlob(object) : null;
     }),
 
-  getObjectBytes: (params) =>
-    Effect.gen(function* () {
-      const env = yield* cloudflareEnv;
-      const object = yield* r2Operation(async () => env.BUILD_BUCKET.get(params.key));
-      if (!object) {
-        return null;
-      }
-      return yield* r2Operation(async () => new Uint8Array(await object.arrayBuffer()));
-    }),
-
   getObjectRange: (params) =>
     Effect.gen(function* () {
       const env = yield* cloudflareEnv;
@@ -210,12 +199,8 @@ export const BuildRuntimeLive = Layer.succeed(BuildRuntime, {
 
   deleteObjects: (params) =>
     Effect.gen(function* () {
-      if (params.keys.length === 0) {
-        return;
-      }
-
       const env = yield* cloudflareEnv;
-      yield* r2Operation(async () => env.BUILD_BUCKET.delete([...params.keys]));
+      yield* r2DeleteKeys(env.BUILD_BUCKET, params.keys);
     }),
 
   listObjects: (params) =>

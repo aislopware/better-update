@@ -187,7 +187,7 @@ const serveBlockmap = (
       entry !== null && SIDECAR_BLOCKMAP_FORMATS.has(entry.artifactFormat)
         ? yield* blockmapRelease(entry, fileName)
         : undefined;
-    if (release === undefined || !release.blockmap) {
+    if (!release?.blockmap) {
       return notFound();
     }
     const blob = yield* (yield* BuildRuntime).getObject({
@@ -198,7 +198,8 @@ const serveBlockmap = (
     }
     return blob?.body
       ? new Response(blob.body.pipeThrough(new CompressionStream("gzip")), {
-          headers: { "content-type": OCTET_STREAM, "cache-control": "public, max-age=300" },
+          // `private`: a hit in Workers Cache would skip the count above.
+          headers: { "content-type": OCTET_STREAM, "cache-control": "private, max-age=300" },
         })
       : notFound();
   });

@@ -110,6 +110,12 @@ const tauriPlatform = (item: TauriInstallable, downloadUrl: DownloadUrl) => ({
   signature: item.signature,
 });
 
+/** A feed's JSON and the release whose version it offers. */
+export interface TauriFeed {
+  readonly body: string;
+  readonly entry: DesktopFeedEntry;
+}
+
 const preferenceRank = (item: TauriInstallable): number =>
   INSTALLER_PREFERENCE[item.entry.platform].indexOf(item.installer);
 
@@ -122,7 +128,7 @@ const preferenceRank = (item: TauriInstallable): number =>
 export const renderTauriStatic = (
   entries: readonly DesktopFeedEntry[],
   downloadUrl: DownloadUrl,
-): string | undefined => {
+): TauriFeed | undefined => {
   const installable = tauriInstallable(entries);
   const [newest] = installable;
   if (newest === undefined) {
@@ -146,7 +152,7 @@ export const renderTauriStatic = (
       .filter(([key], index) => keyed.findIndex(([other]) => other === key) === index)
       .map(([key, item]) => [key, tauriPlatform(item, downloadUrl)]),
   );
-  return JSON.stringify({ ...tauriCommon(newest), platforms });
+  return { body: JSON.stringify({ ...tauriCommon(newest), platforms }), entry: newest.entry };
 };
 
 /**
@@ -159,7 +165,7 @@ export const renderTauriDynamic = (
   entries: readonly DesktopFeedEntry[],
   request: { readonly arch: TauriArch; readonly bundleType?: string | undefined },
   downloadUrl: DownloadUrl,
-): string | undefined => {
+): TauriFeed | undefined => {
   const forArch = tauriInstallable(entries).filter((item) =>
     tauriArches(item.entry).includes(request.arch),
   );
@@ -178,5 +184,8 @@ export const renderTauriDynamic = (
   const [item = newest] = candidates
     .filter((candidate) => candidate.version === newest.version)
     .toSorted((left, right) => preferenceRank(left) - preferenceRank(right));
-  return JSON.stringify({ ...tauriCommon(item), ...tauriPlatform(item, downloadUrl) });
+  return {
+    body: JSON.stringify({ ...tauriCommon(item), ...tauriPlatform(item, downloadUrl) }),
+    entry: item.entry,
+  };
 };

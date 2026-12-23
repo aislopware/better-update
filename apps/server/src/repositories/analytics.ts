@@ -1,6 +1,13 @@
 import { Context, Effect, Layer } from "effect";
 
 import { AnalyticsEngine } from "../cloudflare/analytics-engine";
+import {
+  isQuotable,
+  isUuid,
+  periodToDays,
+  sanitizeUuid,
+  toIsoUtc,
+} from "../domain/analytics-query";
 import { DataIntegrityError } from "../lib/require-value";
 
 import type {
@@ -19,24 +26,6 @@ import type {
 import type { AnalyticsPeriod } from "../models";
 
 type ResponseTypeBreakdown = ChannelAnalyticsModel["responseTypeDistribution"];
-
-const PERIOD_TO_DAYS: Record<AnalyticsPeriod, string> = {
-  "1d": "1",
-  "7d": "7",
-  "30d": "30",
-  "90d": "90",
-};
-
-const periodToDays = (period: AnalyticsPeriod | undefined): string =>
-  PERIOD_TO_DAYS[period ?? "7d"];
-
-const UUID_RE = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/iu;
-const CHANNEL_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/u;
-
-const sanitizeUuid = (value: string): string => (UUID_RE.test(value) ? value : "");
-
-const sanitizeChannelName = (value: string): string =>
-  CHANNEL_NAME_RE.test(value) ? value.replaceAll("'", "''") : "";
 
 const toNumber = (value: string | undefined): number => Number(value ?? 0);
 
@@ -66,12 +55,17 @@ const UNAVAILABLE_ADOPTION: UpdateAdoptionResultModel = { updates: [], unavailab
 
 const UNAVAILABLE_PLATFORMS: PlatformAnalyticsResultModel = { platforms: [], unavailable: true };
 
-const unavailableUpdate = (updateId: string): UpdateAnalyticsModel => ({
+const emptyUpdate = (updateId: string): UpdateAnalyticsModel => ({
   updateId,
   totalRequests: 0,
   uniqueDevices: 0,
   byResponseType: emptyBreakdown(),
   timeSeries: [],
+  unavailable: false,
+});
+
+const unavailableUpdate = (updateId: string): UpdateAnalyticsModel => ({
+  ...emptyUpdate(updateId),
   unavailable: true,
 });
 
@@ -298,8 +292,8 @@ export const AnalyticsRepoLive = Layer.effect(
               return {
                 updateId,
                 devices: toNumber(row["unique_devices"]),
-                firstSeen,
-                lastSeen,
+                firstSeen: toIsoUtc(firstSeen),
+                lastSeen: toIsoUtc(lastSeen),
               };
             }),
           );
@@ -308,9 +302,14 @@ export const AnalyticsRepoLive = Layer.effect(
 
       getUpdateMetrics: (params) =>
         Effect.gen(function* () {
+          // Checks answered "no update" are recorded with an empty update id, so
+          // a malformed id must not be queried as one: no update has it.
+          if (!isUuid(params.updateId)) {
+            return emptyUpdate(params.updateId);
+          }
           const datasets = yield* analytics.datasets;
           const projectId = sanitizeUuid(params.projectId);
-          const updateId = sanitizeUuid(params.updateId);
+          const { updateId } = params;
           const days = periodToDays(params.period);
 
           const [summaryRows, timeSeriesRows, deviceRows] = yield* Effect.all(
@@ -352,7 +351,7 @@ export const AnalyticsRepoLive = Layer.effect(
                 "analytics.getUpdateMetrics",
                 "hour",
               );
-              return { timestamp, requests: toNumber(row["requests"]) };
+              return { timestamp: toIsoUtc(timestamp), requests: toNumber(row["requests"]) };
             }),
           );
           return {
@@ -367,9 +366,13 @@ export const AnalyticsRepoLive = Layer.effect(
 
       getChannelMetrics: (params) =>
         Effect.gen(function* () {
+          // Zeros would claim the channel is idle when it was never looked up.
+          if (!isQuotable(params.channel)) {
+            return unavailableChannel(params.channel);
+          }
           const datasets = yield* analytics.datasets;
           const projectId = sanitizeUuid(params.projectId);
-          const channel = sanitizeChannelName(params.channel);
+          const { channel } = params;
           const days = periodToDays(params.period);
 
           const [distributionRows, totalRows] = yield* Effect.all(
