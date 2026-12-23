@@ -165,7 +165,9 @@ hours. The new CLI refuses `update promote` with `--private-key-path` and `updat
    can restore the database to it (`bunx cf d1 time-travel restore <database-id> --timestamp <ISO time>`).
    If you ever restore, switch off the server Worker's cron triggers until you are sure: the daily cleanup
    trusts the database it sees and deletes assets that only later updates used.
-3. Migrate and deploy both apps, as in [step 4](#4-migrate-and-deploy).
+3. Migrate and deploy both apps, as in [step 4](#4-migrate-and-deploy). In GitLab CI, the `release` job does
+   this: its tags start the migration and both deploys at once, so finish the checks before you run it. The
+   CLI's `publish-cli` job waits for a click. Give it once both deploys have passed.
 4. Do the work under [After the upgrade](#after-the-upgrade).
 
 Run each SQL statement below in the D1 console of the dashboard, or save it in a file and run:

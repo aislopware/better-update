@@ -508,7 +508,7 @@ release:
         rm -f "$notes_file"
       done
       if [ -n "$failed" ]; then
-        echo "These steps failed:$failed. Finish them by hand (push one tag at a time), then retry a publish-cli job that failed meanwhile." >&2
+        echo "These steps failed:$failed. Finish them by hand (push one tag at a time), then start publish-cli, or retry it if it failed meanwhile." >&2
         exit 1
       fi
 
@@ -563,7 +563,7 @@ deploy-web:
 #
 # Flow: build the bsdiff native addon per target (it is embedded in the binary)
 # → compile the CLI per target (macOS on the Mac runner, the Linux + Windows
-# targets cross-compiled on Linux) → publish-cli uploads the binaries + SHA256SUMS.
+# targets cross-compiled on Linux) → publish-cli (manual) uploads the binaries + SHA256SUMS.
 # ---------------------------------------------------------------------------
 
 # Apple arm64 on the macOS Tart runner: native bsdiff addon, then the darwin
@@ -618,7 +618,7 @@ build-cli-apple:
   artifacts:
     paths:
       - apps/cli/dist/better-update-*
-    expire_in: 1 day
+    expire_in: 1 week # publish-cli waits for a click
 
 # Linux + Windows bsdiff targets: gnu via napi-cross (portable glibc baseline),
 # musl via cargo-zigbuild (`-x`), Windows via cargo-xwin (`-x` on an msvc
@@ -692,7 +692,7 @@ build-cli-linux:
   artifacts:
     paths:
       - apps/cli/dist/better-update-*
-    expire_in: 1 day
+    expire_in: 1 week # publish-cli waits for a click
 
 # Upload the binaries + SHA256SUMS: to GitHub Releases (what `install.sh` and
 # the CLI's update notice read — needs GITHUB_RELEASE_TOKEN, and the tag must
@@ -704,12 +704,17 @@ build-cli-linux:
 # The GitHub release stays a draft until it has every file, because the
 # installers follow /releases/latest the moment it is published. Each step skips
 # or replaces what an earlier attempt left, so the job can be retried.
+#
+# Manual: the `release` job pushes the server and CLI tags together, and a new CLI
+# may need the new server. Start it once `deploy-server` and `deploy-web` of the
+# same release have passed.
 publish-cli:
   extends: .base-bun
   stage: publish
   interruptible: false
   rules:
     - if: $CI_COMMIT_TAG =~ /^@better-update\/cli@/
+      when: manual
   needs:
     - job: build-cli-apple
       artifacts: true
