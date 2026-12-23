@@ -177,14 +177,16 @@ Returns `{ deleted: number }` indicating how many update rows were removed.
 
 ### Deletion Scope
 
-| Table           | Action                                                     |
-| --------------- | ---------------------------------------------------------- |
-| `update_assets` | DELETE WHERE `update_id` IN (updates being deleted)        |
-| `updates`       | DELETE WHERE `group_id = :groupId`                         |
-| `assets`        | **No change** -- other updates may reference these assets  |
-| R2 objects      | **No change** -- orphaned R2 cleanup is a separate process |
+| Table           | Action                                                                 |
+| --------------- | ---------------------------------------------------------------------- |
+| `update_assets` | DELETE WHERE `update_id` IN (updates being deleted)                    |
+| `updates`       | DELETE WHERE `group_id = :groupId`                                     |
+| `assets`        | DELETE the rows of this group that no other update uses                |
+| R2 objects      | The objects of those assets, and the sourcemaps of the deleted updates |
 
-Both deletes execute within a single D1 transaction to maintain referential integrity.
+The rows of `update_assets` and `updates` go in one D1 transaction to maintain referential integrity. The R2 objects are deleted after it; what could not be deleted is logged.
+
+The daily OTA cleanup deletes every other asset that no update links to and that is more than 2 days old, a bounded number per run: what a deleted branch, project or organization, an update past its retention or an unfinished publish leaves behind. Deleting a branch removes the sourcemaps of its updates at once.
 
 ### Validation
 

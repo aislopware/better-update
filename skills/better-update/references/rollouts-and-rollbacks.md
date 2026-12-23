@@ -6,7 +6,7 @@ There are **two** independent rollout systems plus a rollback command:
 | ------------------ | ----------------------------------------- | --------------------------------------------------------- |
 | `update rollout`   | One update group, % of devices            | Every risky update. Default-on safety net.                |
 | `channels rollout` | A channel, traffic split between branches | Migrating a channel from one branch to another gradually. |
-| `update rollback`  | A whole branch, back to a prior point     | Something is broken in production right now.              |
+| `update rollback`  | A runtime version, back to the app binary | Something is broken in production right now.              |
 
 ## Update rollout (per-update %)
 
@@ -29,8 +29,19 @@ better-update update revert-rollout <groupId>        # → 0% for EVERY update i
 
 Devices that haven't pulled the update never will once reverted; devices already on it stay until
 their next manifest check, then get the previous one. Percentages are **per-update**, not
-per-channel — two updates on the same channel each keep their own rollout state. The most recent
-update with non-zero rollout wins for selected devices; older updates stay served to the rest.
+per-channel. Selected devices get the newest update above 0%; the rest get the newest older update that
+is at 100%, so an older update left at 1–99% is served to nobody.
+
+The rollout of an update can only change **while it is what devices receive**:
+
+- A newer update above 0% exists: every change answers 409. Revert the newer one first, pause the
+  channel, or use `update rollback`.
+- The newer ones are all at 0%: the update before them can go to 0% or 100%, not to 1–99%.
+- The newest update can take any value, 0% at full release included.
+
+`update edit <groupId>` and `update revert-rollout <groupId>` try every platform of the group, print a line
+for each, and exit non-zero when one was refused. During an incident that is fine: a refused platform is
+one that has already moved on to a newer update.
 
 ## Channel rollout (branch-level traffic split)
 
@@ -47,7 +58,7 @@ better-update channels rollout revert <channelId>       # channel back on the ol
 
 See `channels-and-branches.md` for the bigger picture.
 
-## Rollback (whole-branch revert)
+## Rollback (to the embedded bundle)
 
 To get production off a bad update _now_, use `rollback`. It creates a special update group that
 tells `expo-updates` to revert to the **embedded bundle** (the one shipped in the native build) — no
@@ -58,18 +69,13 @@ directive; the runtime clears its cached OTA bundle and falls back to what shipp
 better-update update rollback --branch production --message "Revert e7f3 — login crash"
 ```
 
-### Roll back only updates after a point
+A rollback affects the **whole runtime version** on that branch: no earlier update of it stays served.
+To go back to the previous update instead, use `update revert`.
 
-```bash
-better-update update rollback --branch production \
-  --commit-time 2026-05-06T14:00:00.000Z --message "Revert anything after 2pm"
-```
-
-Updates published _before_ `--commit-time` remain served. **`--commit-time` must be canonical
-ISO 8601 with milliseconds and a trailing `Z`** (`2026-05-06T14:00:00.000Z`) — the value is
-normalized to this exact form before sending, because the on-device `expo-updates` client only parses
-`YYYY-MM-DDTHH:mm:ss.SSSZ`. Forms with no milliseconds or numeric timezone offsets make the device
-reject the rollback.
+`--commit-time` is not a way to keep older updates. Leave it out: the server dates the rollback just after
+the live update. A time you do set must be newer than the live update (else it is refused) and at most 24
+hours ahead. The CLI rewrites it to the only form devices parse, UTC with milliseconds
+(`2026-05-06T14:00:00.000Z`); inside a `--directive-body-file` you must write that form yourself.
 
 ### Platform-scoped
 
@@ -125,6 +131,8 @@ reverts, never the local config's.
 
 ### What `update revert` refuses, and partial reverts
 
+- Only an earlier update at **100%** counts as the one to go back to. One that was reverted to 0%, or left
+  part way, is skipped, so a pulled update never comes back.
 - If the update before is a rollback directive, the revert publishes a fresh rollback-to-embedded
   directive for that platform and runtime (directives are never republished).
 - It refuses before publishing anything when an update being reverted is mid-rollout (end the
@@ -153,7 +161,8 @@ reverts, never the local config's.
 1. Investigate root cause before re-publishing from the same branch.
 2. Publish the fix with `--rollout-percentage 10` to validate on a slice first.
 3. The audit log records every publish, rollout change, and rollback:
-   `better-update audit-logs list --resource-type update --limit 50`.
+   `better-update audit-logs list --resource-type update,channel --limit 50`. Channel rollouts, pauses and
+   resumes are under `channel`.
 
 ## Re-promote after a false alarm
 

@@ -93,13 +93,17 @@ sequenceDiagram
     Server->>R2: Verify staging object exists + size + checksum match
     Server->>R2: Copy staging → builds/ (final, immutable)
     Server->>D1: Insert builds + build_artifacts rows atomically
-    Note over Server: If D1 fails → delete copied final object (rollback)
     Server->>R2: Delete staging object (after D1 success)
-    Server->>KV: Delete reservation (best-effort)
+    Server->>KV: Delete reservation (last, so a repeated /complete can finish)
     Server-->>CLI: Complete build record
 ```
 
 If the `/complete` call never arrives (client crash), only an orphaned R2 staging object and an expiring KV entry remain — no dangling D1 rows. The daily Cron handler cleans up R2 objects under `staging/` older than 2 hours.
+
+## Deletion
+
+- **Deleting a build** drops its reservation, then its objects, then its row. Only the rows name the objects, so when an object delete fails the build is still there to be deleted again.
+- **Retention GC** claims the artifact, install artifact and Sparkle delta rows of a build that is in no desktop release, then deletes the objects of the rows it claimed. A build that has lost its artifact row can no longer be released, and one released in the meantime keeps everything.
 
 ## Integrity Verification
 

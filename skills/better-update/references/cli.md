@@ -11,7 +11,7 @@ powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/ais
 Conventions below: `<x>` = required positional, `[x]` = optional, `--flag` defaults noted inline.
 Every boolean flag is negatable — `--no-foo` turns `foo` off (useful for the ones that default on); `--yes` has the alias `-y`. Numeric flags (`--limit`, `--page`, …) are validated by the parser (a bad value is a usage error, exit 2; negatives need `--limit=-1`). `--completions <shell>` / `--log-level` are built-in global flags on every command (there is no `--wizard`: it would prompt before the CI / `--json` gates).
 
-Global `--json` keeps stdout machine-clean end to end: help and usage rendering go to stderr and a usage error (unknown flag, missing required flag/arg, bad value) is itself an error envelope `{ ok: false, error: { code: 2, tag: "UsageError" } }` on stdout. Repeating a single-valued flag is a usage error (exit 2), and `--json` / `--no-json` count as the same flag, so pass at most one of them; on such a repeat the first one only picks whether the error comes as an envelope or as text. An error envelope may also carry a top-level `data` with what the command did before it failed (today: the already-live updates of a partial `update publish`).
+Global `--json` keeps stdout machine-clean end to end: help and usage rendering go to stderr and a usage error (unknown flag, missing required flag/arg, bad value) is itself an error envelope `{ ok: false, error: { code: 2, tag: "UsageError" } }` on stdout. Repeating a single-valued flag is a usage error (exit 2), and `--json` / `--no-json` count as the same flag, so pass at most one of them; on such a repeat the first one only picks whether the error comes as an envelope or as text. A command prints exactly one JSON document; the output of the tools it runs (expo, xcodebuild, adb, bundletool, …) and warnings go to stderr, and a crash still ends in an error envelope. `env exec` is the exception: its stdout is the output of the command it runs. An error envelope may also carry a top-level `data` with what the command did before it failed (for example the already-live updates of a partial `update publish`, or an upload whose TestFlight configuration failed): read it before you retry.
 
 ## Table of contents
 
@@ -60,7 +60,7 @@ better-update
 ├── app-store                      version (list/create/set/localize) · submit · status ·
 │                                  release · rollout (start/status/pause/resume/complete)
 ├── devices                        add · list · view · sync · rename · enable · disable · delete
-└── webhooks                       list · create · view · update · delete
+└── webhooks                       list · create · view · update · delete (stored only, not delivered yet)
 ```
 
 ## Configuration & auth
@@ -82,45 +82,64 @@ Project id per project: `expo.extra.betterUpdate.projectId` in the Expo config (
 no project-side TypeScript needed) — and dynamic configs see the resolved env vars via
 `process.env`.
 
-Minimum-version killswitch: at startup the CLI reads the server's `/api/config`
-`requireCliVersionAbove` (Worker var `REQUIRE_CLI_VERSION_ABOVE`) and hard-blocks
-(exits non-zero) unless its version is **strictly newer** than that value —
-letting the server retire a release with a critical bug. To force an upgrade,
-set the var to the version you want to retire (that version and older are
-blocked); `0.0.0` (default) blocks nothing. There is no opt-out. The result is
-cached ~15 min in `~/.better-update/min-cli-version.json` and fails open (allows)
-when the server is unreachable and nothing is cached, so an outage never bricks a
-current CLI.
+Minimum-version killswitch: at startup the CLI reads the server's `/api/config` `requireCliVersionAbove`
+(Worker var `REQUIRE_CLI_VERSION_ABOVE`) and hard-blocks (exits non-zero) unless its version is **strictly
+newer** than that value — letting the server retire a release with a critical bug. To force an upgrade, set
+the var to the version you want to retire (that version and older are blocked); `0.0.0` (default) blocks
+nothing. There is no opt-out, and a `HOME` that cannot be written does not lift the block. The result is cached ~15 min in `~/.better-update/min-cli-version.json`, for
+the server URL it came from (after a change of `BETTER_UPDATE_URL` the new server is asked), and fails open
+(allows) when the server is unreachable and nothing is cached, so an outage never bricks a current CLI.
 
 ## Top-level misc
 
 ```bash
-better-update login [--api-key]          # browser OAuth; --api-key prompts for a manual token paste
-better-update logout [--all]             # remove the auth token; --all also clears the cached Apple session
+better-update login [--api-key]          # browser sign-in; --api-key pastes the token of another CLI login
+better-update logout [--all]             # end this login on the server + remove the token; --all also clears the cached Apple sessions
 better-update whoami                     # show the authenticated user/actor + active organization
 better-update org [list]                 # organizations you belong to (● marks this session's active one)
 better-update org switch [<slug-or-id>]  # set the session's active org (prompts when omitted)
 better-update init [--id <id>] [--name <name>] [--slug <slug>]
 better-update status                     # linked project info, credential counts, recent build counts
 better-update doctor                     # diagnostics (Node>=22, signing tools, server, auth, config); exit 6 on any fail
-better-update open [resource]            # open the dashboard (resource: builds|updates|channels|branches|credentials|devices|env-vars|webhooks|settings)
-better-update autocomplete <shell>       # shell ∈ bash|zsh|fish
+better-update open [resource]            # open the dashboard (resource: project|builds|updates|channels|branches|credentials|devices|env-vars|settings; default project)
+better-update autocomplete <shell>       # shell ∈ bash|zsh|fish|powershell
 ```
 
-- `login` writes `~/.better-update/auth.json` (mode `0600`). `--api-key` pastes a session token
-  manually instead of opening the browser. Both need a TTY: under `--json` / `--non-interactive` /
+- `login` writes `~/.better-update/auth.json` (mode `0600`). It creates a login of its own, separate
+  from the browser's, and needs a browser sign-in from the last 24 hours (an older one is asked to sign
+  in again). `--api-key` is for a machine without a browser: it accepts only the token of another CLI
+  login (from `auth.json` there), checks it with the server and does not save a refused one. A browser
+  session token does not work. Both need a TTY: under `--json` / `--non-interactive` /
   CI the command exits 2 (`InteractiveProhibitedError`) instead of opening a browser. CI doesn't use this at all — it authenticates via the
-  `BETTER_UPDATE_ROBOT` env var (see `credentials robot create` below), never `login`.
-- The CLI session is pinned to ONE active organization — inherited from whichever org the browser
-  had active at `login` time and sticky afterwards (switching orgs in the web dashboard does NOT
-  move the CLI session). Every command (projects, robots, env vars, vaults) scopes to it; an
+  `BETTER_UPDATE_ROBOT` env var (see `credentials robot create` below), never `login`. Never copy a
+  person's `auth.json` into CI.
+- "This login is no longer accepted" (exit 3) means the token predates the server's separate CLI
+  logins, expired, or was ended: run `better-update login` once. A refused robot token also exits 3,
+  without a login prompt.
+- `logout` ends the stored login on the server too, so a copy of the token stops working, also while
+  `BETTER_UPDATE_ROBOT` is set. If the server cannot be reached it says so and still removes the token
+  (exit 0); with `--json`, `serverSessionEnded: false` means that a copy of the token still works until
+  it expires.
+- The CLI login is pinned to ONE active organization — the one the browser had active at `login` time —
+  and sticky afterwards (switching orgs or signing out in the web dashboard does NOT touch it). Every command (projects, robots, env vars, vaults) scopes to it; an
   unexpectedly empty `list` usually means the wrong active org. `org switch` also drops the cached
   credential/env vault keys, since they belong to the previous org's vaults.
-- `init` links the local project (Expo **or** any build system). With `--id` it links by explicit
-  project id (skips slug lookup/creation). For non-Expo projects, `--name`/`--slug` default to
-  package.json name / kebab-cased name, and the id is written to `eas.json`, not `app.json`.
-  A dynamic-only Expo config (`app.config.js`/`.ts`, no `app.json`) cannot be written to: `init`
-  exits with the exact `extra: { betterUpdate: { projectId } }` snippet to paste in by hand.
+- `init` links the local project (Expo **or** any build system) to the project with its slug, archived
+  ones included, and creates one when there is none. With `--id` it links by explicit project id
+  (skips slug lookup/creation). For non-Expo projects, `--name`/`--slug` default to package.json name /
+  kebab-cased name, and the id is written to `eas.json`, not `app.json`. A `projectId` already in an
+  Expo project's `eas.json` is updated too, because it wins over the Expo config.
+  - A broken Expo config or `eas.json` stops it before anything is created.
+  - When the directory is linked to a project it cannot find (deleted, or in another organization than
+    the active one), it asks before it replaces the link; without prompts it exits 4. Check
+    `better-update org list` first.
+  - A dynamic-only Expo config (`app.config.js`/`.ts`, no `app.json`) cannot be written to: `init`
+    prints the exact `extra: { betterUpdate: { projectId } }` snippet to paste in by hand. It fails
+    unless `eas.json` holds the link.
+  - It also fails with that snippet, and changes nothing in the file, when `app.json` has comments, JSON5 syntax
+    or a number too large to be read exactly. An `eas.json` like that is refused too.
+- `open devices` is an organization page. `project`, `credentials`, `env-vars` and `settings` open the
+  organization's page outside a linked project. An unknown resource exits 2.
 
 ## projects
 
@@ -142,6 +161,10 @@ projects; `--archived` lists only archived ones, `--all` lists both. The `Status
 and other writes are rejected with 403 until you `unarchive`. OTA updates already on devices keep
 serving. Reversible. `archive`/`delete` prompt for confirmation; pass `--yes` to skip (required in
 non-interactive/CI). `unarchive` restores the project to active, writable state.
+
+`delete` also ends the project's robots. When one of them held vault access, credential downloads (and
+env reads) stop for the whole organization until an org admin rotates that vault: the confirmation says
+so, and `--json` returns `rotationPending: true` with the `commands` to run.
 
 ## branches
 
@@ -174,16 +197,20 @@ better-update update publish [flags]
 | `--rollout-percentage <1-100>`                                           | —            | Initial rollout percentage. Omit for 100%.                                                                                                                                                        |
 | `--input-dir <path>`                                                     | —            | Use a pre-bundled `expo export` dir (with `--skip-bundler`).                                                                                                                                      |
 | `--skip-bundler`                                                         | off          | Skip running `expo export`; requires `--input-dir`.                                                                                                                                               |
-| `--emit-metadata`                                                        | off          | Write `eas-update-metadata.json` after publish.                                                                                                                                                   |
+| `--emit-metadata`                                                        | off          | Write `eas-update-metadata.json` after publish, into `--input-dir`, else `dist/`. `--json` names it in `metadataFile` (`null` when it could not be written).                                      |
 | `--no-bytecode`                                                          | off          | Disable Hermes bytecode, emit raw JS.                                                                                                                                                             |
 | `--source-maps`                                                          | **on**       | Emit JS source maps and store the launch bundle map with the update for crash symbolication (`--no-source-maps` to skip; auto-skipped on Expo CLIs without the flag).                             |
 | `--private-key-path <path>`                                              | —            | RSA PEM to code-sign the rendered manifest (reads cert from app.json).                                                                                                                            |
-| `--allow-dirty`                                                          | off          | Proceed with uncommitted git changes.                                                                                                                                                             |
+| `--allow-dirty`                                                          | off          | Proceed with uncommitted changes, or when git cannot tell.                                                                                                                                        |
 | `--patch-base-window <n>`                                                | `10`         | Max recent updates to bsdiff against (0 = embedded baseline only).                                                                                                                                |
 | `--no-patches`                                                           | off          | Skip bsdiff patch generation (the `patches` step is on by default).                                                                                                                               |
 | `--manifest-body-file` / `--signature-file` / `--certificate-chain-file` | —            | Pre-built signed payload; `*-ios` / `*-android` variants for per-platform.                                                                                                                        |
 
 Calls `expo export` internally unless `--skip-bundler` — you do NOT need to export first.
+
+With the `fingerprint` runtime policy, `publish` warns (`warnings` in `--json`) when no recorded build of
+that platform has the update's runtime version: installed apps would not receive it. Expect the warning
+once after upgrading from a CLI that computed the hash without the environment variables.
 
 Platforms publish one after another, and each update is live as soon as it is created. If a later
 platform fails (iOS published, then Android's export fails), the command fails with the ORIGINAL
@@ -195,17 +222,19 @@ the live update(s). Once anything is live the CLI never auto-logs-in and retries
 the live platform again); an expired session on the first platform still triggers the login retry.
 A platform counts as live once its update row is created, so a failure in its later phases
 (sourcemap upload, patch precompute) also lists it, even on the first platform. On Ctrl-C after a
-platform is live, the live updates are printed to stderr before the command exits.
+platform is live, the live updates are printed to stderr before the command exits. On Ctrl-C while an
+update is being created, stderr says that this one may already be live: check with `update list`.
 
 ### Other update subcommands
 
 ```bash
-better-update update list [--branch <name>] [--platform <ios|android>] [--limit <n>=20] [--offset <page>]
+better-update update list [--branch <name>] [--platform <ios|android>] [--limit <n>=20] [--offset <page>]   # --limit at most 100
 better-update update view <id>                               # single update: branch, platform, runtime, rollout %, rollback?, message
-better-update update edit [groupId] [--branch <name>] [--rollout-percentage <1-100>]   # set rollout % for a whole group (interactive picker if no id)
+better-update update edit [groupId] [--branch <name>] [--rollout-percentage <1-100>]   # set rollout % for a whole group (interactive picker if no id); see "Rollout edits" below
 better-update update sourcemap <id> [--output <path>]        # download the JS sourcemap stored at publish time (default ./<id>.map)
 better-update update delete <groupId>
-better-update update promote <updateId> --channel <name> [--manifest-body-file …] [--signature-file …] [--certificate-chain-file …]
+better-update update promote <updateId> --channel <name> [--private-key-path <pem>] \
+                              [--manifest-body-file …] [--signature-file …] [--certificate-chain-file …]   # signed updates: see below
 better-update update republish (--group <id> | --update <id> | --branch <name> | --channel <name>) \
                                (--to-branch <id> | --to-channel <name>) \
                                [--platform <ios|android>] [--message <text>] [--rollout-percentage <1-100>] [--project-id <id>]
@@ -221,19 +250,41 @@ better-update update rollout complete <updateId>             # → 100%
 better-update update rollout revert <updateId>               # → 0% (single update)
 better-update update configure [--runtime-policy <p>] [--check-automatically <v>] [--fallback-timeout <ms>] \
                                [--no-enable-bsdiff] [--disable-anti-bricking-measures] [--use-embedded-update] [--no-enabled] \
-                               [--request-header KEY=VALUE …] [--force]   # write expo-updates config into the Expo config
+                               [--request-header KEY=VALUE …] [--force]   # write expo-updates config into the Expo config; --force keeps a pinned runtimeVersion unless --runtime-policy is passed
 better-update update embedded:upload --platform <ios|android> --bundle <path> --embedded-id <uuid> \
-                               [--branch <name>] [--channel <name>] [--runtime-version <v>] [--message <text>] [--environment <name>=production] [--auto]
+                               [--branch <name>] [--channel <name>] [--runtime-version <v>] [--message <text>] [--environment <name>] [--profile <name>] [--auto]
+                               # pass the --profile the native build used: --environment defaults to its environment, else
+                               # production, and other variables can give another runtime version than the binary's
                                # warns when the installed expo-updates cannot patch against it (see publishing.md)
-better-update update embedded:list [--branch <name>] [--platform <ios|android>] [--runtime-version <v>] [--limit <n>=20]
+better-update update embedded:list [--branch <name>] [--platform <ios|android>] [--runtime-version <v>] [--limit <n>=20]   # --limit at most 100
 better-update update embedded:view <embeddedId>              # details for one registered baseline
-better-update update embedded:delete <embeddedId>            # unregister a baseline (existing bsdiff patches keep serving)
+better-update update embedded:delete <embeddedId>            # unregister a baseline (its bsdiff patches are deleted too)
 better-update update insights <groupId> [--period <1d|7d|30d|90d>]   # traffic/adoption per update in a group
 ```
 
-`--commit-time` must be canonical ISO 8601 with milliseconds and a trailing `Z`
-(`2026-05-06T14:00:00.000Z`) — numeric offsets / missing millis are rejected (the device's
-`expo-updates` client only parses `YYYY-MM-DDTHH:mm:ss.SSSZ`).
+`--commit-time` is rarely needed: without it the server dates an unsigned rollback itself, just after
+the live update. A time you do set must be newer than the live update and at most 24 hours ahead. The
+CLI rewrites it to the form the device needs; inside a `--directive-body-file` it must already be
+canonical ISO 8601 with milliseconds and a trailing `Z` (`2026-05-06T14:00:00.000Z`).
+
+**Rollout edits.** The rollout of an update can only change while it is what devices receive. When a
+newer update above 0% exists, `edit`, `rollout set|complete|revert` and `revert-rollout` answer 409:
+revert the newer one first, pause the channel, or use `update rollback`. After the newer one is at 0%,
+the update before it can go to 0% or 100%, but 1–99% works only on the newest update. The two group
+commands (`edit`, `revert-rollout`) try every update of the group, print one line per platform, and exit
+non-zero when one was refused (`--json` error `data`: `{ groupId, changed, refused }`).
+
+**Signed updates.** The id inside a signed manifest is the update's id, so the same signed manifest
+cannot be used twice. Promoting or republishing a signed update without a replacement manifest is refused
+with 400; passing the signed manifest that is already in use is refused with 409. Pass
+`--private-key-path <pem>` to `update promote` to sign its manifest again with a new id and time
+(certificate from the app config; not combinable with the `--*-file` options), or point the channel at
+the branch. Signing again needs a server at least as new as this option; an older one is refused up front.
+Pointing the channel at the branch (`channels update`) needs no new signature and works with any server.
+
+`update republish --rollout-percentage <n>` starts the copies at that percentage, so they never reach
+everyone first. It also needs an upgraded server and is refused otherwise. With `--branch` / `--channel`,
+`republish` refuses when the newest update, or one platform of its group, was pulled to 0%.
 
 > Three different "revert" verbs: **`update rollout revert <updateId>`** drops one update to 0%;
 > **`update revert-rollout <groupId>`** does that for a whole group; **`update revert`** undoes the
@@ -293,6 +344,9 @@ better-update channels delete <id>
 better-update channels insights <name> [--period <1d|7d|30d|90d>]   # adoption/traffic for a channel
 ```
 
+A new channel name must not start or end with whitespace or contain control characters: no device could
+ask for it. The same goes for `update publish --branch <name>` when it would create the channel.
+
 ### channels rollout (branch-level traffic split)
 
 ```bash
@@ -330,17 +384,31 @@ uploads every installer / package its `artifactPath` glob matches, one build eac
 | `--clear-cache`                                         | off          | Build without cached state: clears Metro's cache and skips Gradle's build cache for this run.                                      |
 | `--no-doctor`                                           | off          | Skip the warning-only `expo-doctor` check (Expo builds). Same as `BETTER_UPDATE_BUILD_DISABLE_EXPO_DOCTOR_STEP=1`.                 |
 | `--freeze-credentials`                                  | off          | Fail fast if credentials are missing instead of prompting (CI). A stale profile still regenerates headless given a team ASC key.   |
-| `--allow-dirty`                                         | off          | Proceed even with uncommitted git changes.                                                                                         |
-| `--auto-submit`, `-s`                                   | off          | After upload, submit using the eas.json submit profile of the same name.                                                           |
+| `--allow-dirty`                                         | off          | Proceed even with uncommitted changes, or when git cannot tell.                                                                    |
+| `--auto-submit`, `-s`                                   | off          | After upload, submit using the eas.json submit profile of the same name. See below.                                                |
 | `--auto-submit-with-profile <name>`                     | —            | After upload, submit using a specific submit profile.                                                                              |
 | `--what-to-test <text>`                                 | —            | iOS-only TestFlight changelog when auto-submitting.                                                                                |
+
+`--auto-submit` checks the submit profile before the build starts: Google Play needs a profile that builds
+an `.aab`, and an invalid `releaseStatus` or `rollout` fails there. For iOS, when the submit profile has
+`ios.bundleIdentifier` and upload credentials, the build profile must make an `app-store` device build and
+`--what-to-test` must be valid. With `--json` the build's one document has an `autoSubmit` key:
+`{ status: "submitted", submission }`, or `{ status: "skipped", reason }` when nothing was uploaded to a
+store (no upload credentials configured, for example). A skipped submit warns and still exits 0, because
+the build is stored. A failed one exits non-zero and carries the build's result in the error envelope's
+`data`, with the `submit --id <buildId>` command that finishes.
+
+A login that is refused after the native build ends the command with exit 3, and it does not log in and build
+again. The error names the `builds upload` command when `--output` kept a copy that can be uploaded. Without
+`--output`, build again. When a later Windows / Linux installer fails to upload, the error (and `--json`
+`data`) lists the builds already stored and the files still missing.
 
 ## builds
 
 ```bash
-better-update builds list [--platform <ios|android|macos|windows|linux>] [--profile <name>] [--runtime-version <v>] \
+better-update builds list [--platform <ios|android|macos>] [--profile <name>] [--runtime-version <v>] \
                           [--distribution <app-store|ad-hoc|development|enterprise|simulator|play-store|direct|developer-id>] \
-                          [--sort <createdAt|platform|distribution|runtimeVersion|appVersion>] [--limit <n>=10]
+                          [--sort <createdAt|platform|distribution|runtimeVersion|appVersion>] [--limit <n>=10]   # --limit at most 100
 better-update builds get <id>                                 # macOS builds add notarization, min macOS, archs, team
 better-update builds download <id> [--output <path>] [--apk]  # download artifact (.ipa/.apk/.aab); --apk = universal APK of an .aab build
 better-update builds download-symbols <id> [--type <dsym|js-sourcemap|proguard-mapping|native-symbols>] \
@@ -348,14 +416,20 @@ better-update builds download-symbols <id> [--type <dsym|js-sourcemap|proguard-m
 better-update builds run [<id>] [--latest] [--platform <ios|android|macos>] [--simulator <name|udid>] \
                          [--device-id <udid>] [--device] [--emulator <serial>] [--package <name>]   # install + launch on a sim/emulator/device, or open a macOS build on this Mac
 better-update builds delete <id>
-better-update builds install-link <id>                        # → artifactUrl, installUrl (iOS itms-services / Android APK / null), expires
+better-update builds install-link <id>                        # --json: artifactUrl, installUrl (iOS itms-services / Android APK / null), expires (number)
 better-update builds compatibility-matrix                     # runtime-version coverage per channel; flags gaps
 better-update builds upload <artifact-path> --platform <ios|android> [--profile <name>=production] [--message <text>]
 better-update builds upload <file>… --platform <windows|linux> [--profile <name>]   # .exe/.msi or .AppImage/.deb/.rpm, one build each
-better-update builds resign --build <id> [--profile-id <id>] [--cert-id <id>]   # re-sign an iOS build with a new profile (iOS only)
+better-update builds resign --build <id> [--profile-id <id>] [--cert-id <id>]   # print the steps to re-sign an iOS build (iOS only)
 ```
 
-`builds list --sort` accepts a `-` prefix for descending (e.g. `-createdAt`).
+- `builds list --sort` accepts a `-` prefix for descending (e.g. `-createdAt`).
+- `builds run`: `--device-id` implies `--device`; `--simulator` boots a simulator that is not running. A
+  build id needs no linked project, `--latest` does.
+- `builds install-link --json` still carries the old label keys (`Artifact URL`, `Install URL`,
+  `Expires`). They go away in the next minor release: read the camelCase ones.
+- `builds resign`: `--cert-id` only names the certificate's Apple team in the instructions. `--json`
+  returns `buildId`, `artifactUrl`, `profilePath` and `appleTeamIdentifier`.
 
 ## credentials
 
@@ -412,14 +486,22 @@ better-update credentials configure [--platform <ios|android>] [--bundle] [--and
   [--distribution <ad-hoc|app-store|development|enterprise>=ad-hoc] [--rebind] [--bind-push-key <id>] [--bind-asc-key <id>] [--bind-fcm-gsa <id>]
 
 better-update credentials sync push [--platform <ios|android|all>=all]                       # local credentials.json → server
-better-update credentials sync pull [--platform <ios|android|all>=all] [--keys-dir <dir>=credentials] [--skip-gitignore]
+better-update credentials sync pull [--platform <ios|android|all>=all] [--profile <name>] [--keys-dir <dir>=credentials] [--skip-gitignore]
 
 better-update credentials revoke distribution-certificate --id <id> [--asc-key-id <id>] [--keep-local]
 better-update credentials revoke push-key [--id <local-id>] [--keep-local]
 ```
 
-For `revoke distribution-certificate`, `id` is a **named flag** (`--id`), not a positional;
-`--asc-key-id` is optional (prompts when omitted and multiple keys exist).
+For `revoke distribution-certificate`, `id` is a **named flag** (`--id`), not a positional.
+`--asc-key-id` defaults to the stored key of the certificate's Apple team; it prompts when there are
+several or only keys without a team, and fails when only other teams have keys. `revoke push-key`
+without `--id` always asks for confirmation, so CI must pass `--id`, which runs without a prompt.
+
+`regenerate-profile --all` goes on with the next bundle after a failure and then exits non-zero; with `--json`
+the error `data` is `{ regenerated, failed }`. Only a refused login stops it early.
+
+`sync pull` writes the credentials configured for **this** project, never "the newest in the
+organization". Details and exit codes: `references/credentials.md`.
 
 ### E2E encryption vault (identity / access / device / lock)
 
@@ -437,16 +519,20 @@ better-update credentials robot <create|list|update|rotate|revoke|grant-env> …
 #       MINTING requires Maintainer+ on that project (org admin/owner implicitly); the vault GRANT
 #       additionally requires an org admin who is a vault recipient. A plain Maintainer still gets
 #       the robot + bundle — the grant degrades to "Registered but not granted" (never sinks the
-#       command or the one-time bundle) and an org admin runs `credentials access grant <robot-id>` later.
+#       command or the one-time bundle) and an org admin runs `credentials access grant <vault-key-id>`
+#       later (printed as "Vault key id"; `userEncryptionKeyId` in the --json of create and list; NOT the robot id).
 #   robot list — shows each robot's id, project + role; scoped to the session's ACTIVE ORG, and non-admins
 #     only see robots on projects they maintain (empty list ≠ no robots — check `better-update org list`).
 #   robot update <id> [--name <name>] [--role maintainer|developer|reporter] — rename and/or change the role in place
 #     (the PROJECT is fixed at creation — moving a robot still means mint new + revoke old). A rename also relabels the
 #     robot's vault identity; every change lands in the org audit log (`robotAccount.update`, with previous + new values).
-#   robot rotate <id> [--identity <AGE-SECRET-KEY-1…>] — re-mint the bearer only; pass --identity <key> to get a full
+#   robot rotate <id> [--identity <AGE-SECRET-KEY-…>] — re-mint the bearer only; pass --identity <key> to get a full
 #     bundle back (the flag REQUIRES the robot's current age private key — a bare `--identity` errors before rotating;
 #     the key is inside the original BETTER_UPDATE_ROBOT value, which is base64url-encoded JSON)
-#   robot revoke <id> [--yes] — bearer stops authenticating; excludes + rotates the credentials and env vaults it held access to
+#   robot revoke <id> [--yes] — bearer stops at once, the server drops its vault access, then each vault it could open is
+#     rotated. Until that rotation, credential downloads (and env reads) stop for the whole organization; without --yes the
+#     command warns first and, when prompts are allowed, asks. A run without prompts (CI, --json, --non-interactive) revokes.
+#     If you are not an org admin it exits 0 with `rotationPending: true` and the `commands` an admin must run
 #   robot grant-env <id> — enroll an EXISTING robot into the env vault so it decrypts env vars in CI (post-cutover; idempotent; `create` already covers new robots)
 better-update credentials bindings <list|plan|add|remove> …                # default `list`; credential→project bindings (org admin)
 #   bindings list [--project <id>] — org credentials bound to the project
@@ -457,13 +543,18 @@ better-update credentials bindings <list|plan|add|remove> …                # d
 better-update credentials passphrase [change]                              # change this device's passphrase; re-seals identity + enrolled account key; default `change`
 better-update credentials device <list|link> [<device>] [--yes]            # default `list`; link self-links a new device
 better-update credentials access <list|grant|grant-env|rotate|revoke|recover|recovery> …   # default `list`
-#   access grant <recipient> [--yes] — BOTH vaults post-cutover (credentials + env) · access revoke <recipient> [--yes] · access rotate [--yes]
+#   access grant <recipient> [--yes] — BOTH vaults post-cutover (credentials + env) · access rotate [--yes]
+#   access revoke <recipient> [--yes] — removes it from every vault it can open and rotates those; no separate rotate needed
 #   access grant-env <recipient> [--yes] — env vault only; backfill a recipient granted before `grant` covered both (idempotent)
-#   access recover [--key <AGE-SECRET-KEY-1…>] · access recovery rotate [--yes]
+#   access recover [--key <AGE-SECRET-KEY-…>] · access recovery rotate [--yes]   (both cover both vaults)
 better-update credentials unlock [--duration <e.g. 15m|2h|1h30m>]          # cache the vault key (+ env-vault key post-cutover, one prompt) in the OS keychain (default 15m, max 24h)
 better-update credentials lock                                             # clear the cached vault keys (credentials + env)
 better-update credentials status                                          # is the vault unlocked? remaining TTL
 ```
+
+With `--json`, `status` returns `{ identity: "device" | "robot", unlocked, remainingMs }` (`null` when
+nothing expires), `unlock` adds `cached` and `envVault` (with the reason when the env vault stayed
+locked), and `lock` returns `{ locked: true }`.
 
 `identity init` bootstraps the org vault + offline recovery key; `identity create`/`register`
 register/re-register this device's own key; `robot create` mints an org-owned CI identity (bearer
@@ -517,13 +608,22 @@ better-update env import <file> [--environment <csv>=production] [--visibility <
 better-update env push [file=.env.local] [--environment <csv>=production] [--include-profile-keys]   # auto-classify EXPO_PUBLIC_* as plaintext, others sensitive
 better-update env export [--environment <name>=production] [--profile <name>]   # prints KEY='value' per line (all values)
 better-update env pull [--environment <name>=production] [--profile <name>] [--path <file>=.env.local] [--stdout] [--force]
-better-update env exec <environment> [--profile <name>] -- <command…>       # run a command with project env vars injected
+better-update env exec <environment> [--profile <name>] -- <command…>       # run a command with project env vars injected; exits with its code
 ```
 
-> `env pull` **writes a dotenv file by default** (`.env.local`, `KEY="value"`), prompting before
-> overwrite unless `--force`. To source into a shell, use `--stdout`:
+`env exec` exits like a shell: the command's own code, 128+n when signal n ended it, 127 when the command
+is not found and 126 when it cannot be run.
+
+> `env pull` **writes a dotenv file by default** (`.env.local`, `KEY='value'`; the quotes depend on the
+> value, so read it with a dotenv parser), prompting before overwrite unless `--force`. To source into a
+> shell, use `--stdout`:
 > `eval "$(better-update env pull --environment staging --stdout)"`.
-> `--environment` on `set`/`import`/`push` accepts a comma-separated list.
+> A value no dotenv quote style can hold (it mixes quotes, backslashes or carriage returns, or needs
+> quotes and ends in a backslash) fails the file pull with the key's name: use `--stdout` or `env exec`
+> for it.
+> `--environment` on `set`/`import`/`push` accepts a comma-separated list. More than 300 values (keys x
+> environments) go in several requests: if a later one fails, the earlier ones stay saved (`--json` error
+> `data`: `{ saved, total }`), and it is safe to run again.
 > `--profile <name>` on `export`/`pull`/`exec` (and `update publish`) reads that eas.json build
 > profile: its `environment` becomes the default scope and its `env` block overlays the server
 > set (profile wins on collision) — the same merge `build` runs, so per-app config can live in
@@ -531,6 +631,8 @@ better-update env exec <environment> [--profile <name>] -- <command…>       # 
 > `env push` **skips keys any eas.json build profile defines in its `env` block** (printed as
 > skipped) so a `pull --profile` → `push` round-trip can't copy eas.json config into the server
 > store; `--include-profile-keys` pushes them anyway (e.g. to keep a server-side base value).
+> `push --json` lists them in `skippedKeys`. `update --json` returns `{ key, environment, changed }`, with
+> `environment` null when only the label or description changed.
 
 ## environments
 
@@ -544,12 +646,20 @@ better-update environments rename <name> --to <new-name>
 better-update environments delete <name>
 ```
 
+`rename` (like `delete`) is refused while any variable uses the environment, because the name is sealed
+inside each encrypted value. To get a new name: create the new environment, set the variables there,
+change `--environment` in CI, then delete the old one.
+
 ## fingerprint
 
 ```bash
-better-update fingerprint generate [--platform <ios|android>]   # combined hash, or per-platform with --platform
-better-update fingerprint compare [hash] [--build-id <id[,id]>]… [--update-id <id[,id]>]… [--platform <ios|android>]
+better-update fingerprint generate [--platform <ios|android>] [--environment <name>] [--profile <name>]   # combined hash, or per-platform with --platform
+better-update fingerprint compare [hash] [--build-id <id[,id]>]… [--update-id <id[,id]>]… [--platform <ios|android>] [--environment <name>] [--profile <name>]
 ```
+
+`--environment` / `--profile` compute the local hash with the variables `build` and `update publish`
+pull. Pass the same ones when the app config reads variables, or the hash differs. `generate --json`
+lists each source's type, path or id, reasons and hash, never its contents.
 
 `compare`: the positional `hash` is optional. Resolution — two ids (combined `--build-id` +
 `--update-id` ≤ 2) compares both server-side; one id compares that vs the local project; a bare
@@ -574,8 +684,10 @@ downloads to compute patches are not counted (CLI 0.91.3+ with server 0.72.2+; o
 added one full download per base on every publish).
 
 All five degrade rather than fail when the server cannot query Analytics Engine: they
-still exit `0`, and print `Analytics unavailable …` instead of the empty-table line. On a
-self-hosted instance that is usually a missing `CLOUDFLARE_API_TOKEN` worker secret.
+still exit `0`, and print `Analytics unavailable …` instead of the empty-table line. With `--json`
+these commands, `channels insights` and `update insights` carry `unavailable: true|false`; when it is
+`true` the numbers are missing, not zero. `firstSeen` / `lastSeen` are ISO 8601 UTC. On a self-hosted
+instance that is usually a missing `CLOUDFLARE_API_TOKEN` worker secret.
 
 ## audit-logs
 
@@ -584,7 +696,10 @@ better-update audit-logs list [--resource-type <type>[,<type>...]] [--from <ISO>
 ```
 
 `--resource-type` accepts a comma-separated list to match several types at once
-(e.g. `--resource-type build,update`).
+(e.g. `--resource-type build,update`). `--from` and `--to` take an ISO 8601 date or datetime, in UTC
+unless it has an offset (`2026-05-01T07:00:00+07:00`); a date alone is its midnight, so `--to 2026-05-07`
+leaves out the 7th. Anything else is refused. `--limit` may be above 100: the CLI reads as many pages as it
+needs, and says when older entries exist beyond the limit.
 
 ## apple
 
@@ -600,6 +715,7 @@ entry or plaintext `apple-session.json`) is auto-migrated on first use.
 ```bash
 better-update apple login [--username <appleId>]    # cached session for that Apple ID restored if present; else 2FA interactive login
 better-update apple logout [--all]                  # log out the ACTIVE account (ASC API keys + other cached accounts unaffected); --all clears every account
+                                                    # also deletes ~/.app-store/auth/<appleId>/cookie, which signs EAS CLI and similar tools out of that Apple ID
 better-update apple whoami                          # show the active Apple ID + team (+ cached-account count)
 better-update apple accounts list                   # cached Apple accounts; `*` marks the active one
 better-update apple accounts switch [<appleId>]     # switch active account without re-auth; prompts with cached accounts + "log in with a different Apple ID" when omitted
@@ -610,6 +726,7 @@ better-update apple builds get    (--build <id> | --build-version <n>)         #
 better-update apple builds status (--build <id> | --build-version <n>)         # processing + TestFlight beta state
 better-update apple builds compliance (--build <id> | --build-version <n>) \   # answer export compliance
   [--no-uses-encryption]                                                       # default: exempt (clears MISSING_EXPORT_COMPLIANCE)
+# `get` and `status` show the encryption answer as `unanswered` until compliance is set
 
 # Team / seat administration (needs an ADMIN-role ASC API key)
 better-update apple users list
@@ -657,7 +774,7 @@ better-update macos notarize <path-to .app|.dmg|.pkg|.zip> [--asc-key-id <id>] \
 better-update macos release create [<buildId>…] [--channel <name>=latest] [--notes <text> | --notes-file <path>] \
   [--critical] [--rollout <1-100>] [--phased-rollout-hours <1-720>] [--sparkle-key-file <path>] \
   [--maximum-deltas <0-10>=3] [--tauri-key-file <path>] [--environment <env>] [--file <path>]
-better-update macos release list [--channel <name>] [--limit <n>=20]
+better-update macos release list [--channel <name>] [--limit <n>=20]   # --limit at most 100
 better-update macos release rollout <releaseId> [--percentage <1-100>] [--phased-rollout-hours <0-720>]
 better-update macos release halt|resume|delete <releaseId>
 better-update macos release critical <releaseId> [--off]
@@ -683,14 +800,15 @@ Signs, packages and notarizes macOS apps distributed **outside** the Mac App Sto
   needs `com.apple.security.cs.allow-jit` (else JIT is off, ~2x slower) and
   `com.apple.security.cs.disable-library-validation` (else embedded `.node` addons fail to load).
   Notarize a bare binary as a zip (`ditto -c -k --keepParent bin bin.zip`); it cannot be stapled,
-  Gatekeeper looks the ticket up online. `--notarize` chains into the notarize flow below.
+  Gatekeeper looks the ticket up online. `--notarize` chains into the notarize flow below (an `.app`
+  or a `.dmg`).
 - **`macos package`** audits the app first (refuses one that is not Developer ID-ready), then
   builds the container: **dmg** (HFS+ UDZO with an Applications link, signed with the Application
   identity as `<bundleId>.dmg`), **zip** (notarizes + staples the `.app`, then `ditto` zips it —
   a zip cannot carry a ticket), **tar.gz** (the same, archived as the `.app.tar.gz` the Tauri
   updater installs), or **pkg** (`productbuild` signed with a stored **Developer ID
   Installer** certificate; upload-only — ASC cannot create one). Only the outermost container is
-  notarized and stapled.
+  notarized and stapled. `--certificate-id` applies to the dmg format only.
 - **`macos notarize`** submits via `xcrun notarytool` and prints the submission id at once. An
   `.app` is zipped automatically; `.dmg`/`.pkg`/`.zip` upload as-is. Auth mirrors `submit` (key
   over password): `--asc-key-id` › `--apple-id` + `--team-id` with the app-specific password from
@@ -702,7 +820,8 @@ Signs, packages and notarizes macOS apps distributed **outside** the Mac App Sto
   Exit codes: 2 validation, 5 missing vault credentials, 6 codesign/keychain/notarization failure.
 - **`macos release`** publishes finished Developer ID builds to the project's public update feeds
   (Sparkle `appcast.xml`, electron-updater `<channel>-mac.yml`, Tauri `<channel>-tauri.json`).
-  `create` takes build ids, or releases every build of the newest version not yet on the channel
+  `create` takes build ids, or releases the builds of the newest version not yet on the channel; of
+  builds rebuilt for the same format and architecture only the newest
   (`--json` prints the release, or a list when several were released). It downloads each stored
   artifact (or hashes `--file` after checking it is the same bytes), computes the sha512 and the
   Sparkle EdDSA signature (and, for a `tar.gz` build, the Tauri minisign signature; for a `zip`, the
@@ -721,7 +840,7 @@ better-update windows release create [<buildId>…] [--channel <name>=latest] [-
   [--environment <env>] [--file <path>]
 better-update linux release create [<buildId>…] [--channel <name>=latest] [--notes <text> | --notes-file <path>] \
   [--critical] [--rollout <1-100>] [--tauri-key-file <path>] [--environment <env>] [--file <path>]
-better-update windows|linux release list [--channel <name>] [--limit <n>=20]
+better-update windows|linux release list [--channel <name>] [--limit <n>=20]   # --limit at most 100
 better-update windows|linux release rollout <releaseId> [--percentage <1-100>]
 better-update windows|linux release halt|resume|delete <releaseId>
 better-update windows|linux release critical <releaseId> [--off]
@@ -729,8 +848,9 @@ better-update windows|linux release critical <releaseId> [--off]
 
 The `macos release` model for Windows installers and Linux packages (built with `build --platform
 windows|linux` or uploaded with `builds upload --platform windows|linux`). `create` without ids
-releases every build of the newest version not yet on the channel — an `.exe` and an `.msi`, or an
-AppImage, a deb and an rpm, together. It signs locally: WinSparkle EdDSA for Windows
+releases the builds of the newest version not yet on the channel — an `.exe` and an `.msi`, or an
+AppImage, a deb and an rpm, together. Of builds rebuilt for the same format and architecture (for a
+deb also the same package name) it releases only the newest. It signs locally: WinSparkle EdDSA for Windows
 (`--winsparkle-key-file` › `$WINSPARKLE_PRIVATE_KEY` › the `--environment`'s variable; refused when
 the profile's `winSparklePublicKey` does not match), Tauri minisign for any Tauri format; and
 computes an NSIS installer's blockmap for electron-updater differential downloads. It prints the
@@ -748,8 +868,17 @@ better-update submit --platform <ios|android> [--profile <name>=production] \
 
 Submits a build to App Store Connect (iOS) or Google Play (Android), from the
 CLI. Exactly one archive source is required (`--latest`/`--id`/`--path`/`--url`); if several are
-passed, precedence is `--path` > `--url` > `--id` > `--latest`. `--what-to-test` is the iOS TestFlight changelog; `--service-account-key-id` overrides the
-Android service account.
+passed, precedence is `--path` > `--url` > `--id` > `--latest`. `--latest` is the newest **store** build
+of the linked project (iOS `app-store` `.ipa`, Android `play-store` `.aab`), and `--id` accepts only
+such a build of this project. `--what-to-test` is the iOS TestFlight changelog; `--service-account-key-id`
+overrides the Android service account.
+
+In the `eas.json` submit profile, Android `releaseStatus` is `completed`, `draft`, `halted` or
+`inProgress`, and `rollout` is a number greater than 0 and less than 1. `inProgress` requires a `rollout`,
+and the other statuses refuse one. `--json` returns
+`{ status: "submitted", submission }`. When the binary reached the store but a later step failed, the
+command exits non-zero and the error envelope's `data` has `uploaded: true`; running it again finishes
+the rest without a second upload.
 
 **iOS bundle id.** An iOS submit needs the app's bundle identifier. It uses the submit profile's
 `ios.bundleIdentifier` if set, else the bundle id the submitted build recorded (`--id` / `--latest`),
@@ -758,8 +887,7 @@ of the three names one, which can happen with `--path` / `--url` in a non-Expo p
 
 The whole upload runs locally, so a submission record is written to the server **only after the
 upload succeeds** — it is a success-only history, not a live status you can poll or cancel. If the
-upload fails (or is skipped because no auth is configured), no record is created; the failure is
-printed to the terminal.
+upload fails, no record is created; the failure is printed to the terminal.
 
 **iOS upload auth resolution.** The upload uses, in order: the submit profile's `ascApiKeyId` if set
 (a blank/whitespace value counts as absent; it drives the native Build Upload API path below), else
@@ -772,8 +900,8 @@ opens a team-labeled picker over ALL stored vault keys (even a lone key is never
 belong to a different Apple team than the app being submitted) plus a "create a new ASC API key from
 my Apple ID" option — the create path warns about any keys the team already has, since Apple caps
 keys per team and a key's `.p8` downloads only once. The resolved id is written back to the submit
-profile in `eas.json` so future runs reuse it. Non-interactive/CI runs with nothing configured skip
-the upload (no record is written) and print how to add a key.
+profile in `eas.json` so future runs reuse it. With nothing configured in a non-interactive/CI run, or
+when no key is chosen, `submit` uploads nothing and exits 5 with the ways to add a credential.
 
 **Unlocking the vault without a prompt.** Decrypting the `.p8` needs the vault. In CI, set
 `BETTER_UPDATE_ROBOT` to a robot credential; it carries its own key and never prompts. On a developer
@@ -887,7 +1015,8 @@ admit only App Store Connect users; `--no-internal` makes an external group (pub
 - **`review set-detail`** demo password: pass `--demo-account-password`, or set `BETTER_UPDATE_DEMO_ACCOUNT_PASSWORD`
   to keep it out of shell history. It is never echoed.
 - A **build** is selected by `--build <ascBuildId>` or `--build-version <CFBundleVersion>` (the build number); the
-  latter resolves the uploaded build for the app.
+  latter resolves the uploaded build for the app. The same number can exist for several versions or platforms: the
+  command then fails, lists the matching builds, and asks for `--build`. `apple builds` works the same way.
 - **`feedback list`** reads what testers send from the TestFlight app — Apple keeps screenshot feedback and crash
   feedback in two sibling collections, so both are fetched concurrently with the same filter and merged
   newest-first (`--type` narrows to one). It is read-only: the ASC API has no reply endpoint. Each row names its
@@ -930,7 +1059,7 @@ Common flags on every leaf: `--profile`, `--asc-api-key-id`, `--app-id`, `--bund
 ## app-store
 
 Drive the App Store **release pipeline** on App Store Connect — headless / CI-safe (ASC API key, same as
-`testflight`).
+`testflight`), except `privacy` and `apps create`, which need an Apple ID login.
 
 ```bash
 # Editable "App Store" version
@@ -947,7 +1076,7 @@ better-update app-store status        # editable / in-review / pending-release /
 better-update app-store submit        # submit the editable version for App Review (idempotent)
 better-update app-store cancel        # cancel the in-progress review submission
 better-update app-store release        # release a version that is "Pending Developer Release"
-better-update app-store reject        # developer-reject the in-review version, pulling it back from review
+better-update app-store reject        # alias of `cancel`
 better-update app-store review-detail set [--contact-email <e>] [--contact-first-name <f>] \
   [--contact-last-name <l>] [--contact-phone <p>] [--demo-account-name <n>] \
   [--demo-account-password <pw>] [--demo-required | --no-demo-required] [--notes <text>]
@@ -962,13 +1091,13 @@ better-update app-store info localize --locale en-US [--name <n>] [--subtitle <s
 better-update app-store info set-categories [--primary <ID>] [--secondary <ID>] \
   [--primary-subcategory-1 <ID>] [--primary-subcategory-2 <ID>] \
   [--secondary-subcategory-1 <ID>] [--secondary-subcategory-2 <ID>]
-better-update app-store categories list [--platform IOS|MAC_OS|UNIVERSAL|SERVICES]
+better-update app-store categories list [--platform ios|mac|tv|vision]
 
 # Age rating (authored from a JSON document)
 better-update app-store age-rating get
 better-update app-store age-rating set --from <file|json>
 
-# App Privacy nutrition label (declarative)
+# App Privacy nutrition label (declarative; cookie-only: Apple ID login, no --asc-api-key-id, not for CI)
 better-update app-store privacy get
 better-update app-store privacy set --from <file|json>    # array of { category, protection?, purpose? }
 better-update app-store privacy publish                    # make the label public
@@ -976,7 +1105,7 @@ better-update app-store privacy clear                      # delete every declar
 
 # Account inventory + commercial
 better-update app-store apps list                          # every app the ASC key can see (account-scoped)
-better-update app-store pricing show                       # current price schedule (base territory + manual prices)
+better-update app-store pricing show                       # current price schedule (base territory + manual customer prices)
 better-update app-store availability show                  # territories the app is available in (~175)
 better-update app-store territories list                   # every territory id + currency (account-scoped reference)
 better-update app-store availability set (--territories USA,GBR | --add USA --remove GBR)   # set availability
@@ -988,35 +1117,44 @@ better-update app-store apps create --name "<App Name>" --bundle-identifier com.
   [--sku <sku>] [--primary-locale en-US] [--company-name "<Seller>"]
 ```
 
-- **`version create`** uses `App.ensureVersionAsync` — idempotent (creates the editable version or renames
-  the current one), so re-running with the same version is a no-op.
+- **`version create`** is idempotent: it creates the editable version or renames the current one, so
+  re-running with the same version is a no-op.
 - **`version set`** mutates the editable version: `--build`/`--build-version` attaches a build (the latter
-  resolves an uploaded build by its CFBundleVersion), `--release-type`/`--earliest-release-date` control
-  when an approved version ships.
-- **`submit`** is idempotent: if a review submission is already in progress it is reported, not duplicated
-  (Apple allows one in-flight submission per app). Requires an editable version with a build attached.
-  **`cancel`** undoes it; **`reject`** developer-rejects the in-review version (gated on Apple's `canReject`).
+  looks the build number up within `--platform` and the target version), `--release-type`/`--earliest-release-date`
+  control when an approved version ships. With `--version`, the rename happens before the build is attached.
+- **`submit`** is idempotent: a submission that is waiting for or in review is reported with its state, not
+  duplicated (Apple allows one in-flight submission per app). After a rejection (`UNRESOLVED_ISSUES`) it marks
+  the rejected items as resolved and submits again. Requires an editable version with a build attached.
+  **`cancel`** (or its alias **`reject`**) pulls the submission back.
 - **`release`** only works on a version in "Pending Developer Release" (approved + set to manual release).
-- **`rollout`** targets the version awaiting release › live › editable, in that order. `start` enables a
-  7-day phased release; `complete` releases to 100% immediately.
+- **`rollout start`** enables a 7-day phased release on the version that goes out next: awaiting release › in
+  review › editable. It cannot start on a version that is already live. The other rollout commands act on the live
+  version while its phased release is `ACTIVE` or `PAUSED`, else on the next version that has one set up.
+  `complete` releases to 100% immediately.
 - **`info`** is the store-listing metadata (store name/subtitle/privacy URL/categories) on `AppInfo` — distinct
   from `version localize`, which is the per-version copy (release notes/description/keywords). Category ids come
-  from `app-store categories list`.
+  from `app-store categories list`. `info localize` needs `--name` for a locale the listing does not have yet.
+- `info localize`, `info set-categories`, `version localize`, `config push` and `review-detail set` write only what
+  you pass; everything else keeps its value.
 - **`age-rating set`** and **`privacy set`** are authored from a JSON document (`--from <file>` or inline JSON),
-  not a flag matrix. `privacy set` replaces all declarations, then `privacy publish` makes the label public.
+  not a flag matrix. Fields left out of the age-rating document keep their current answer; `null` clears
+  `kidsAgeBand` and `developerAgeRatingInfoUrl`. `privacy set` replaces all declarations, then `privacy publish`
+  makes the label public. The four `privacy` commands use an Apple ID session: run them on your own machine, and
+  never copy such a session into CI.
   `review-detail set` sources the demo password from `--demo-account-password` or
   `BETTER_UPDATE_DEMO_ACCOUNT_PASSWORD` (never echoed).
 - **`apps list`** is account-scoped (no app resolution — only `--profile`/`--asc-api-key-id`); `pricing show`
   and `availability show` are app-scoped and read-only. `pricing show` surfaces the base territory plus each
-  manual price's territory + price-point id (the price amount lives on the price point); it prints "no price
-  schedule" when the app was never priced. Setting price is out of scope (use ASC web).
+  manual price's territory, price-point id and customer price; it prints "no price schedule" when the app was
+  never priced. Setting price is out of scope (use ASC web).
 - **`apps create`** registers a new app record (`App.createAsync`) — **cookie-only** (Apple ID login, App
   Manager role); the bundle id must already be registered. `--company-name` defaults to your Apple team name.
   Apple's rejection codes (insufficient role / bundle id not registered / name taken) surface as hints.
-- **`availability set`** updates the app's territories via `App.updateAsync({ territories })` (Token/CI-safe):
+- **`availability set`** updates the app's territories (Token/CI-safe) and writes only the ones that change:
   `--territories` REPLACES the whole set; `--add`/`--remove` read-modify-write the current set (mutually
-  exclusive with `--territories`). It refuses to set zero territories (which would delist the app). Ids come from
-  `app-store territories list`.
+  exclusive with `--territories`). It refuses to set zero territories (which would delist the app) and any
+  id Apple does not know, in `--remove` too. Additions go first: when Apple refuses one, nothing is removed. Ids
+  come from `app-store territories list`.
 - **`config pull/push`** is the `eas metadata` parity aggregator over the editable version's **per-locale copy**
   only (release notes / description / keywords / promo text / marketing+support URLs). `pull` writes a JSON doc
   (stdout or `--out <file>`); `push --from <file|json>` applies it, skipping locales with no copy. Pricing,
@@ -1080,7 +1218,9 @@ better-update metadata previews upload --locale en-US --device IPHONE_67 --file 
   files (delete the set's screenshots, re-upload in **numeric-aware** name order, so `2.png` precedes
   `10.png`). `--dry-run` prints the plan without mutating anything; `--prune` additionally empties remote device
   sets that a **locally-present** locale does not declare (a locale absent from the tree is never touched). Two
-  directories that resolve to the same device (e.g. `iphone-67` + `APP_IPHONE_67`) are rejected. Apple uploads
+  directories that resolve to the same device (e.g. `iphone-67` + `APP_IPHONE_67`) are rejected. Every file is
+  checked before the first change, here and in the `upload` commands. When a locale fails, the ones already
+  running finish, later ones are not started, and the error names both groups. Apple uploads
   are native AssetAPI (reserve → PUT → commit → poll) — no altool shell-out — and each upload waits for processing.
 - **`screenshots upload`** appends to the device set; pass `--replace` to clear it first. Missing locales /
   device sets are created on demand. **`screenshots clear`** deletes a locale's screenshots (one device with
@@ -1111,7 +1251,8 @@ better-update credentials revoke asc-key [--id <localKeyId>] [--keep-local]   # 
 - **`bundle-id create`** registers a new App ID (`BundleId.createAsync`, Token/CI-safe). With `--app-clip` it
   creates an App Clip identifier (`{parent}.Clip`) under `--parent` — that path is **cookie-only** (Apple ID login).
 - **`revoke asc-key`** revokes the App Store Connect API key on Apple (`ApiKey.revokeAsync`, irreversible) and
-  deletes the local vault row (`--keep-local` keeps it). Cookie-only; prompts for which key if `--id` is omitted.
+  deletes the local vault row (`--keep-local` keeps it). Cookie-only. Without `--id` it asks which key and always confirms, even when only
+  one is stored.
 
 - **`capability enable`** validates `--capability` against Apple's `CapabilityType` and turns it `ON`. Capabilities
   with per-type option variants (Data Protection, iCloud, Sign In with Apple, Push) are enabled with their default
@@ -1123,7 +1264,7 @@ better-update credentials revoke asc-key [--id <localKeyId>] [--keep-local]   # 
 Apple device registration (UDIDs) for ad-hoc / development provisioning.
 
 ```bash
-better-update devices add [--udid <udid>] [--name <name>] [--device-class <IPHONE|IPAD|MAC|UNKNOWN>=IPHONE] \
+better-update devices add [--udid <udid>] [--name <name>] [--device-class <IPHONE|IPAD|MAC|UNKNOWN>] \
   [--apple-team-id <uuid>] [--invite] [--expires-in <ttl>=24h] [--no-qr]   # --udid direct, or --invite for a self-service URL
 better-update devices list [--device-class <…>] [--apple-team-id <uuid>] [--query <q>] [--enabled | --no-enabled] [--page <n>=1] [--limit <n>=20]
 better-update devices view <id>
@@ -1138,14 +1279,21 @@ better-update devices delete <id> [--yes]
 `--apple-team-id` or `--asc-api-key-id`; a team with no stored ASC key offers (interactively) to
 create one from an Apple ID login on the spot. Sync reconciles by UDID against the whole org roster:
 team-less devices (added without `--apple-team-id`) are pushed to Apple and **claimed** into the
-synced team, and a UDID Apple lists more than once is collapsed to one row.
+synced team, and a UDID Apple lists more than once is collapsed to one row. It pushes only devices that
+are enabled here. A device disabled on the Apple portal is neither imported nor registered again; the
+command names it. Macs are registered as macOS devices.
+
+Without `--device-class`, a `--udid` in UUID form (8-4-4-4-12) is registered as `MAC`, anything else and
+`--invite` as `IPHONE`. Pass `IPAD` for an iPad.
+
+`--expires-in` takes hours or days, `1h` to `168h` (`24h`, `7d`). `devices list --limit` is at most 100.
 
 ## Access control
 
 There are no `groups`/`policies` commands: access control is GitLab-style RBAC — fixed org roles
 (owner/admin/member) plus per-project roles (maintainer/developer/reporter). Human roles are managed
 in the web dashboard; robots are project-scoped (`credentials robot create --project/--role` above —
-one robot = one project + one role, fixed at creation). Org credentials must be **bound** to a
+one robot = one project, fixed at creation, + one role, which `robot update` can change). Org credentials must be **bound** to a
 project to be usable there (`credentials bindings` above; credential creation from project context
 auto-binds). See `references/access-control.md` for the model (including protected environments,
 protected credentials, and the build-time "must be bound" rule).
@@ -1154,26 +1302,45 @@ protected credentials, and the build-time "must be bound" rule).
 
 ```bash
 better-update webhooks list
-better-update webhooks create --name <name> --url <https-url> --events <csv> [--project-id <id>]
+better-update webhooks create --name <name> --url <url> --events <csv> [--project-id <id>]
 better-update webhooks view <id>
 better-update webhooks update <id> [--name <name>] [--url <url>] [--events <csv>] [--enable] [--disable]
 better-update webhooks delete <id> [--yes]
 ```
 
-Allowed `--events`: `update.published`, `build.completed`. The signing secret is returned **once** at
+**Webhook events are not delivered yet.** These commands only store the subscription, and say so on
+stderr. Do not build a workflow on one.
+
+Allowed `--events`: `update.published`, `build.completed`. `--url` is http or https. The signing secret is returned **once** at
 creation. `update` uses two separate boolean flags `--enable` / `--disable` to set the enabled state.
 
 ## Exit codes
 
-Use these in CI to branch on failure type.
+Use these in CI to branch on failure type. An answer the API does not declare (a 429 or a 5xx, also from
+a proxy) exits 1 with the tag `ServerError`, the status and the server's own message.
 
-| Code | Meaning                                                                                                                                                                                                               |
-| ---- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `0`  | Success.                                                                                                                                                                                                              |
-| `1`  | General failure (e.g. `fingerprint compare` mismatch; also resource-not-found / 404).                                                                                                                                 |
-| `2`  | Validation / usage error (unknown or bad flag, missing required arg — `UsageError` in `--json`; `fingerprint` resolution error; a prompt refused under `--json`/`--non-interactive`/CI, incl. `login` without a TTY). |
-| `3`  | Auth required or expired.                                                                                                                                                                                             |
-| `4`  | Project not linked (run `init`); also Apple Developer auth / interactive-prohibited in the Apple-portal commands (`apple login`, `credentials generate push-key`/`asc-key`/`merchant-id`, `credentials revoke`).      |
-| `5`  | Missing signing credentials (`build`, `credentials regenerate-profile`) or a missing/invalid `credentials.json` (`credentials sync`).                                                                                 |
-| `6`  | Tooling/build failure: `doctor` check failed, plus local build / keychain / provisioning / native-run / credential-generation failures and filesystem errors.                                                         |
-| `7`  | Publish/upload pipeline failure (artifact reserve/upload/complete, presigned-URL expiry, env export, bsdiff/patch generation, `update publish`).                                                                      |
+A request to the server gets 60 seconds for its whole answer. Reads are sent again after a dropped
+connection or a timeout. So are the steps of a build upload or a publish that the server takes twice
+without harm: reserving the build, completing it and its install artifact, debug artifacts, Sparkle
+deltas and sourcemap, and registering the assets of an update. Any other write, `submit` included, is
+sent again only when it never left (connection refused, unknown host): after another failure the
+message says "The server may have applied this change already". Look (`update list`, `webhooks list`,
+…) before you run such a command again, or you may do it twice.
+
+Two failures come from outside the command. `CliRetiredError` (exit 1): the server no longer accepts
+this CLI version, so upgrade it. `EarlyExitError` (exit 1): the project's `app.config.js`, or something
+it loads, called `process.exit` or threw after it returned; stderr has what it printed.
+
+When stdout goes to a file that cannot take the output (a full disk), the command says so on stderr and
+exits 1, although it did its work.
+
+| Code | Meaning                                                                                                                                                                                                                      |
+| ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0`  | Success.                                                                                                                                                                                                                     |
+| `1`  | General failure (e.g. `fingerprint compare` mismatch; also resource-not-found / 404).                                                                                                                                        |
+| `2`  | Validation / usage error (unknown or bad flag, missing required arg — `UsageError` in `--json`; `fingerprint` resolution error; a prompt refused under `--json`/`--non-interactive`/CI, incl. `login` without a TTY).        |
+| `3`  | Auth required or expired (also a refused robot token); `build` / `update publish` with uncommitted changes, or a failing `git status`, and no `--allow-dirty`.                                                               |
+| `4`  | Project not linked (run `init`); also Apple Developer auth / interactive-prohibited in the Apple-portal commands (`apple login`, `credentials generate push-key`/`asc-key`/`merchant-id`, `credentials revoke`).             |
+| `5`  | Missing signing credentials (`build`, `credentials regenerate-profile`), `submit` with no upload credentials, a missing/invalid `credentials.json`, or a `credentials sync pull` that cannot tell which credential to write. |
+| `6`  | Tooling/build failure: `doctor` check failed, plus local build / keychain / provisioning / native-run / credential-generation failures and filesystem errors.                                                                |
+| `7`  | Publish/upload pipeline failure (artifact reserve/upload/complete, presigned-URL expiry, env export, bsdiff/patch generation, `update publish`).                                                                             |

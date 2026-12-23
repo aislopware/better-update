@@ -34,6 +34,9 @@ better-update credentials upload-asc-key --p8 ./AuthKey_XXXX.p8 --key-id <id> --
 better-update credentials upload-asc-key --p8 ./AuthKey_XXXX.p8 --key-id <id>
 ```
 
+Pass `--apple-team-identifier` with an ASC key: a key stored without its team cannot issue certificates
+or profiles in the interactive flows.
+
 `--type` values and their required extra flags:
 
 | Platform | `--type`                     | Required extras                                                             |
@@ -63,6 +66,13 @@ the kind off the certificate's own subject (`Certificate type` column of `creden
 are org-scoped only — they bind to no bundle configuration, and the server refuses to bind one to an
 iOS bundle configuration. A stored `DEVELOPER_ID_APPLICATION` cert is what `macos sign` /
 `macos notarize` consume (see `references/cli.md#macos`).
+
+A development certificate stored before its kind was recorded, or uploaded by an older CLI, is stored as
+a distribution certificate. The CLI still recognises it when a stored development profile names it, and
+nothing needs doing. Otherwise keep a copy with `better-update credentials download`, remove it with
+`better-update credentials remove`, then upload it again: uploading without removing it first fails with
+409, because the serial number already exists. Removing it unbinds it from every bundle configuration and
+profile that uses it, so set those up again afterwards.
 
 Uploading a keystore runs `keytool -list -rfc` locally and records the signing certificate's MD5 /
 SHA-1 / SHA-256 fingerprints and its **expiry** alongside the encrypted keystore — the server never
@@ -101,7 +111,9 @@ a new project appears). `bindings list` shows these with scope `all projects`; t
 an "All projects" chip and offers the same toggle in the credential's "Manage projects" dialog.
 `remove --all-projects` only drops the org-wide binding — explicit per-project bindings (if any)
 keep applying. An org-wide-bound `appleTeam` covers all of its child credentials and devices in
-every project, exactly like per-project bindings.
+every project, exactly like per-project bindings. Only an org admin can delete a credential bound this way,
+and any member who creates a project can download it, **protected or not** (decrypting still needs vault
+access): bind one that must stay restricted to named projects.
 
 **Bulk re-bind with `plan`**: `bindings plan` derives, from the org's existing iOS bundle
 configurations and Android build-credential groups, which bindings those configs rely on, and shows
@@ -166,7 +178,8 @@ better-update credentials generate gsa-key [--file <path>] [--purpose fcm|play] 
 
 `AD_HOC`/`DEVELOPMENT` profiles cover **all enabled devices of the team** by default: the CLI
 pull-reconciles Apple's device list into better-update, registers better-update-only devices on the
-portal, and fingerprints the roster's UDIDs so the server can detect drift. Pass `--device-ids` (device
+portal, and fingerprints the roster's UDIDs so the server can detect drift. `--json` lists devices the
+profile cannot cover in `unprovisionableDevices`. Pass `--device-ids` (device
 row ids) only to hand-pick a subset — such profiles are stored _unmanaged_ and never auto-regenerate.
 APNs push keys and ASC API keys
 are created via **Apple ID login (2FA), not the ASC API** — `generate asc-key` bootstraps the very
@@ -174,6 +187,10 @@ credential the other ASC-API generators consume, so it needs no pre-existing `--
 IDs prefer a configured ASC API key and only fall back to Apple ID login. Apple caps
 a team at 2 APNs keys; at the limit the CLI offers an interactive revoke + retry. Omitted args fall back
 to interactive prompts where sensible.
+
+Apple hands out a new private key once. When the CLI created one but could not store it, it saves the key
+in the current directory, readable only by you (`.p12` with a separate `.p12.password`, or `.p8`), and
+prints the command that stores it. Run that, then delete the files.
 
 ## Regenerate / configure / sync
 
@@ -183,7 +200,7 @@ better-update credentials configure [--platform <ios|android>] [--bundle <id>] [
   [--distribution ad-hoc|app-store|development|enterprise] [--rebind] \
   [--bind-push-key <id>] [--bind-asc-key <id>] [--bind-fcm-gsa <id>]
 better-update credentials sync push [--platform ios|android|all]                               # local credentials.json → server
-better-update credentials sync pull [--platform ios|android|all] [--keys-dir <dir>] [--skip-gitignore]   # server → local credentials.json
+better-update credentials sync pull [--platform ios|android|all] [--profile <name>] [--keys-dir <dir>] [--skip-gitignore]   # server → local credentials.json
 ```
 
 - `regenerate-profile` re-issues provisioning profiles via the ASC API (`--all` does every iOS bundle
@@ -211,18 +228,44 @@ better-update credentials sync pull [--platform ios|android|all] [--keys-dir <di
   it (or the `build` first-run wizard) walks multiple signed targets (main app + extensions), the
   shared answers — setup path, distribution certificate, ASC key — are asked once for the first
   target and reused; only the per-bundle provisioning-profile questions repeat.
-- `sync` bridges a local `credentials.json` (EAS-style) with the server vault.
+- `sync` bridges a local `credentials.json` (EAS-style) with the server vault. `sync pull` takes what is
+  configured for **this** project, or else a single credential that is not tied to another project, never
+  the newest in the organization:
+  - `--profile <name>` picks the iOS distribution type from that eas.json build profile. An app with both
+    app-store and ad-hoc credentials needs it in CI.
+  - Several candidates: it asks. Without prompts it exits 5, lists them and writes nothing. Run
+    `credentials configure` for the project, or pass `--profile` or `--platform`.
+  - An ambiguous push, App Store Connect or Google key is left out with a warning (`warnings` in `--json`).
+    `--platform all` also skips, with a warning, a platform the project names no app id for.
+  - An existing `credentials.json` is merged: other sections and unknown keys stay.
+  - `--keys-dir` must be inside the project unless `--skip-gitignore` is passed.
+  - Credentials of a protected Apple team need a maintainer to run `credentials configure` first. A pull
+    also stops while a vault rotation is pending, as builds do.
+- A headless build sets up app extensions the server does not know yet, when the main app has an App Store
+  Connect key: they get the main app's certificate. An App Clip's App ID must exist first
+  (`credentials bundle-id create --app-clip`), every bundle must be bound to the main app's certificate, and
+  `--freeze-credentials` still fails instead of creating anything.
 
 ## Revoke
 
 ```bash
 better-update credentials revoke distribution-certificate --id <id> [--asc-key-id <id>] [--keep-local]
 better-update credentials revoke push-key [--id <local-id>] [--keep-local]
+better-update credentials revoke asc-key [--id <local-id>] [--keep-local]
 ```
 
 For `revoke distribution-certificate`, the id is the **`--id` flag** (not a positional). `--asc-key-id`
-is optional (prompts when omitted and multiple keys exist). `--keep-local` revokes upstream on Apple
-but keeps the stored record; a key already gone from the portal is still deleted locally.
+defaults to the stored key of the certificate's Apple team; the command asks when there are several, or
+only keys without a team, and fails when only other teams have keys. `revoke push-key` and `revoke asc-key`
+without `--id` always ask for confirmation, so CI must pass `--id`, which runs without a prompt.
+
+`--keep-local` revokes upstream on Apple but keeps the stored record. A credential Apple no longer lists is
+deleted locally only when the team that was asked is known to own it. Otherwise the command fails and keeps
+the stored copy, because the credential may still be live on its own team.
+
+A credential bound to all projects can only be deleted by an org admin. For anyone else the command stops
+before it revokes anything: ask an admin to run it, or pass `--keep-local` to revoke it only at Apple and
+let an admin delete the stored copy.
 
 ## First-build interactive binding
 
@@ -256,7 +299,7 @@ better-update credentials robot list                           # active org's ro
 better-update credentials robot update <id> [--name <name>] [--role maintainer|developer|reporter]
 #                                                              # rename / change role in place (project fixed; audit-logged)
 better-update credentials robot rotate <id> [--identity <key>] # re-mint the bearer only
-better-update credentials robot revoke <id> [--yes]            # bearer stops auth; excludes + rotates the vault(s) it held access to
+better-update credentials robot revoke <id> [--yes]            # bearer stops auth; then rotates the vault(s) it held access to
 better-update credentials robot grant-env <id>                 # enroll an existing robot into the env vault (post-cutover; idempotent)
 
 # Credential→project bindings (org admin) — where org credentials may be used
@@ -275,10 +318,10 @@ better-update credentials device link [<device>] [--yes] # self-link another of 
 better-update credentials access list
 better-update credentials access grant <recipient> [--yes]      # grants BOTH vaults post-cutover (credentials + env)
 better-update credentials access grant-env <recipient> [--yes]  # env vault only — backfill a recipient granted before `grant` covered both (idempotent)
-better-update credentials access revoke <recipient> [--yes]
-better-update credentials access rotate [--yes]          # rotate the vault key (e.g. after a revoke)
-better-update credentials access recover [--key AGE-SECRET-KEY-1…]   # recover using the offline recovery key
-better-update credentials access recovery rotate [--yes]            # mint a new offline recovery key
+better-update credentials access revoke <recipient> [--yes]     # removes it from every vault it can open and rotates those
+better-update credentials access rotate [--yes]          # rotate the credentials vault key
+better-update credentials access recover [--key AGE-SECRET-KEY-…]   # restore this device on both vaults with the offline recovery key (hidden prompt without --key)
+better-update credentials access recovery rotate [--yes]            # mint a new offline recovery key for both vaults
 
 # Local cached-key session (so you aren't prompted every command)
 better-update credentials unlock [--duration 15m|2h|1h30m]   # cache the vault key (and the env-vault key, post-cutover) in the OS keychain (default 15m, max 24h)
@@ -296,13 +339,32 @@ The credentials vault and the env vault cache **independently**, but a single co
 (`access grant`, `account create`, a build that reads credentials then env values) still asks for the
 passphrase **once**: the opened identity is reused in memory for the rest of that run.
 
+A command that says the device identity "cannot be read" or "cannot be used" has found
+`~/.better-update/identity.json` with wrong permissions, damaged, or written by a newer CLI. The file may
+hold the only copy of this device's key: fix its owner or permissions, restore it, or upgrade the CLI.
+`identity create` refuses to replace it. Remove it only when the key is given up.
+
 Typical onboarding: `identity init` (first person in the org) → teammates run `identity create` and
 an owner runs `access grant <recipient>` → each person `unlock`s to cache their key for a session.
 Post-cutover, `access grant` wraps **both** vault keys (credentials + env) to the recipient
 (best-effort on the env half: a failure prints the `access grant-env` command to run later). A device
 that can read credentials but hits _"This device isn't an env-vault recipient"_ on `env` commands was
-granted before this — backfill it with `access grant-env <recipient>`. When someone leaves,
-`access revoke <recipient>` then `access rotate` (and `env-vault rotate` if flagged).
+granted before this — backfill it with `access grant-env <recipient>`. When someone leaves, run
+`access revoke <recipient>`: it rotates both vaults, so no separate rotate is needed. After removing a
+member in the dashboard, the server asks for `access rotate` (and `env-vault rotate`) instead.
+
+- A 409 from `access rotate` or `env-vault rotate` that says values or recipients changed means someone
+  wrote at the same time. Nothing was changed: run it again.
+- A rotation that says stored secrets do not open with the current key lists them. What was stored under
+  another key cannot be recovered. If the error says that some were stored under the current version, try
+  the rotation on another device with vault access first. Then delete each as printed, run the rotation
+  again, and store them again.
+- For an environment variable in that list, the unreadable part may be only an old revision. Save the
+  current value first: `env get <KEY> --environment <name> --include-sensitive`, or reveal it in the web
+  console if it is a global variable or `env get` fails on another one. Then delete the variable itself:
+  a new value keeps the unreadable revision.
+- An older CLI's `recovery rotate` covered only the credentials vault. An organization that used it must
+  run `access recovery rotate` once more, or the new recovery key does not open the env vault.
 
 ### CI / robot accounts (`BETTER_UPDATE_ROBOT`)
 
@@ -335,11 +397,13 @@ Because the keypair is generated in-process, there is no third-party public key 
 `robot create` grants vault access directly without the out-of-band fingerprint confirmation that
 `access grant` requires.
 
-Minting only takes **Maintainer on the project**; the vault **grant** additionally takes an **org
-admin who is a vault recipient** (`vaultAccess:*` is an org-admin rule). A plain Maintainer running
-`robot create` still gets the robot and the one-time bundle — the grant step degrades to
-_"Registered but not granted"_ and hands off `credentials access grant <robot-id>` for an org admin
-to run later. In short: a Maintainer can mint an OTA-publishing robot; making it
+Minting only takes **Maintainer on the project**; the vault **grant** additionally takes an **org admin who
+is a vault recipient** (`vaultAccess:*` is an org-admin rule). A plain Maintainer running `robot create`
+still gets the robot and the one-time bundle — the grant step degrades to _"Registered but not granted"_
+and prints the `credentials access grant <vault-key-id>` command for an org admin to run later. The
+argument is the robot's **vault key**, not the robot id: `Vault key id` in the output,
+`userEncryptionKeyId` in the `--json` of `robot create` and `robot list` (the plain `robot list` table does
+not show it), or the key's fingerprint. In short: a Maintainer can mint an OTA-publishing robot; making it
 credential-decrypting takes an admin.
 
 The vault is unlocked **before** the robot is minted. If this device holds vault access but cannot
@@ -373,10 +437,21 @@ project creation), though org-global env-var READS work with developer+. A typic
 `developer` (or `maintainer`, if it must publish into protected environments) on the project it
 ships.
 
-Revoke a robot with `credentials robot revoke <id>` — its bearer stops authenticating immediately
-and, if it held credentials-vault and/or env-vault access, each is excluded and that vault rotated
-too (the revoking device must itself be able to unlock the vault(s) being rotated; a mid-way
-failure is safe to re-run). Rotate its bearer alone with `credentials robot rotate <id>` (its
+Revoke a robot with `credentials robot revoke <id>`. Its bearer stops at once, the server drops its vault
+access and revokes its key, and the CLI then rotates each vault it could open. **Until that rotation,
+credential downloads (and env reads) stop for the whole organization**, builds included; without `--yes`
+the command warns first and, when prompts are allowed, asks before it revokes. A run without prompts (CI,
+`--json`, `--non-interactive`) is not asked and revokes. Deleting the robot's project does the same on the
+server.
+
+- A caller who is not an org admin gets exit 0 with `rotationPending: true` and the `commands` an admin
+  must run.
+- When a rotation fails half way, the command exits non-zero and names those commands. Run them; do not
+  run `robot revoke` again, because the robot is already gone.
+- Rotation does not recall what the robot already downloaded. After a real leak, also replace the
+  certificates and keystores.
+
+Rotate its bearer alone with `credentials robot rotate <id>` (its
 vault identity is left untouched); pass `--identity <its current age private key>` to get a fresh
 full `BETTER_UPDATE_ROBOT` bundle back. The flag requires the key as its value (a bare
 `--identity` errors before rotating) — the server never stores the private key, so it cannot be

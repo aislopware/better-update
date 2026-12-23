@@ -115,7 +115,9 @@ markRotationPending(params: {
 ```
 
 `rotate` (existing) additionally sets `rotation_pending = 0, rotation_pending_since = NULL`
-inside its CAS batch — so the flag clears atomically with the version bump.
+inside its CAS batch — so the flag clears atomically with the version bump. It may re-wrap only to
+keys that hold a wrap at the current version, plus unrevoked recovery keys, so a recipient dropped
+while an admin prepared the rotation does not come back with it.
 
 > Dropping the wrap is **necessary but not sufficient**: it stops `getWrap` from handing the
 > departed device a fresh wrap, but their _cached_ key still matches the live vault until the
@@ -141,6 +143,11 @@ if the vault isn't bootstrapped yet (`getVault === null`), steps 2–4 are a no-
 > update a policy document (drops `vaultAccess` tokens — affects every attachee), delete a
 > policy (cascades). Covered in §3.6 / S6 via one authoritative reconcile primitive rather than
 > six bespoke diffs. **Decision: yes, cover it** (§5.3).
+
+As built, a removal runs in this order, so that a failure part of the way can be sent again: drop the
+wraps, delete the member row together with its project roles (one batch), sweep once more (§3.6), then
+write the audit entry. An owner first gives up the role in one statement that needs another owner to
+exist (`MemberRepo.releaseOwner`), so two owners who remove each other cannot both succeed.
 
 ### 3.4 The read-block while `rotation_pending` (the "block until rotate" decision)
 
@@ -189,8 +196,24 @@ It reuses `resolveEffectiveStatements({ organizationId, memberId })` (already in
 PolicyRepoLive`) to recompute access off-request. The six mutation sites simply **fire** the
 reconcile after their write (fire-and-forget, like audit logging) — none compute a diff. A
 whole-org sweep naturally handles the fan-out case (a policy-document edit that strips
-`vaultAccess` from many members at once). Org-owned `recovery`/`machine` wraps are **exempt**
-(not user-scoped; managed only via explicit `rotate`/revoke).
+`vaultAccess` from many members at once). It covers **device and account** wraps, reads all owners
+and their roles in one query, and logs a failure instead of failing the request that fired it. The
+next role change retries. Setting a project role also fires it, `POST …/members` with role `reporter`
+included, because that can be a downgrade.
+
+Each person's drop is on its own: one that fails is logged and does not hold up the others.
+
+Org-owned `recovery` wraps are **exempt** (not user-scoped). Revoking a robot or deleting its project
+drops the robot's wraps itself, in the same batch as the robot row, and marks `rotation_pending`. The
+sweep only drops `machine` wraps whose key is revoked.
+
+**Grants that meet a revocation.** `addWrap`, `addEnvWrap` and the env-vault cutover store a wrap only
+if, in that same statement, the key is not revoked and its owner is still a member; otherwise a grant
+answers `409`. A member who loses vault access by a role change stays a member, so a grant to a
+person's key is followed by the sweep. For the same reason a grant to a member without vault access is
+refused with `400`: the sweep would take the wrap back and flag the vault. `rotate` does not refuse a
+holder whose key was revoked, as an organization with such a wrap could then not rotate at all; for a
+`machine` key it leaves the wrap out of the new version instead.
 
 > **Removal vs downgrade.** Removal (§3.3) is the cheap special case: the member row is already
 > gone, so the targeted `dropDeviceWrapsForUser(userId)` drops unconditionally — no statement
@@ -203,14 +226,14 @@ missed trigger still converges the next time an admin looks at the vault.
 
 ## 4. Implementation slices
 
-| Slice  | Scope                                                                                                                                                                                                                                                          | Verify                                                                              | Status  |
-| ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ------- |
-| **S1** | Migration `0064`: `rotation_pending` (+ `_since`, `_reason`) on `org_vaults`; regen schema.                                                                                                                                                                    | `bun run lint`                                                                      | ✅ done |
-| **S2** | `OrgVaultRepo.dropDeviceWrapsForUser` (org-scoped drop + last-org global revoke + mark pending); `rotate` clears the flag (CAS).                                                                                                                               | integration `org-vault.test.ts`                                                     | ✅ done |
-| **S3** | `members.remove` hook (drop wraps + revoke device keys + mark pending + audit); `MemberRow.userId`.                                                                                                                                                            | integration + e2e                                                                   | ✅ done |
-| **S4** | `assertVaultRotationNotPending` gate on `buildCredentials.resolve` + `env-vars.export` (Option A; `getWrap`/`listCredentialDeks` stay open to allow the rotation).                                                                                             | unit gate test + e2e                                                                | ✅ done |
-| **S5** | Surface flag in `GET /api/vault` (`rotationPending`/`Since`/`Reason`) + web "Rotation required" banner (`vault-access.tsx`) + CLI `credentials access list` warning.                                                                                           | unit (mapper) + lint                                                                | ✅ done |
-| **S6** | Downgrade coverage — `reconcileVaultRecipients` (§3.6) fired from the IAM-mutation sites (policy detach member/group, group remove-member, group delete, policy update-doc, policy delete); `MemberRepo.findAuthRoleByUser` mirrors the owner/superadmin gate. | integration (reconcile drops viewer/non-member, keeps owner/dev) + policy-authz e2e | ✅ done |
+| Slice  | Scope                                                                                                                                                                                                                                                                             | Verify                                                                              | Status  |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ------- |
+| **S1** | Migration `0064`: `rotation_pending` (+ `_since`, `_reason`) on `org_vaults`; regen schema.                                                                                                                                                                                       | `bun run lint`                                                                      | ✅ done |
+| **S2** | `OrgVaultRepo.dropDeviceWrapsForUser` (org-scoped drop + last-org global revoke + mark pending); `rotate` clears the flag (CAS).                                                                                                                                                  | integration `org-vault.test.ts`                                                     | ✅ done |
+| **S3** | `members.remove` hook (drop wraps + revoke device keys + mark pending + audit); `MemberRow.userId`.                                                                                                                                                                               | integration + e2e                                                                   | ✅ done |
+| **S4** | `assertVaultRotationNotPending` gate on `buildCredentials.resolve` + `env-vars.export` (Option A; `getWrap`/`listCredentialDeks` stay open to allow the rotation).                                                                                                                | unit gate test + e2e                                                                | ✅ done |
+| **S5** | Surface flag in `GET /api/vault` (`rotationPending`/`Since`/`Reason`) + web "Rotation required" banner (`vault-access.tsx`) + CLI `credentials access list` warning.                                                                                                              | unit (mapper) + lint                                                                | ✅ done |
+| **S6** | Downgrade coverage — `reconcileVaultRecipients` (§3.6) fired from the IAM-mutation sites (policy detach member/group, group remove-member, group delete, policy update-doc, policy delete); `OrgVaultRepo.listRecipientOwners` returns the roles the owner/superadmin gate needs. | integration (reconcile drops viewer/non-member, keeps owner/dev) + policy-authz e2e | ✅ done |
 
 > **Deferred (optional):** a periodic/scheduled reconcile backstop. The original spec floated an
 > admin-read backstop on `GET /api/vault`, but making a GET mutate state (drop wraps) is a REST

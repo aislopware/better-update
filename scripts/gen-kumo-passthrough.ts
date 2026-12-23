@@ -25,7 +25,6 @@ const COMPONENTS = [
   "chart",
   "checkbox",
   "clipboard-text",
-  "code",
   "collapsible",
   "combobox",
   "command-palette",
@@ -48,7 +47,6 @@ const COMPONENTS = [
   "select",
   "sensitive-input",
   "sidebar",
-  "surface",
   "switch",
   "tabs",
   "text",
@@ -64,8 +62,9 @@ const COMPONENTS = [
 // it, so ours composes the controlled calendar behind it instead. It ships no
 // default toast
 // manager and no `toast.success` / `toast.error` sugar, its `Field` takes only
-// the structured error shape its `Input` normalizes, its `Dialog` is the bare
-// popup — no header, footer, dismiss control or padding — its `Table` leaves
+// the structured error shape its `Input` normalizes, its `Dialog` is deprecated
+// for `LayerDialog` — whose fixed Title/Body/Actions children do not fit our
+// composition, so ours is built on the primitives — its `Table` leaves
 // the scroll container and the row hover to the caller, its `Badge` rings
 // itself whenever any ancestor link is hovered (ours are status markers inside
 // linked rows and cards, never links), its `Separator` is Base UI's unstyled
@@ -79,7 +78,9 @@ const COMPONENTS = [
 // Kumo deprecated `MenuBar` in 2.12 in favour of `Tabs variant="segmented"`, so
 // a pass-through to it is a trap that disappears at the next major, and
 // `TableOfContents` only has meaning on a long prose page — the docs site this
-// app once had is gone, and the dashboard has none.
+// app once had is gone, and the dashboard has none. `code` and `surface` went the
+// same way: both are deprecated, in favour of `@cloudflare/kumo/code` and
+// `LayerCard`, and nothing imported either.
 
 /** Base UI primitives Kumo re-exports without styling them. */
 const PRIMITIVES = ["scroll-area", "toggle", "toggle-group"];

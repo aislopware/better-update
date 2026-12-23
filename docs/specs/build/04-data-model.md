@@ -161,6 +161,8 @@ CREATE TABLE env_vars (
 CREATE INDEX idx_builds_project ON builds(project_id, created_at DESC);
 CREATE INDEX idx_builds_platform ON builds(project_id, platform, created_at DESC);
 CREATE INDEX idx_builds_runtime ON builds(project_id, runtime_version);
+CREATE INDEX idx_builds_fingerprint ON builds(project_id, fingerprint_hash, created_at DESC, id DESC) WHERE fingerprint_hash IS NOT NULL;
+CREATE INDEX idx_builds_app_version ON builds(project_id, app_version);
 
 -- Vault / encryption-key indexes (per-type credential table indexes live in migrations 0017+)
 CREATE INDEX idx_user_encryption_keys_user ON user_encryption_keys(user_id) WHERE user_id IS NOT NULL;
@@ -180,7 +182,7 @@ There is no queued/building/failed lifecycle. The upload flow works as:
 
 1. `POST /api/builds` **reserves** a build ID and R2 staging key. The reservation (build ID, metadata, org context) is stored in a **KV namespace** (`BUILD_RESERVATIONS`) with a **3-hour TTL** — longer than the 2-hour presigned URL expiry to allow for the `/complete` call after upload finishes. **No D1 row is inserted yet.**
 2. CLI uploads artifact directly to R2 at a **staging key** (`staging/{org_id}/{build_id}.{ext}`) via the presigned URL.
-3. `POST /api/builds/:id/complete` reads the reservation from KV, verifies the R2 staging object exists and matches the expected size, **copies** it to the final key (`artifacts/{org_id}/{build_id}.{ext}`), inserts `builds` and `build_artifacts` rows in D1 atomically (if D1 fails, deletes the copied final object as compensating rollback), then deletes the staging object and KV reservation.
+3. `POST /api/builds/:id/complete` reads the reservation from KV, verifies the R2 staging object exists and matches the expected size, **copies** it to the final key (`artifacts/{org_id}/{build_id}.{ext}`), inserts `builds` and `build_artifacts` rows in D1 atomically, then deletes the staging object and, last, the KV reservation. A `/complete` that failed or lost its response can be sent again: it finishes what is left and returns the stored build.
 
 If the CLI never calls `/complete` (crash, timeout), only an orphaned R2 staging object and an expiring KV entry remain — no dangling D1 rows. The daily Cron handler cleans up R2 objects under `staging/` older than 2 hours.
 

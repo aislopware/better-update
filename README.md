@@ -35,7 +35,7 @@ what makes a self-hosted release server cheap enough to be worth self-hosting.
 
 - Expo Updates protocol-compatible update server with code signing
 - Branches and channels for routing devices to releases
-- Staged rollouts, rollback, revert, republish, and channel promotion
+- Staged rollouts, rollback, revert, republish, and channel promotion (signed updates are signed again as they are promoted)
 - Fingerprint-based compatibility matrix between builds and updates
 - Update insights and per-device tracking
 
@@ -44,7 +44,7 @@ what makes a self-hosted release server cheap enough to be worth self-hosting.
 - Local iOS and Android build pipeline mirroring EAS Build, driven by your existing `eas.json` + `app.json` — no separate config format
 - Isolated staging builds (fresh install in a temp dir, frozen lockfile)
 - Beyond Expo: bare React Native, Kotlin Multiplatform, and custom-command projects via project-type detection
-- Store submission from the CLI: App Store upload (altool) and Google Play upload, with submission tracking on the server
+- Store submission from the CLI: App Store upload (Apple's Build Upload API, or altool) and Google Play upload, with submission tracking on the server
 
 ### Credentials and secrets
 
@@ -54,10 +54,11 @@ what makes a self-hosted release server cheap enough to be worth self-hosting.
 
 ### Teams and access control
 
-- Multi-org teams with GitHub OAuth or email/password sign-in
-- IAM with policies and groups: default-deny, path-scoped permissions for members and API keys
+- Multi-org teams with GitHub or Google sign-in
+- Organization roles (owner, admin, member) and per-project roles (maintainer, developer, reporter), with protected environments and credentials
 - User-defined environments alongside built-in development/preview/production
-- Audit log, analytics, webhooks, scoped API keys
+- Audit log, analytics, and project-scoped robot accounts for CI
+- Webhooks: subscriptions are stored, but events are not delivered yet
 
 ## Deploy your own instance
 

@@ -315,7 +315,7 @@ block. Place `ac`/`roles`/`dynamicAccessControl` alongside the existing
 organization({
   allowUserToCreateOrganization: async (user) => isUserApprovedOrAdmin(env.DB, user.id),
   organizationLimit: 5,
-  membershipLimit: 100,
+  membershipLimit: 99,
   creatorRole: "owner",
   ac,                                   // L1: our AccessControl instance
   roles: acRoles,                       // L1: owner/admin/developer/viewer assignable
@@ -693,7 +693,7 @@ Replace the session-branch role handling. Current code:
 ```ts
 const member = yield * getActiveMember(headers);
 if (!member || !isRole(member.role)) {
-  return yield * new Unauthorized({ message: "Not a member of the active organization" });
+  return yield * new Forbidden({ message: "Not a member of the active organization" });
 }
 return {
   // …
@@ -708,7 +708,7 @@ New logic (resolve ONCE, cache into context):
 ```ts
 const member = yield * getActiveMember(headers);
 if (!member) {
-  return yield * new Unauthorized({ message: "Not a member of the active organization" });
+  return yield * new Forbidden({ message: "Not a member of the active organization" });
 }
 
 // member.role may be a built-in name OR a custom-role name (or a comma-joined

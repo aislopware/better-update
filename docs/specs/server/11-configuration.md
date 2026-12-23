@@ -6,7 +6,7 @@
 | ------------------- | ------------------------------------------------ |
 | `name`              | `better-update-server`                           |
 | `entrypoint`        | `src/index.ts`                                   |
-| `compatibilityDate` | `2026-10-23` (Node.js compatibility is built in) |
+| `compatibilityDate` | `2026-12-17` (Node.js compatibility is built in) |
 
 **Bindings:**
 

@@ -86,7 +86,7 @@ identity.
 passphrase ──argon2id──► KEK (local only)
                           │ seals/opens
                           ▼
-        identity private key (X25519)  ── ~/.better-update/identity.json (encrypted at rest)
+        identity private key (age)     ── ~/.better-update/identity.json (encrypted at rest)
                           │ public half registered on server
                           ▼
         org vault key (32 bytes, symmetric)
@@ -97,7 +97,7 @@ passphrase ──argon2id──► KEK (local only)
         per-credential DEK (32 bytes)  ──► AES/XChaCha20 of the credential blob (in R2)
 ```
 
-1. **Identity key pair** — one X25519 key pair per device/install. The private key lives only on that
+1. **Identity key pair** — one age key pair per device/install. The private key lives only on that
    machine, encrypted at rest with a key derived from the user's passphrase (Argon2id). The public
    half (an `age1...` recipient string) is registered on the server. Each machine, and each CI runner,
    is its own recipient.
@@ -118,15 +118,15 @@ passphrase ──argon2id──► KEK (local only)
 All cryptography runs in the Node CLI. The server only stores and relays opaque base64 — it links no
 crypto library for credential material.
 
-| Concern                                                          | Library                                                                                               | Notes                                                     |
-| ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| Wrap vault key → recipient public keys (X25519, multi-recipient) | [`age-encryption`](https://github.com/FiloSottile/typage) (typage)                                    | Standardized age construction; do not hand-roll ECIES     |
-| AEAD for credential blobs + DEK wrapping                         | [`@noble/ciphers`](https://github.com/paulmillr/noble-ciphers) — `xchacha20poly1305` + `managedNonce` | 24-byte nonce, random-safe                                |
-| Passphrase KDF for the identity key at rest                      | [`@noble/hashes`](https://github.com/paulmillr/noble-hashes) — `argon2id`                             | Node has no Argon2 built in                               |
-| OS-keychain caching of the unlocked vault key                    | [`@napi-rs/keyring`](https://github.com/Brooooooklyn/keyring-node)                                    | Prebuilt binaries (no node-gyp); `keytar` is unmaintained |
+| Concern                                                       | Library                                                                                               | Notes                                                 |
+| ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| Wrap vault key → recipient public keys (age, multi-recipient) | [`age-encryption`](https://github.com/FiloSottile/typage) (typage)                                    | Standardized age construction; do not hand-roll ECIES |
+| AEAD for credential blobs + DEK wrapping                      | [`@noble/ciphers`](https://github.com/paulmillr/noble-ciphers) — `xchacha20poly1305` + `managedNonce` | 24-byte nonce, random-safe                            |
+| Passphrase KDF for the private keys at rest                   | `node:crypto` (CLI), [`@noble/hashes`](https://github.com/paulmillr/noble-hashes) (web console)       | Argon2id; both give identical output                  |
+| OS-keychain caching of the unlocked vault key                 | `Bun.secrets` (built into Bun)                                                                        | No package to install                                 |
 
-`age-encryption` depends only on the same `@noble/*` family, so the whole stack is pure-JS, audited,
-and free of native build steps — except `@napi-rs/keyring`, which ships prebuilt platform binaries.
+`age-encryption` depends only on the same `@noble/*` family, so the npm stack is pure-JS, audited,
+and free of native build steps.
 
 The shared crypto lives in the `@better-update/credentials-crypto` package (encrypt/decrypt, wrap/
 unwrap, identity seal/open, on-disk formats). Wire schemas (the request/response shapes) live in
@@ -134,18 +134,24 @@ unwrap, identity seal/open, on-disk formats). Wire schemas (the request/response
 
 ### Encryption details
 
-| Parameter               | Value                                                                                  |
-| ----------------------- | -------------------------------------------------------------------------------------- |
-| Identity key pair       | X25519 (age identity `AGE-SECRET-KEY-1...` / recipient `age1...`)                      |
-| Vault key               | 32 random bytes, symmetric                                                             |
-| Vault-key wrapping      | age recipient encryption (one single-recipient blob per recipient)                     |
-| DEK                     | 32 random bytes per credential                                                         |
-| Blob + DEK AEAD         | XChaCha20-Poly1305, 24-byte random nonce prepended (`managedNonce`)                    |
-| Identity-at-rest KDF    | Argon2id, `t=3`, `m=64 MiB`, `p=1`, 16-byte salt, 32-byte output (tune to ~250–500 ms) |
-| Identity-at-rest format | JSON envelope `{ v, kdf, kdfParams, salt, cipher, ct }`                                |
+| Parameter               | Value                                                               |
+| ----------------------- | ------------------------------------------------------------------- |
+| Identity key pair       | age key pair (identity `AGE-SECRET-KEY-…` / recipient `age1...`)    |
+| Vault key               | 32 random bytes, symmetric                                          |
+| Vault-key wrapping      | age recipient encryption (one single-recipient blob per recipient)  |
+| DEK                     | 32 random bytes per credential                                      |
+| Blob + DEK AEAD         | XChaCha20-Poly1305, 24-byte random nonce prepended (`managedNonce`) |
+| Identity-at-rest KDF    | Argon2id, `t=3`, `m=64 MiB`, `p=1`, 16-byte salt, 32-byte output    |
+| Identity-at-rest format | JSON envelope `{ v, kdf, kdfParams, salt, cipher, ct }`             |
 
-The identity file (`~/.better-update/identity.json`, mode 0600) stores the X25519 private key sealed
-with the passphrase-derived key:
+New identities are age post-quantum hybrid keys (ML-KEM-768 + X25519, recipient `age1pq1...`); older
+X25519 ones (`age1...`) keep working. A vault resists a later quantum attack only when all its
+recipients are post-quantum and its key has been rotated since.
+
+The identity file (`~/.better-update/identity.json`, mode 0600) stores the age private key sealed
+with the passphrase-derived key. It may be the only copy, so a file that is there but cannot be read, is
+damaged, or has an unknown version stops every command with its path and the reason. It never counts as
+"no identity", and `identity create` never replaces it:
 
 ```jsonc
 {
@@ -193,7 +199,7 @@ decryption rather than silently yielding the wrong credential.
 On first use (`better-update credentials identity init`, or lazily on the first credential operation),
 the CLI:
 
-1. Generates an X25519 identity key pair.
+1. Generates an age identity key pair.
 2. Prompts for a passphrase, derives a KEK (Argon2id), seals the private key into `identity.json`.
 3. Registers the public recipient on the server with a device label and the key fingerprint.
 
@@ -272,7 +278,9 @@ credential (their DEKs are still wrapped under the old vault key). So `credentia
 4. Upload the new wrap rows + the bulk DEK update + the new `vault_version` in **one atomic repository
    method**, guarded by compare-and-swap on `org_vaults.vault_version` (the authoritative per-org current
    version). The rotation is **rejected unless it covers every credential row at the old version** — a
-   partial rotation is refused, so no credential can be left decryptable by the old key.
+   partial rotation is refused, so no credential can be left decryptable by the old key. The batch checks
+   this once more after its updates and aborts if a credential is still at the old version, so one that
+   was uploaded while the rotation ran cannot be stranded.
 
 Afterwards the old vault key is useless going forward — the revoked key can no longer decrypt any
 credential, old or new. Cost is O(credentials) DEK re-wraps, which is small (credentials are few).
@@ -280,8 +288,9 @@ credential, old or new. Cost is O(credentials) DEK re-wraps, which is small (cre
 
 **Concurrency** — `org_vaults.vault_version` is the single source of truth. Rotation and upload both
 carry the version they read; the server accepts a write only if it still matches (compare-and-swap), and
-a loser retries against the new version. A credential `finalize` carrying a stale `vault_version` is
-rejected (the CLI re-wraps the DEK under the current key and retries). D1 runs the rotation as one
+a loser retries against the new version. An upload carrying a stale `vault_version` is rejected (the CLI
+re-wraps the DEK under the current key and retries); that check runs inside the insert's own batch, so a
+rotation cannot land between the check and the insert. D1 runs the rotation as one
 transaction; if the credential set ever outgrows a single D1 transaction, rotation chunks with the
 version CAS as the guard so a partial run cannot publish.
 
@@ -316,9 +325,10 @@ automatically.
   keys / passphrases) but the org still has admin accounts.
 - **Recover** — an authenticated admin runs `credentials access recover` and pastes/loads the offline
   recovery private key; the CLI unwraps the vault key with it, re-wraps to the admin's fresh identity,
-  and uploads a new wrap row. Normal access is restored — **no credential re-upload needed**.
+  and uploads a new wrap row. Normal access is restored — **no credential re-upload needed**. It acts on
+  both vaults, credentials and env.
 - **Rotate** — `credentials access recovery rotate` generates a new recovery key (shown once) if the
-  offline copy is lost or suspected compromised; the old one is revoked and the vault re-wrapped.
+  offline copy is lost or suspected compromised; the old one is revoked and both vaults are rotated.
 - **Tradeoff** — the recovery key can decrypt everything; its safety rests entirely on staying offline.
   It appears in the Access view as a distinct `recovery` recipient so its presence is always visible.
 
@@ -330,7 +340,7 @@ keychain. A runner is set up once as a dedicated **machine recipient**.
 **One-time setup (an admin):**
 
 1. `credentials identity create --ci` generates a machine key pair and prints the private key
-   (`AGE-SECRET-KEY-1...`) **once**. There is no interactive passphrase — the CI platform's encrypted
+   (`AGE-SECRET-KEY-…`) **once**. There is no interactive passphrase — the CI platform's encrypted
    secret store is the protection boundary.
 2. Store that private key as a masked CI secret: `BETTER_UPDATE_IDENTITY`.
 3. The admin grants the machine key (`credentials access grant <machine>`) — admin-gated, since a
@@ -456,12 +466,12 @@ The identity private key is unlocked with the user's passphrase. To avoid re-typ
 the CLI caches the **unlocked vault key** (not the passphrase, not the age private key) in the OS
 keychain with a TTL — the analog of macOS `security unlock-keychain`.
 
-| Mode                         | Behavior                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Keychain cache (default)** | First decrypt in a session prompts for the passphrase, unlocks the identity, fetches + unwraps the vault key, and caches it in the OS keychain (`@napi-rs/keyring` — macOS Keychain / Windows Credential Manager / Linux libsecret) for **15 minutes** by default (`credentials unlock --duration` picks a longer or shorter window). Subsequent commands read the cached key and skip both the prompt and the Argon2id derivation until it expires. |
-| **In-process memo**          | Within ONE command the opened identity is remembered in memory, so a run that unlocks more than one vault — `credentials access grant` (credentials + env), `credentials account create` (verify + env), a build reading credentials then env values — prompts once instead of once per vault. It never outlives the process and is written only after the passphrase actually opened the identity.                                                  |
-| **Prompt**                   | `BETTER_UPDATE_NO_CACHE=1` (or no usable OS keychain — keyring access degrades to "no cache" rather than failing) prompts every time a decrypt is needed — but still at most once per command, via the in-process memo above.                                                                                                                                                                                                                        |
-| **CI / non-interactive**     | The encryption identity private key is provided via `BETTER_UPDATE_IDENTITY` (no passphrase — the CI secret store is the protection boundary) and the API token via `BETTER_UPDATE_TOKEN`; no prompt, no keychain. See the CI / automation section.                                                                                                                                                                                                  |
+| Mode                         | Behavior                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Keychain cache (default)** | First decrypt in a session prompts for the passphrase, unlocks the identity, fetches + unwraps the vault key, and caches it in the OS keychain (`Bun.secrets` — macOS Keychain / Windows Credential Manager / Linux libsecret) for **15 minutes** by default (`credentials unlock --duration` picks a longer or shorter window). Subsequent commands read the cached key and skip both the prompt and the Argon2id derivation until it expires. |
+| **In-process memo**          | Within ONE command the opened identity is remembered in memory, so a run that unlocks more than one vault — `credentials access grant` (credentials + env), `credentials account create` (verify + env), a build reading credentials then env values — prompts once instead of once per vault. It never outlives the process and is written only after the passphrase actually opened the identity.                                             |
+| **Prompt**                   | `BETTER_UPDATE_NO_CACHE=1` (or no usable OS keychain — keyring access degrades to "no cache" rather than failing) prompts every time a decrypt is needed — but still at most once per command, via the in-process memo above.                                                                                                                                                                                                                   |
+| **CI / non-interactive**     | The encryption identity private key is provided via `BETTER_UPDATE_IDENTITY` (no passphrase — the CI secret store is the protection boundary) and the API token via `BETTER_UPDATE_TOKEN`; no prompt, no keychain. See the CI / automation section.                                                                                                                                                                                             |
 
 Explicit session control mirrors `security (un)lock-keychain`:
 
@@ -525,7 +535,7 @@ Production has no real users yet, so no backward compatibility is required.
 
 ## Operational details
 
-- **Onboarding** — `better-update login` authenticates; the first credential operation triggers
+- **Onboarding** — `better-update login` authenticates (the browser hands over a session of the CLI's own, see [spec 21](../server/21-authentication.md#43-auth-middleware)); the first credential operation triggers
   `credentials identity init` (generate key, seal with passphrase, register public key). Until an admin
   grants access (or the user self-links from another device), the user is **pending** — metadata-visible,
   decrypt-blocked. `last_used_at` updates on each successful unwrap.
@@ -550,8 +560,9 @@ Production has no real users yet, so no backward compatibility is required.
 - **Integrity** — every blob and wrapped DEK is AEAD (XChaCha20-Poly1305), so tampering fails decryption
   (the server stores opaque ciphertext and never hashes it); the upload handler enforces a size cap and
   writes R2 + D1 atomically, and the CLI self-decrypts after upload as the real consistency check.
-- **Local key hygiene** — the OS-keychain cache entry is namespaced by `orgId + recipientKeyId +
-  vaultVersion` (a rotation invalidates it) with a short TTL; `credentials lock` clears it on demand.
+- **Local key hygiene** — the OS-keychain cache entry is namespaced by vault kind, `orgId` and the
+  recipient's fingerprint, and records the vault version. It has a short TTL; a rotation clears it on
+  the device that ran it, and `credentials lock` clears it on demand.
   Decrypted keys live in `Uint8Array`s and are zeroed best-effort after use.
 - **Upload-garbage is DoS, not a breach** — a token-only attacker (no vault key) can store an
   undecryptable blob but cannot read anything. The CLI self-decrypts right after upload to prove the

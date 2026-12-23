@@ -45,18 +45,20 @@ the exact value `"owner"` (root bypass, `auth/owner.ts`); admin/developer/viewer
 | **Org settings update**                                                                                                                          | `PATCH /api/organization`          | `organization:update`                |
 
 All are **additive** migrations: the new IAM endpoints write the same rows better-auth
-reads; the better-auth routes stay live but are no longer called by our web/CLI clients.
+reads. The better-auth routes they replace are disabled (see
+[Disabled better-auth routes](#disabled-better-auth-routes)).
 
 ## Intentional better-auth exceptions (NOT IAM-gated)
 
 1. **Org CREATE** — a _pre-org_ platform gate (`allowUserToCreateOrganization` +
    superadmin approval). IAM structurally cannot evaluate it: there is no actor /
    active-org / `effectiveStatements` context before the org exists.
-2. **Org DELETE** — stays owner-only on better-auth. Its destructive cross-table
-   cascade (`projects` has no `ON DELETE CASCADE` from org; `apikey.reference_id` has
-   no FK; both have their own children) is delegated to better-auth's
-   `deleteOrganization`. Reimplementing that cascade in an IAM endpoint is deferred as
-   high-risk/low-value (owner-only is already safe).
+2. **Org DELETE** — stays the plugin's own `organization/delete` route, owner-only by its
+   access control. The plugin deletes only the member, invitation and organization rows, so
+   `auth/organization-deletion.ts` does the real work in its before-hook: it needs a browser
+   sign-in from the last 24 hours (a CLI login is refused), removes the organization's
+   projects, credentials, vaults, robots and audit log in one transaction, and afterwards
+   deletes the stored files. If the transaction fails, nothing is changed.
 3. **Invitation accept / reject** — gated by the _invited user's own session_, not a
    role; no IAM change needed. They consume the member-only invitations we write.
 4. **Member directory reads** (`authClient.organization.listMembers`) — stays
@@ -79,28 +81,44 @@ never roles. The Members page dropped the role-change UI; per-member "Manage pol
 (`canInviteMembers` = `invitation:create`, `canRemoveMembers` = `member:delete`,
 `canManagePolicies` = `policy:update`), each mirroring its endpoint's exact gate token.
 
-## Safety of the dormant better-auth routes
+## Disabled better-auth routes
 
-The better-auth org-structural routes (`invite-member`, `update-member-role`,
-`remove-member`, `organization/update|delete`) stay LIVE under better-auth's _default_
-org AC (owner|admin|member; no custom `ac`). This is **authz-neutral and not an
-escalation path**, confirmed by a cross-slice review:
+These organization routes of better-auth would skip our own checks (last owner, vault access,
+audit log), so `disabledPaths` in `auth.ts` turns them off and they answer `404`:
 
-- A plain `member` is forbidden on all of them by better-auth's own AC.
-- No org `admin` role is ever auto-seeded (the creator gets `owner`; our invites are
-  `member`-only; our role-change UI is gone), so the `admin` arm is only owner-reachable.
-- A `member.role` value written via a dormant route (e.g. `"admin"`) grants **nothing**
-  in the IAM gate — only `"owner"` is read.
+`invite-member`, `cancel-invitation`, `update-member-role`, `remove-member`, `leave`, `update`,
+`list-invitations`, `get-full-organization`.
 
-Hardening the dormant routes (a custom `ac` restricting invitable roles, or removing the
-routes) is optional and unnecessary for safety.
+Our endpoints under `/api/invitations`, `/api/members` and `/api/organization` replace them. A
+member leaves with `DELETE /api/members/:id` on their own membership. What stays enabled is create,
+delete, set-active, the lists, and what the invited person does with an invitation.
+
+better-auth runs these in separate statements, so our hooks (`auth/org-lifecycle.ts`,
+`auth/organization-deletion.ts`) keep a request that failed part of the way repeatable:
+
+- **create**: `production` is protected before the owner's member row exists. If that fails, the
+  organization is deleted again, which frees its slug.
+- **accept invitation**: a grant only adds or raises a project role. If the grants fail, the invitation
+  opens again; accepting it as a member applies them and closes it (the answer is still `409`).
+- **delete**: the before-hook deletes all rows in one batch and starts the storage purge itself.
+
+Two failures have no hook and stay: when better-auth cannot insert the owner, or loses the answer to its
+insert of the organization, an organization without members keeps its slug (find them with
+`SELECT id, slug FROM organization WHERE id NOT IN (SELECT organization_id FROM member)`); when it loses
+the answer to closing an invitation, the invitation is spent and an admin has to invite again.
 
 ## Key invariants (do not regress)
 
 - `roleIsOwner` is **exact** `=== "owner"` (anti-escalation; pinned by a colocated test).
 - Invitations are **member-only** at the contract (`InvitableRole = Schema.Literal("member")`);
   owner/admin are rejected at decode.
-- `member:delete` has a **last-owner guard** (`countOwners <= 1` → Conflict).
+- `member:delete` has a **last-owner guard** (`MemberRepo.releaseOwner`, one
+  conditional statement → Conflict). Never read a count first: two owners can leave at once.
 - Self-minted api-keys hash exactly as better-auth's `defaultKeyHasher`
   (`base64url(SHA-256(plaintext))` unpadded) — pinned by a mint→`verifyApiKey` test.
+- A project role is only stored for a principal that is a member at that moment, and goes in the same
+  batch as the member row.
+- `logAudit` runs after the change it records and never fails the request: an entry that cannot be
+  stored is logged in full ("Audit entry not stored"). Handing out a secret uses `logSecretAccess`,
+  which does fail, before the secret leaves.
 - Org-structural IAM endpoints target the **active org only** (no cross-org id params).

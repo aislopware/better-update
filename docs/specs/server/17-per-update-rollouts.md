@@ -70,8 +70,11 @@ When provided, the created update record has `rollout_percentage` set to the giv
 Validation:
 
 - `percentage` must be an integer 1-100
-- Only the **latest** update per branch/platform/runtimeVersion can have its rollout edited (editing a non-latest update is rejected with `409 Conflict`)
-- Triggers cache purge (same as publish)
+- `1`-`99` is possible only on the **newest** update per branch/platform/runtimeVersion
+- `100` (and `0`, see [Revert Rollout](#revert-rollout)) is possible as long as no newer update above 0% exists. An update below reverted ones is still what devices receive, so it has to stay stoppable
+- An embedded baseline has no rollout
+- Anything else is rejected with `409 Conflict`, which names the update that is in the way. The check is part of the write itself, so a publish that lands at the same moment cannot slip past it
+- A change bumps the cache version of the channels that reach the branch; a refused one bumps nothing
 
 ### Complete Rollout (Roll Out Fully)
 
@@ -79,7 +82,7 @@ Validation:
 | ------ | ----------------------------------- | ---- | ------------------------------------------------- |
 | `POST` | `/api/updates/:id/rollout/complete` | —    | Set `rollout_percentage = 100` (available to all) |
 
-Makes the update available to all devices. The rollout is ended and the update becomes the stable latest. Triggers cache version bump + cache purge.
+Makes the update available to all devices. The rollout is ended and the update becomes the stable latest. The same `409` rule applies.
 
 ### Revert Rollout
 
@@ -87,7 +90,9 @@ Makes the update available to all devices. The rollout is ended and the update b
 | ------ | --------------------------------- | ---- | -------------------------------------------------------------- |
 | `POST` | `/api/updates/:id/rollout/revert` | —    | Set `rollout_percentage = 0` (all devices get previous update) |
 
-Reverts the rollout — all devices stop receiving this update and fall back to the previous update. The update remains in the database (not deleted) but is skipped during resolution. Triggers cache version bump + cache purge.
+Reverts the rollout — all devices stop receiving this update and fall back to the previous update. The update remains in the database (not deleted) but is skipped during resolution. An update that is already at 100% can be reverted too, while no newer update above 0% exists; otherwise the request is a `409`.
+
+The CLI's group commands send one request per platform. They try every platform and then report the ones that failed, so one refusal does not leave the others undone.
 
 **"Complete" vs "Revert" are fundamentally different operations:**
 
@@ -229,7 +234,7 @@ Both rollout evaluations happen **before** the cache lookup so the cache key is 
 
 ### Cache Invalidation
 
-Editing a rollout percentage triggers the same cache purge as publishing. Since the `resolvedUpdateId` segment changes based on which update a device qualifies for, all cached variants for the affected branch/platform/runtimeVersion must be purged.
+Editing a rollout percentage bumps `cache_version` on the channels that reach the branch, as publishing does, so no cached variant for the branch is matched again. A refused edit bumps nothing.
 
 ## Updated Manifest Resolution (Full Flow)
 

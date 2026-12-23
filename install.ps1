@@ -35,7 +35,7 @@ $target = 'windows-x64'
 # --- version ----------------------------------------------------------------
 $version = $env:BETTER_UPDATE_VERSION
 if (-not $version) {
-  # publish-cli marks every CLI release as the repo's "latest"; the
+  # publish-cli keeps the repo's "latest" on the newest CLI release; the
   # /releases/latest redirect names it without spending REST API rate limit.
   try {
     $response = Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/$Repo/releases/latest"
@@ -99,16 +99,29 @@ try {
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
 
-$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-$entries = @($userPath -split ';' | Where-Object { $_ })
-if ($entries -notcontains $InstallDir) {
-  if ($env:BETTER_UPDATE_NO_MODIFY_PATH -eq '1') {
-    Write-Host ""
-    Write-Host "Add $InstallDir to your PATH to run better-update."
-  } else {
-    [Environment]::SetEnvironmentVariable('Path', (@($InstallDir) + $entries) -join ';', 'User')
-    $env:Path = "$InstallDir;$env:Path"
-    Write-Host ""
-    Write-Host "Added $InstallDir to your user PATH; open a new terminal to pick it up."
+# Through the registry: [Environment] returns the user Path with %VARIABLES%
+# expanded and writes it back as a plain string, which would freeze the entries
+# other programs put there.
+$envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+try {
+  $userPath = $envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+  $entries = @($userPath -split ';' | Where-Object { $_ })
+  $expanded = @($entries | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_) })
+  if (($entries + $expanded) -notcontains $InstallDir) {
+    if ($env:BETTER_UPDATE_NO_MODIFY_PATH -eq '1') {
+      Write-Host ""
+      Write-Host "Add $InstallDir to your PATH to run better-update."
+    } else {
+      $envKey.SetValue('Path', ((@($InstallDir) + $entries) -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
+      # A registry write does not tell running programs that the environment
+      # changed; deleting a user variable does, even one that does not exist.
+      # PowerShell turns $null into '', which newer .NET stores as a value.
+      [Environment]::SetEnvironmentVariable('BETTER_UPDATE_PATH_REFRESH', [NullString]::Value, 'User')
+      $env:Path = "$InstallDir;$env:Path"
+      Write-Host ""
+      Write-Host "Added $InstallDir to your user PATH; open a new terminal to pick it up."
+    }
   }
+} finally {
+  $envKey.Dispose()
 }

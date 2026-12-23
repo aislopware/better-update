@@ -40,8 +40,8 @@ One symmetric 32-byte **org vault key** per org protects _everything_, via a 3-l
 
 ```
 passphrase ──Argon2id(t=3, m=64 MiB, p=1, 16B salt)──► KEK
-   └─ XChaCha20-Poly1305 unseals ──► device X25519 private key   (~/.better-update/identity.json)
-        └─ age (X25519) unwraps ──► ORG VAULT KEY (32B, ONE per org)
+   └─ XChaCha20-Poly1305 unseals ──► device age private key      (~/.better-update/identity.json)
+        └─ age unwraps ──► ORG VAULT KEY (32B, ONE per org)
              └─ XChaCha20-Poly1305 unwraps ──► per-item DEK (32B)
                   └─ XChaCha20-Poly1305 opens ──► plaintext secret blob
 ```
@@ -104,7 +104,7 @@ passphrase ─Argon2id(salt_a)─► KEK_account ─► account private key (ser
   DEKs are untouched. CV key keeps value `K`.
 - **EV is a fresh key** wrapped to the same device/recovery/machine recipients **plus** each
   member's **account key**. Env DEKs are re-wrapped from `K`→EV at cutover (§7).
-- **Account key** = a per-user keypair (age X25519 for unwrapping EV + Ed25519 reserved for
+- **Account key** = a per-user keypair (age key pair for unwrapping EV + Ed25519 reserved for
   future signed-roster integrity, §8), private halves sealed under the **same passphrase**
   (distinct salt) and stored **server-side** as an escrow blob the server can't open. The
   browser downloads the blob, runs Argon2id + age-unwrap locally → EV key → env CRUD.
@@ -290,9 +290,8 @@ construction.
   after. The seal carries `vaultKind` so the server rejects a cross-vault write.
 - Multi-vault session cache (`vault-cache.ts` is keyed per vault kind: CV + EV cache/lock
   independently). citty flags stay positive (`--yes`); never `git --no-verify`.
-- **Deferred:** coupling `access revoke` (a specific recipient) to an automatic EV drop — today
-  full member removal drops BOTH vaults server-side, and `env-vault rotate` re-keys survivors; a
-  targeted single-recipient EV revoke is not yet a one-command flow.
+- `credentials access revoke <recipient>` locks one recipient out of both vaults, as a full member
+  removal does.
 
 ## 7. Cutover (one-shot per org) — P5
 
@@ -375,9 +374,12 @@ honoring "no DB drops".
 >    and silently drop other members' device wraps (narrowed recipient view). **Fix:** both now also
 >    require `vaultAccess:create`.
 > 5. **(P2) Rotate TOCTOU** (concurrent env write orphaned). **Fix:** post-cutover env writes are
->    gated on `envRotationPending` (mirrors export), closing the member-removal→rotate window.
-> 6. **(P2) Cutover TOCTOU** (µs server-side read→batch window). Documented; the `env-vault migrate`
->    command warns to avoid concurrent env writes during migration.
+>    gated on `envRotationPending` (mirrors export). The version check of every env write also runs
+>    inside the write's own batch, and a rotation aborts if a value is left at the old version, so
+>    routine rotations are covered too.
+> 6. **(P2) Cutover TOCTOU** (µs server-side read→batch window). **Fix:** the cutover makes the same
+>    check in its batch, so an env write that lands during the migration makes one of the two fail
+>    with a `409` instead of leaving an unreadable value. Run the command again.
 
 Source anchors: `packages/credentials-crypto/src/{vault,identity,credential,aead}.ts`;
 `apps/server/migrations/0046_credential_vault.sql` + `0049_*` + `0064_*`;

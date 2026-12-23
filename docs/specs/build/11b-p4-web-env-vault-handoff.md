@@ -32,8 +32,8 @@ steps; those are called out explicitly.
 With `WEBAUTHN_RP_ID` unset — the prod default today — the passkey plugin is **not**
 registered: no `/api/auth/passkey/*` routes, the auth surface is byte-identical to
 before P4. Migration 0072 is purely additive (two new empty tables, no drops). The
-step-up gate fires only for `transport: "cookie"` callers; the CLI (bearer/api-key)
-is exempt by construction, and no browser caller mutates env vars today. So **all of
+step-up gate fires for every caller except robots and CLI sessions (see
+[Notes](#notes--assumptions)), and no browser caller mutates env vars today. So **all of
 P4.1–P4.6a is already deployable with zero behaviour change** until the flag is set.
 
 ## What's built (files)
@@ -43,7 +43,7 @@ Server:
 - `apps/server/src/auth.ts` — `passkey()` plugin spread in only when `WEBAUTHN_RP_ID` set; `PASSKEY_PLUGIN_SCHEMA` snake_case map; `WEBAUTHN_RP_ID|RP_NAME|ORIGINS` env.
 - `apps/server/migrations/0072_passkey_webauthn.sql` — `passkey`, `passkey_step_up`.
 - `apps/server/src/repositories/passkey-step-up.ts` — upsert/read step-up by session id.
-- `apps/server/src/application/assert-web-env-step-up.ts` (+ test) — the gate (cookie-only, 10-min TTL, fail-closed).
+- `apps/server/src/application/assert-web-env-step-up.ts` (+ test) — the gate (all but robots and CLI sessions, 10-min TTL, fail-closed).
 - `apps/server/src/handlers/web-vault.ts` — `POST /api/web-vault/step-up`: verifies the assertion via `verifyPasskeyAuthentication`, **asserts the verified user == session user**, records step-up.
 - `apps/server/src/handlers/env-vars.ts` — gate wired into create/update/delete/rollback/bulkImport + `getValue` reveal (returns `vaultKind` derived from cutover state).
 - `apps/server/src/handlers/account-keys.ts` — `getMe` + `reseal` step-up-gated for cookie.
@@ -78,7 +78,7 @@ P4.6b–d (built 2026-06-29):
 - **P1** `web-vault.ts`: `verifyPasskeyAuthentication` is a _usernameless_ sign-in (looks up the passkey globally by credential id) — it proved "some passkey signed", not "this user's". A stolen cookie could be stepped-up with the attacker's own passkey. FIX: capture the result and require `result.user.id === ctx.userId`.
 - **P2** reveal: `vaultKind` was advertised but never populated → a browser defaulting to `"credentials"` would fail to decrypt post-cutover values. FIX: `revealCurrentValue` derives `vaultKind` from `isEnvVaultForked(orgVault)` and returns it (self-describing).
 - **P3** `reseal` not step-up-gated (cookie clobber/DoS) → gated.
-- **P3 (open)** session sprawl: each step-up's `verifyPasskeyAuthentication` mints a throwaway `SESSION_KV` row. Resource-only, no breach; revisit if the plugin exposes a no-session verify.
+- **P3** session sprawl: each step-up's `verifyPasskeyAuthentication` mints a session, which left a throwaway `SESSION_KV` row. **Fixed later:** `createStepUpAuth` (`auth.ts`) runs it on read-only session storage.
 - **P3 (contract)** swap-detection: `openEnvValue` returns the sealed `{key,environment}` but does not compare — the web reveal caller MUST compare them against the clicked row and fail on mismatch (the CLI does this in `assertMetadataConsistent`). **Now implemented** in `lib/env-vault/reveal.ts` (`revealEnvValue`).
 
 ## Third adversarial review (2026-06-29) — confirmed findings & fixes
@@ -106,16 +106,13 @@ P4.6b–d (built 2026-06-29):
   mutation (global vars merge into every project view). **FIXED:** predicate now
   invalidates the global list + every project env-var list for the org.
 
+- **[P2/P3] Step-up mints a throwaway 7-day session in `SESSION_KV` per verification.**
+  `verifyPasskeyAuthentication` is a full usernameless sign-in, so it always calls
+  `createSession`. **FIXED later:** `createStepUpAuth` (`auth.ts`) gives it read-only
+  session storage, so no session is stored.
+
 Documented, NOT changed in code (intentional — see reasoning):
 
-- **[P2/P3] Step-up mints a throwaway 7-day session in `SESSION_KV` per verification.**
-  `verifyPasskeyAuthentication` is a full usernameless sign-in (it `createSession`s);
-  the handler discards the Set-Cookie so the client cookie is unchanged, but the
-  orphan session persists (auto-expires at 7d; clutters the user's active-sessions
-  list). Bounded, no token leak (never returned to client). Proper fix = verify the
-  assertion directly with `@simplewebauthn/server` (no sign-in) or revoke
-  `result.session.token` post-verify — deferred: it's a server refactor best done with
-  on-device testing. Track as P3.
 - **[P2] Raw vault key in sessionStorage + CSP deferred** = an XSS-on-vault-origin
   window could exfiltrate the org's env-vault key. **Mitigation is operational:**
   enforce the CSP (Report-Only → enforce) BEFORE the vault UI is reachable, not after
@@ -174,6 +171,8 @@ tracks no deployment identity (see `docs/self-hosting.md`), so substitute your o
 
 ## Notes / assumptions
 
-- Step-up exemption keys on `transport: "cookie"`. Safe only while the web app uses the httpOnly session cookie and never sends a raw `Authorization: Bearer <session>`. Do not refactor the web client to bearer.
+- The step-up exemption depends on a mark that the server sets, not on how the credential arrives. Robots are exempt, and so are sessions the server created for a CLI login. A browser session's token sent as `Authorization: Bearer` is refused with a `401`.
+- Starting a CLI login needs a browser sign-in from the last 24 hours. **Remaining risk:** someone who steals a session cookie less than 24 hours after its sign-in can still create a CLI session with it. That session skips the step-up and survives the browser's sign-out. The login is in the audit log as `cli.login`. The env values stay protected by the vault key, which such a session does not hold.
+- The unlocked env-vault key in `sessionStorage` belongs to one login session: signing out clears it, and a page that finds another session drops it.
 - The host gate (`lib/env-vault/host.ts`) also enables on any `*.localhost` for local dev; it can never enable on `updates.example.com` (the main origin stays read-only). The passkey plugin is still off in dev (no `WEBAUTHN_RP_ID`), so the ceremony only fully exercises against a deployed server.
 - `apps/web/src/lib/env-vault/*` is now consumed by the env-vars view, so knip no longer reports it unused.

@@ -4,8 +4,12 @@
  * applies the browser CORS rule the assets bucket needs, then writes the
  * resulting ids into `.env.deploy`.
  *
- * Safe to re-run: an existing resource is looked up instead of recreated, and
- * only the id keys are rewritten — every other line of `.env.deploy` is kept.
+ * Safe to re-run: an existing resource is looked up instead of recreated, and an
+ * id that is already set (in `.env.deploy` or the environment) is only checked,
+ * never replaced: a live database or namespace may have another name than the one
+ * looked up here. Clear the id to have the resource created or looked up again.
+ * An id in the file that an empty environment variable hides is left alone too, and
+ * reported. Every other line of `.env.deploy` is kept.
  *
  *   bun run bootstrap            # create + record
  *   bun run bootstrap --dry-run  # print what would be created
@@ -20,6 +24,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import {
+  loadDeployFileValues,
   loadDeployValues,
   OVERRIDES_EXAMPLE_FILE,
   OVERRIDES_FILE,
@@ -45,19 +50,43 @@ const cf = (args: readonly string[], accountId: string): string => {
   });
 };
 
-/**
- * Runs a `cf` API command and parses its result, which `cf` prints as JSON on
- * stdout (progress goes to stderr). `undefined` when the command fails — the
- * resource already exists, say — or prints nothing parseable.
- */
-const cfJson = (args: readonly string[], accountId: string): unknown => {
+type CfResult =
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly reason: string };
+
+/** What the failed command printed on stderr, or the spawn error without one. */
+const failureReason = (error: unknown): string => {
+  const stderr = isRecord(error) ? error["stderr"] : undefined;
+  const text = typeof stderr === "string" ? stderr.trim() : "";
+  if (text.length > 0) {
+    return text;
+  }
+  return error instanceof Error ? error.message : String(error);
+};
+
+const parseJson = (output: string): unknown => {
   try {
-    const output = cf(args, accountId);
     return output.trim().length === 0 ? undefined : (JSON.parse(output) as unknown);
   } catch {
     return undefined;
   }
 };
+
+/**
+ * Runs a `cf` API command. `ok` is the exit status alone: `cf` prints the result
+ * as JSON on stdout, but nothing at all for a null one, so a successful write
+ * can have no `value`.
+ */
+const cfJson = (args: readonly string[], accountId: string): CfResult => {
+  try {
+    return { ok: true, value: parseJson(cf(args, accountId)) };
+  } catch (error) {
+    return { ok: false, reason: failureReason(error) };
+  }
+};
+
+/** The result of a successful command, `undefined` for a failed one. */
+const valueOf = (result: CfResult): unknown => (result.ok ? result.value : undefined);
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -71,57 +100,59 @@ const stringField = (value: unknown, key: string): string | undefined => {
 const asArray = (value: unknown): readonly unknown[] => (Array.isArray(value) ? value : []);
 
 /** Dry runs never resolve an id — report the intent, not a failure. */
-const reportStatus = (label: string, resolved: boolean, existed: boolean): void => {
-  if (dryRun) {
-    return;
+const reportStatus = (label: string, status: string): void => {
+  if (!dryRun) {
+    console.log(`  ${label} — ${status}`);
   }
-  console.log(`  ${label} — ${resolved ? (existed ? "already exists" : "created") : "FAILED"}`);
 };
 
+const failed = (result: CfResult): string => (result.ok ? "FAILED" : `FAILED\n${result.reason}`);
+
 const createD1 = (name: string, accountId: string): string | undefined => {
-  const fromCreate = stringField(cfJson(["d1", "create", "--name", name], accountId), "uuid");
+  const created = cfJson(["d1", "create", "--name", name], accountId);
+  const fromCreate = stringField(valueOf(created), "uuid");
   if (fromCreate !== undefined) {
-    reportStatus(`D1 ${name}`, true, false);
+    reportStatus(`D1 ${name}`, "created");
     return fromCreate;
   }
   // Already there (or creation raced): read the id back.
-  const existing = asArray(cfJson(["d1", "list", "--name", name], accountId))
+  const existing = asArray(valueOf(cfJson(["d1", "list", "--name", name], accountId)))
     .filter((entry) => stringField(entry, "name") === name)
     .map((entry) => stringField(entry, "uuid"))
     .find((uuid) => uuid !== undefined);
-  reportStatus(`D1 ${name}`, existing !== undefined, true);
+  reportStatus(`D1 ${name}`, existing === undefined ? failed(created) : "already exists");
   return existing;
 };
 
 const createKv = (title: string, accountId: string): string | undefined => {
-  const fromCreate = stringField(
-    cfJson(["kv", "namespaces", "create", "--title", title], accountId),
-    "id",
-  );
+  const created = cfJson(["kv", "namespaces", "create", "--title", title], accountId);
+  const fromCreate = stringField(valueOf(created), "id");
   if (fromCreate !== undefined) {
-    reportStatus(`KV ${title}`, true, false);
+    reportStatus(`KV ${title}`, "created");
     return fromCreate;
   }
-  const match = asArray(cfJson(["kv", "namespaces", "list", "--per-page", "1000"], accountId))
-    // Wrangler prefixed namespace titles with the worker name when it created
-    // them from a config file; match either shape.
-    .filter((entry) => {
-      const entryTitle = stringField(entry, "title") ?? "";
-      return entryTitle === title || entryTitle.endsWith(`-${title}`);
-    })
+  const match = asArray(
+    valueOf(cfJson(["kv", "namespaces", "list", "--per-page", "1000"], accountId)),
+  )
+    // The exact title only: another instance on the account can have a worker
+    // name that ends with this one.
+    .filter((entry) => stringField(entry, "title") === title)
     .map((entry) => stringField(entry, "id"))
     .find((id) => id !== undefined);
-  reportStatus(`KV ${title}`, match !== undefined, true);
+  reportStatus(`KV ${title}`, match === undefined ? failed(created) : "already exists");
   return match;
 };
 
-const createBucket = (name: string, accountId: string): void => {
+/** Returns whether the bucket is there, created now or before. */
+const createBucket = (name: string, accountId: string): boolean => {
   const created = cfJson(["r2", "buckets", "create", "--name", name], accountId);
-  if (!dryRun) {
-    console.log(
-      `  R2 ${name} — ${created === undefined ? "already exists (or failed)" : "created"}`,
-    );
+  if (created.ok) {
+    reportStatus(`R2 ${name}`, "created");
+    return true;
   }
+  const exists = cfJson(["r2", "buckets", "get", name], accountId).ok;
+  reportStatus(`R2 ${name}`, exists ? "already exists" : failed(created));
+  return exists;
 };
 
 /**
@@ -131,25 +162,65 @@ const createBucket = (name: string, accountId: string): void => {
  * vault host. This lives on the bucket, not in `cloudflare.config.ts`: without it the
  * preflight fails and every logo upload dies with a CORS error. Re-applied on
  * every bootstrap so adding a hostname later is one `bun run bootstrap` away.
+ * Returns whether the bucket has the rule it needs.
  */
-const setAssetsCors = (bucket: string, origins: readonly string[], accountId: string): void => {
+const setAssetsCors = (bucket: string, origins: readonly string[], accountId: string): boolean => {
   if (origins.length === 0) {
-    return;
+    return true;
   }
   const rules = [
     { allowed: { headers: ["content-type"], methods: ["PUT"], origins }, maxAgeSeconds: 3600 },
   ];
   // Replaces the bucket's whole policy, which is what keeps it in step with
-  // the configured hosts.
+  // the configured hosts. `--force`: `cf` exits 1 rather than ask for
+  // confirmation when stdin is not a terminal.
   const applied = cfJson(
-    ["r2", "buckets", "cors", "update", bucket, "--rules", JSON.stringify(rules)],
+    ["r2", "buckets", "cors", "replace", bucket, "--rules", JSON.stringify(rules), "--force"],
     accountId,
   );
-  if (!dryRun) {
-    console.log(
-      `  R2 ${bucket} CORS — ${applied === undefined ? "FAILED" : `allows ${origins.join(", ")}`}`,
-    );
+  reportStatus(`R2 ${bucket} CORS`, applied.ok ? `allows ${origins.join(", ")}` : failed(applied));
+  return applied.ok;
+};
+
+/** A resource id a deployment needs, and how to get it. */
+interface ResourceId {
+  readonly key: string;
+  /** Fails when the account has no resource with this id. */
+  readonly get: readonly string[];
+  readonly create: () => string | undefined;
+}
+
+type ResolvedId =
+  | { readonly key: string; readonly status: "configured" | "unverified" | "hidden" | "missing" }
+  | { readonly key: string; readonly status: "resolved"; readonly id: string };
+
+/**
+ * An id that is set stays, also when its check fails: a wrong account or an expired
+ * token fails it too, and an empty resource in its place would lose the live data.
+ * The same goes for an id in the file that an empty environment variable hides: it
+ * counts as unset for a deploy, but a new id would be written over it.
+ */
+const resolveId = (
+  { key, get, create }: ResourceId,
+  configured: string | undefined,
+  inFile: string | undefined,
+  accountId: string,
+): ResolvedId => {
+  if (configured === undefined && inFile !== undefined && inFile.length > 0) {
+    console.log(`  ${key} — set in ${relative(OVERRIDES_FILE)}, hidden by an empty variable`);
+    return { key, status: "hidden" };
   }
+  if (configured === undefined) {
+    const id = create();
+    return id === undefined ? { key, status: "missing" } : { key, status: "resolved", id };
+  }
+  if (dryRun) {
+    console.log(`  ${key} — already set, kept`);
+    return { key, status: "configured" };
+  }
+  const found = cfJson([...get, configured], accountId);
+  reportStatus(key, found.ok ? "already set, kept" : failed(found));
+  return { key, status: found.ok ? "configured" : "unverified" };
 };
 
 /** Rewrites only the given keys, preserving comments, order and other keys. */
@@ -184,6 +255,7 @@ const updateOverrides = (updates: Record<string, string>): void => {
 
 const main = (): void => {
   const values = loadDeployValues();
+  const fileValues = loadDeployFileValues();
   const read = (key: string, fallback: string): string => {
     const value = values[key] ?? "";
     return value.length > 0 ? value : fallback;
@@ -208,35 +280,72 @@ const main = (): void => {
     }`,
   );
 
-  const d1Id = createD1(d1Name, accountId);
-  const sessionKvId = createKv(`${workerName}-SESSION_KV`, accountId);
-  const reservationsKvId = createKv(`${workerName}-BUILD_RESERVATIONS`, accountId);
-  for (const bucket of buckets) {
-    createBucket(bucket, accountId);
-    // Preview buckets back the R2 e2e suite; harmless to have, required to run it.
-    createBucket(`${bucket}-e2e`, accountId);
-  }
-  setAssetsCors(assetsBucket, uploadOrigins, accountId);
+  const resourceIds: readonly ResourceId[] = [
+    {
+      key: "BU_D1_DATABASE_ID",
+      get: ["d1", "get"],
+      create: () => createD1(d1Name, accountId),
+    },
+    {
+      key: "BU_KV_SESSION_ID",
+      get: ["kv", "namespaces", "get"],
+      create: () => createKv(`${workerName}-SESSION_KV`, accountId),
+    },
+    {
+      key: "BU_KV_BUILD_RESERVATIONS_ID",
+      get: ["kv", "namespaces", "get"],
+      create: () => createKv(`${workerName}-BUILD_RESERVATIONS`, accountId),
+    },
+  ];
+  const ids = resourceIds.map((resource) =>
+    resolveId(resource, values[resource.key], fileValues[resource.key], accountId),
+  );
+  // Preview buckets back the R2 e2e suite; harmless to have, required to run it.
+  const bucketsReady = buckets
+    .flatMap((bucket) => [bucket, `${bucket}-e2e`])
+    .map((bucket) => createBucket(bucket, accountId));
+  const corsReady = setAssetsCors(assetsBucket, uploadOrigins, accountId);
 
   if (dryRun) {
     return;
   }
-
-  const updates = {
-    ...(d1Id === undefined ? {} : { BU_D1_DATABASE_ID: d1Id }),
-    ...(sessionKvId === undefined ? {} : { BU_KV_SESSION_ID: sessionKvId }),
-    ...(reservationsKvId === undefined ? {} : { BU_KV_BUILD_RESERVATIONS_ID: reservationsKvId }),
-  };
-  updateOverrides(updates);
-
-  const missing = ["BU_D1_DATABASE_ID", "BU_KV_SESSION_ID", "BU_KV_BUILD_RESERVATIONS_ID"].filter(
-    (key) => !(key in updates),
+  const updates = Object.fromEntries(
+    ids.flatMap((entry) => (entry.status === "resolved" ? [[entry.key, entry.id]] : [])),
   );
+  const written = Object.keys(updates).length;
+  if (written > 0) {
+    updateOverrides(updates);
+  }
+
+  const keysWith = (status: ResolvedId["status"]) =>
+    ids.filter((entry) => entry.status === status).map((entry) => entry.key);
+  const missing = keysWith("missing");
+  const unverified = keysWith("unverified");
+  const hidden = keysWith("hidden");
+  const idsReady = [missing, unverified, hidden].every((keys) => keys.length === 0);
+  if (!idsReady || !corsReady || bucketsReady.includes(false)) {
+    process.exitCode = 1;
+  }
   console.log(
-    missing.length === 0
-      ? `\nWrote ${Object.keys(updates).length} id(s) to ${relative(OVERRIDES_FILE)}.`
-      : `\nCould NOT resolve ${missing.join(", ")} — check the cf output above and fill them in ${relative(OVERRIDES_FILE)} by hand.`,
+    written > 0
+      ? `\nWrote ${written} id(s) to ${relative(OVERRIDES_FILE)}.`
+      : `\nNo id to write to ${relative(OVERRIDES_FILE)}.`,
   );
+  if (missing.length > 0) {
+    console.log(
+      `Could NOT resolve ${missing.join(", ")} — check the cf output above and fill them in ${relative(OVERRIDES_FILE)} by hand.`,
+    );
+  }
+  if (unverified.length > 0) {
+    console.log(
+      `Could NOT check ${unverified.join(", ")}, so the value was kept. Check the account and the login; if the resource is really gone, clear the key and run this again.`,
+    );
+  }
+  if (hidden.length > 0) {
+    console.log(
+      `${hidden.join(", ")} set in ${relative(OVERRIDES_FILE)} but hidden by an empty environment variable, for a deploy too. The value was kept: unset the variable and run this again.`,
+    );
+  }
 };
 
 main();

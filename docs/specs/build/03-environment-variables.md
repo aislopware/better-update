@@ -77,6 +77,13 @@ Each project has named environments mapping to build profiles:
 A variable's identity is `(scope, key, environment)` — the environment is immutable after creation
 (delete + recreate to move it). The same key holds an independent value per environment.
 
+An environment itself cannot be renamed while any variable uses it (`409`): its name is sealed inside each
+encrypted value, and the server cannot re-encrypt them. Create an environment with the new name and set the
+variables there, or delete the variables first.
+
+Storing or importing a variable answers `409` and stores nothing when its environment is renamed or deleted at
+the same moment.
+
 ## Injection Points
 
 The CLI **decrypts** the variables locally and exports them as shell environment variables before
@@ -104,8 +111,8 @@ $ better-update build --platform ios --profile production
 
 The CLI:
 
-1. `GET /api/env-vars/export?projectId=X&environment=production` — **API-key/CLI bearer auth only**
-   (session/cookie auth is rejected). Returns the sealed envelopes (`ciphertext`, `wrappedDek`,
+1. `GET /api/env-vars/export?projectId=X&environment=production` — **a CLI login or a robot token only**
+   (a browser session is rejected). Returns the sealed envelopes (`ciphertext`, `wrappedDek`,
    `vaultVersion`) per variable, with `environment: "*"`-style globals merged in (project values win
    on key collision).
 2. The CLI unlocks the org vault key (passphrase, or `BETTER_UPDATE_IDENTITY` in CI) **once**, then
@@ -115,6 +122,11 @@ The CLI:
 Reads (`env pull`, `env export`, `env get`, `env exec`, build/update flows) decrypt locally; writes
 (`env set`, `env push`, `env import`, `env update`) seal locally before upload. All require vault
 access — a member with no vault grant can see metadata but cannot read or write values.
+
+One bulk-import request (`POST /api/env-vars/bulk-import`, at most 300 entries) is one atomic batch: every
+entry is stored, or none. A CLI command is not: `env set`, `env push` and `env import` send more than 300
+values (keys x environments) as several requests, in order, and earlier requests stay saved if a later one
+fails.
 
 ## Validation Rules
 

@@ -8,13 +8,17 @@ Publishing is a two-phase process: upload assets, then create the update record.
 
 `POST /api/assets/upload` (`application/json`) registers asset metadata and returns presigned upload details:
 
-| Field         | Type   | Description                         |
-| ------------- | ------ | ----------------------------------- |
-| `projectId`   | string | Project ID                          |
-| `assets[]`    | array  | `{ hash, contentType, fileExt }`    |
-| `hash`        | string | base64url SHA-256 (client-computed) |
-| `contentType` | string | MIME type                           |
-| `fileExt`     | string | File extension (e.g., `js`)         |
+| Field             | Type   | Description                                               |
+| ----------------- | ------ | --------------------------------------------------------- |
+| `projectId`       | string | Project ID                                                |
+| `assets[]`        | array  | `{ hash, contentType, contentChecksum, fileExt }`         |
+| `hash`            | string | Derived from `contentType` and `contentChecksum`          |
+| `contentType`     | string | MIME type                                                 |
+| `contentChecksum` | string | Required: base64url SHA-256 of the file                   |
+| `fileExt`         | string | File extension (e.g., `js`); the first one stored is kept |
+
+The hash formula, the `400` answers and the repair of older rows are in
+[spec 05](./05-asset-serving.md#asset-hash).
 
 Processing:
 
@@ -23,7 +27,7 @@ flowchart TD
     Start["POST /api/assets/upload"] --> Exists{"D1: asset exists<br/>and byte_size > 0?"}
     Exists -->|Yes| Skip["Return as deduplicated"]
     Exists -->|No| Insert["Insert or reuse asset row<br/>byte_size = 0"]
-    Insert --> Sign["Generate presigned single PUT URL<br/>for assets/{hash}.{ext}"]
+    Insert --> Sign["Generate presigned single PUT URL<br/>for assets/{hash}"]
     Sign --> Upload["Client uploads directly to R2<br/>with signed checksum header"]
     Upload --> Finalize["POST /api/assets/{hash}/finalize"]
     Finalize --> Verify["Server verifies R2 size + checksum + contentType"]
@@ -54,23 +58,25 @@ flowchart TD
 
 `POST /api/updates` (`application/json`):
 
-| Field               | Type                   | Required | Description                                                 |
-| ------------------- | ---------------------- | -------- | ----------------------------------------------------------- |
-| `branch`            | string                 | Yes      | Branch name (e.g., `"production"`)                          |
-| `project`           | string                 | Yes      | Project scope key (e.g., `"scope:@user/app"`)               |
-| `runtimeVersion`    | string                 | Yes      | e.g., `"1.0.0"`                                             |
-| `platform`          | `"ios"` \| `"android"` | Yes      | Target platform                                             |
-| `message`           | string                 | Yes      | Publish message from developer                              |
-| `groupId`           | string                 | Yes      | Links iOS + Android updates from same publish               |
-| `metadata`          | object                 | Yes      | Manifest metadata field                                     |
-| `extra`             | object                 | No       | Manifest extra field (includes `expoClient`)                |
-| `assets`            | array                  | Yes      | `[{ hash, key, isLaunch }]` — references to uploaded assets |
-| `manifestBody`      | string                 | No\*     | Verbatim signed manifest JSON (required when signing)       |
-| `directiveBody`     | string                 | No\*     | Verbatim signed directive JSON (for rollback directives)    |
-| `isRollback`        | boolean                | No       | `true` for rollback-to-embedded directives                  |
-| `signature`         | string                 | No\*     | Base64 RSA-SHA256 signature (required when signing)         |
-| `certificateChain`  | string                 | No\*     | PEM certificate chain (required when signing)               |
-| `rolloutPercentage` | number                 | No       | 1-100, percentage of devices to target (default: 100)       |
+| Field               | Type                   | Required | Description                                                                                                                                                                    |
+| ------------------- | ---------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `branch`            | string                 | Yes      | Branch name (e.g., `"production"`)                                                                                                                                             |
+| `branchId`          | string                 | No       | Destination branch by id. Wins over `branch`; no branch or channel is created                                                                                                  |
+| `projectId`         | string                 | Yes      | Project ID (older CLIs send `slug` instead)                                                                                                                                    |
+| `runtimeVersion`    | string                 | Yes      | e.g., `"1.0.0"`                                                                                                                                                                |
+| `platform`          | `"ios"` \| `"android"` | Yes      | Target platform                                                                                                                                                                |
+| `message`           | string                 | Yes      | Publish message from developer                                                                                                                                                 |
+| `groupId`           | string                 | Yes      | Links iOS + Android updates from same publish. One branch, and one update per platform and runtime version; otherwise `409`                                                    |
+| `metadata`          | object                 | Yes      | Manifest metadata field, nested at most 64 levels (`extra` too)                                                                                                                |
+| `extra`             | object                 | No       | Manifest extra field (includes `expoClient`)                                                                                                                                   |
+| `assets`            | array                  | Yes      | `[{ hash, key, isLaunch }]` — references to uploaded assets                                                                                                                    |
+| `id`                | string                 | No       | Update id. A signed manifest's own `id` is used, and a different value here is refused                                                                                         |
+| `manifestBody`      | string                 | No\*     | Verbatim signed manifest JSON (required when signing)                                                                                                                          |
+| `directiveBody`     | string                 | No\*     | Verbatim directive JSON, for a signed rollback or one with a chosen commit time. Without it the server dates the rollback just after the live update and renders the directive |
+| `isRollback`        | boolean                | No       | `true` for rollback-to-embedded directives                                                                                                                                     |
+| `signature`         | string                 | No\*     | Base64 RSA-SHA256 signature (required when signing)                                                                                                                            |
+| `certificateChain`  | string                 | No\*     | PEM certificate chain (required when signing)                                                                                                                                  |
+| `rolloutPercentage` | number                 | No       | 1-100, percentage of devices to target (default: 100)                                                                                                                          |
 
 \* Required when code signing is enabled for the project.
 
@@ -109,7 +115,7 @@ flowchart TD
 
 ## Asset Deduplication
 
-Assets are globally deduplicated by content hash:
+Assets are globally deduplicated by their hash (content type and file content):
 
 ```mermaid
 graph LR
@@ -152,23 +158,28 @@ When `manifestBody` or `directiveBody` is provided, the server must validate tha
 
 **Validation rules for `manifestBody`:**
 
-| Signed body field | Must match request field           |
-| ----------------- | ---------------------------------- |
-| `id`              | (generated — skip)                 |
-| `runtimeVersion`  | `runtimeVersion`                   |
-| `launchAsset.key` | The asset with `isLaunch: true`    |
-| `assets[].key`    | Each entry in `assets[]`           |
-| `assets[].hash`   | Corresponding `hash` in `assets[]` |
-| `extra`           | `extra` (if provided)              |
+| Signed body field | Must match request field                                                                                              |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `id`              | A lower-case UUID; becomes the update's id. A different request `id` is a `400`, an id that is already in use a `409` |
+| `launchAsset.url` | Must name this project and the manifest's `id` (checked on republish only)                                            |
+| `runtimeVersion`  | `runtimeVersion`                                                                                                      |
+| `launchAsset.key` | The asset with `isLaunch: true`                                                                                       |
+| `assets[].key`    | Each entry in `assets[]`                                                                                              |
+| `assets[].hash`   | `contentChecksum` in `assets[]`, or `hash` without one                                                                |
+| `extra`           | `extra` (if provided)                                                                                                 |
 
 **Validation rules for `directiveBody`:**
 
-| Signed body field       | Must match                     |
-| ----------------------- | ------------------------------ |
-| `type`                  | Must be `"rollBackToEmbedded"` |
-| `parameters.commitTime` | Must be valid ISO 8601         |
+| Signed body field       | Must match                                                |
+| ----------------------- | --------------------------------------------------------- |
+| `type`                  | Must be `"rollBackToEmbedded"`                            |
+| `parameters.commitTime` | UTC with milliseconds, such as `2026-01-01T00:00:00.000Z` |
 
 If validation fails, return `400 Bad Request` with a descriptive error indicating which fields are inconsistent. This check runs before the D1 transaction — no data is written for invalid requests.
+
+## Repeated Publish
+
+A publish whose response was lost may be sent again with the same `groupId`. The group already holds an update for that platform and runtime version, so the second request is a `409` that names it: the first one went through and nothing is left to do. A new group id is only for publishing something else.
 
 ## Same-Runtime Publish Blocking
 
@@ -184,5 +195,7 @@ LIMIT 1
 ```
 
 If the result has `1 <= rollout_percentage <= 99`, reject the publish. The publisher must first complete or revert the active rollout before publishing a new update.
+
+The check runs before a missing branch or channel is created, so a refused publish leaves neither behind, and again as part of the insert itself, so a rollout that starts at the same moment cannot slip past it.
 
 This prevents ambiguous resolution where a partially-rolled-out update and a newer update coexist on the same branch — the client behavior in this case is undefined by the EAS protocol.

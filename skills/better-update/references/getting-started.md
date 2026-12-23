@@ -90,25 +90,32 @@ better-update login
 
 Opens `<webUrl>/auth/cli-login` in the default browser, starts a local listener on a random port,
 and waits for the callback. The token is saved to `~/.better-update/auth.json` (mode `0600`; the
-directory is `0700`).
+directory is `0700`). The CLI gets a login of its own: switching organization or signing out in the
+browser does not change it. Logging in needs a browser sign-in from the last 24 hours; the page offers
+to sign in again when it is older.
 
 Headless / remote machine:
 
 ```bash
-better-update login --api-key      # then paste a session token manually
+better-update login --api-key      # then paste the token of another CLI login
 ```
 
+Only the token of a CLI login works (`~/.better-update/auth.json` on the other machine); a browser session
+token does not. It is checked with the server and not saved when refused. In CI use a robot, never a
+person's login.
+
 Or skip the file entirely with a robot account (mint one from inside the linked project with
-`credentials robot create` — robots are project-scoped: one robot = one project + one role, both
-fixed at creation via `--project <projectId>` / `--role <maintainer|developer|reporter>`, defaulting
-to the linked project + `developer`; see `references/credentials.md`), which takes priority over
+`credentials robot create` — robots are project-scoped: one robot = one project + one role, set with
+`--project <projectId>` / `--role <maintainer|developer|reporter>`, defaulting to the linked project +
+`developer`. The project is fixed; `credentials robot update` changes the role. See `references/credentials.md`), which takes priority over
 the file:
 
 ```bash
 BETTER_UPDATE_ROBOT=… better-update update list
 ```
 
-`better-update logout` deletes `~/.better-update/auth.json`; add `--all` to also clear the cached
+`better-update logout` ends this login on the server and deletes `~/.better-update/auth.json`, also when
+the server is out of reach (it says so then); add `--all` to also clear the cached
 Apple Developer session. `better-update whoami` prints the authenticated user/actor and active org.
 
 ## Link a project
@@ -124,6 +131,14 @@ existing project by `expo.slug` (creates one if none, using `expo.name`/`expo.sl
 writes the project id back into the Expo config. `--id` links by an explicit project id (skips the
 slug lookup/creation). For **non-Expo** projects, `--name`/`--slug` default to the package.json name
 / kebab-cased name, and the id is written to `eas.json`'s top-level `projectId` instead of `app.json`.
+
+- The slug lookup also finds archived projects. They are read-only until `projects unarchive`.
+- A project already linked to an id that was deleted, or that belongs to another organization, is not
+  re-linked silently: `init` asks, and exits 4 in CI. Check `better-update org list` first.
+- A `projectId` in `eas.json` wins over the Expo config, so `init` updates it there too.
+- A broken Expo config or `eas.json` stops `init` before it creates anything.
+- An `app.json` with comments, JSON5 syntax or a number too large to be read exactly is not rewritten:
+  `init` fails and prints the snippet to paste in.
 
 For an Expo project the written config looks like:
 
@@ -167,6 +182,8 @@ and from then on `update publish --branch main` reaches every device on `product
 
 - `~/.better-update/config.json` — `baseUrl` + `webUrl` overrides
 - `~/.better-update/auth.json` — saved login token (mode `0600`)
+- `~` is `HOME`, or the user's home from the system when `HOME` is unset or empty. A user with no home
+  at all cannot `login`: set `HOME`, or use `BETTER_UPDATE_ROBOT`.
 - `./app.json` — `expo.extra.betterUpdate.projectId`
 
 ## First update, end to end
@@ -174,8 +191,7 @@ and from then on `update publish --branch main` reaches every device on `product
 ```bash
 better-update login
 better-update init
-better-update branches create --name main          # publish target must exist first
-better-update update publish --branch main --message "Hello from better-update"
+better-update update publish --branch main --message "Hello from better-update"   # creates the branch `main` if needed
 better-update channels create --name production --branch main
 ```
 
@@ -187,8 +203,8 @@ new manifest on next launch.
 ```bash
 better-update status                 # linked project, credential counts, recent builds
 better-update doctor                 # check Node>=22, signing tools, server reachability, auth, config (exit 6 on any fail)
-better-update open [resource]        # open the dashboard; resource ∈ builds|updates|channels|branches|credentials|devices|env-vars|webhooks|settings
-better-update autocomplete <shell>   # print a bash|zsh|fish completion script
+better-update open [resource]        # open the dashboard; resource ∈ project|builds|updates|channels|branches|credentials|devices|env-vars|settings
+better-update autocomplete <shell>   # print a bash|zsh|fish|powershell completion script
 ```
 
 Run `doctor` first when a command misbehaves — it pinpoints a missing tool, an expired token, or an

@@ -233,6 +233,7 @@ better-update init
 #   1. Reads app.json for project name + slug
 #   2. Creates project on server (or links to existing)
 #   3. Writes projectId to app.json expo.extra.betterUpdate.projectId
+#      (refused, with the snippet to paste, when the file has comments or JSON5 syntax)
 # Non-Expo project (KMP / Flutter / native — no app.json):
 #   1. Derives name/slug from --name/--slug, else package.json `name`, else the directory name
 #   2. Creates project on server (or links to existing)
@@ -437,7 +438,7 @@ export BETTER_UPDATE_TOKEN=bu_...
 
 # For non-interactive credential decryption in CI, also provide the encryption
 # identity private key (no passphrase prompt — the CI secret store is the boundary)
-export BETTER_UPDATE_IDENTITY=AGE-SECRET-KEY-1...
+export BETTER_UPDATE_IDENTITY=AGE-SECRET-KEY-…
 ```
 
 The bearer token is stored at `~/.better-update/auth.json` (mode 0600). It is separate from the encryption identity, which lives at `~/.better-update/identity.json` (sealed with a passphrase) or, in CI, in `BETTER_UPDATE_IDENTITY`. The token authenticates the API; the identity decrypts credentials — both are needed to recover a credential (see [02-credential-vault.md](./02-credential-vault.md)).

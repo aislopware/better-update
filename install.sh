@@ -40,9 +40,13 @@ case "$arch" in
 esac
 libc=""
 if [ "$os" = linux ]; then
-  if ls /lib/ld-musl-* >/dev/null 2>&1 || (ldd --version 2>&1 | grep -qi musl); then
-    libc="-musl"
-  fi
+  # Ask ldd first: a glibc host with the musl package also has the musl loader,
+  # but not the musl libstdc++ the -musl binary needs.
+  case "$(ldd --version 2>&1 || true)" in
+    *musl*) libc="-musl" ;;
+    *GLIBC* | *GNU* | *"Free Software Foundation"*) ;;
+    *) if ls /lib/ld-musl-* >/dev/null 2>&1; then libc="-musl"; fi ;;
+  esac
 fi
 target="$os-$arch$libc"
 case "$target" in
@@ -53,7 +57,7 @@ esac
 # --- version ----------------------------------------------------------------
 version="${BETTER_UPDATE_VERSION:-}"
 if [ -z "$version" ]; then
-  # publish-cli marks every CLI release as the repo's "latest", so the
+  # publish-cli keeps the repo's "latest" on the newest CLI release, so the
   # /releases/latest redirect names it. That is a plain github.com URL, not the
   # REST API, which allows 60 unauthenticated requests an hour per IP — CI
   # runners behind one office IP exhaust that quickly.

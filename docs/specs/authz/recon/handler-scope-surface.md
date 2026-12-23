@@ -68,7 +68,8 @@ flat org-level permission checks.
 | `handlers/submissions.ts`                     | (multiple)                           | `submission:*`                               | Submission tracking, org-wide                                                 |
 | `handlers/audit-logs.ts`                      | 16                                   | `auditLog:read`                              | Audit log read, org-wide                                                      |
 | `handlers/analytics.ts`                       | 13, 31, 54, 73                       | `project:read`                               | Analytics read, project-scoped                                                |
-| `handlers/builds.ts`                          | 139, 223, 306, 323, 336, 363, 406    | `build:*`                                    | Build pipeline, project-scoped; no channel involvement                        |
+| `handlers/builds.ts`                          | (multiple)                           | `build:*`                                    | Build pipeline, project-scoped; no channel involvement                        |
+| `handlers/build-upload.ts`                    | (multiple)                           | `build:create`                               | Build upload (reserve, complete), project-scoped                              |
 | `handlers/fingerprints.ts`                    | 18                                   | `build:read`                                 | Build artifact read, project-scoped                                           |
 | `handlers/apple-teams.ts`                     | 15                                   | `appleCredential:read`                       | Apple team lookup, org-wide                                                   |
 

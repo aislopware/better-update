@@ -2,7 +2,7 @@
 
 ## Overview
 
-Clients can set custom key-value parameters via `Updates.setExtraParamAsync(key, value)`. These are sent as the `Expo-Extra-Params` header on every manifest request. The server parses, logs, and echoes them back — but does **not** use them for update resolution in the initial implementation.
+Clients can set custom key-value parameters via `Updates.setExtraParamAsync(key, value)`. These are sent as the `Expo-Extra-Params` header on every manifest request. The server records them in analytics, but does **not** use them for update resolution and does not send them back.
 
 This enables client-side segmentation (analytics, A/B cohort tracking) without fragmenting the manifest cache.
 
@@ -32,7 +32,6 @@ Extra params are parsed in Step 1 of the manifest resolution algorithm (spec 04)
 flowchart LR
     Parse["1 · Parse headers<br/>(including expo-extra-params)"] --> CacheKey["2 · Build cache key<br/>(extra params excluded)"]
     CacheKey --> Resolve["3-8 · Normal resolution"]
-    Resolve --> Persist["9 · Persist client-echoed<br/>extra-params (bookkeeping)"]
     Parse --> WAE["WAE data point<br/>(if tracking active)"]
 ```
 
@@ -40,11 +39,11 @@ flowchart LR
 
 Parse `expo-extra-params` as an SFV dictionary. Store the parsed map on the request context for downstream use. If absent or malformed, use an empty map.
 
-### Step 9 — Persist (bookkeeping only)
+### Not echoed, not stored
 
 `better-update` does **NOT** emit an `expo-server-defined-headers` response header. Echoing the client's own `expo-extra-params` back would be inert: the `expo-updates` client sources extra-params from its **own** persisted store (`FileDownloader` keeps `getServerDefinedHeaders` and `getExtraParams` as separate stores), never from a server echo — and a `:base64:` byte-sequence value falls outside the Expo SFV-0 subset, so emitting it would be a spec-malformed (if client-tolerated) header. Absent the header, the device keeps its existing stored map, which is the correct safe default.
 
-The server instead persists the client-echoed `expo-extra-params` value per `(projectId, scopeKey)` as **bookkeeping only** (off the critical path via `waitUntil`, failure-isolated). This never influences manifest serving.
+The server stores the value nowhere else: the Analytics Engine data point (`blob8`) is the only record.
 
 ## Cache Impact
 
@@ -57,30 +56,6 @@ Extra params are **excluded** from the cache key. All clients requesting the sam
 | `platform`        | Yes      | ios vs android                                                      |
 | `runtimeVersion`  | Yes      | Version targeting                                                   |
 | `extraParams`     | **No**   | Informational only — including them would fragment cache per device |
-
-### Echo Handling with Cache
-
-The `expo-server-defined-headers` echo is applied **after** the cache lookup, on a cloned response. This prevents cross-client state leakage:
-
-1. Cache stores the manifest response **without** request-specific `expo-server-defined-headers`
-2. On cache hit, the Worker clones the cached response
-3. The Worker adds the current client's extra params to `expo-server-defined-headers` on the clone
-4. The clone (with correct per-client echo) is returned to the client
-
-This ensures each client receives its own extra params in the echo, not another client's values. The cache entry remains client-agnostic.
-
-```mermaid
-flowchart LR
-    CacheHit["Cache HIT"] --> Clone["Clone response"]
-    Clone --> AddEcho["Add expo-server-defined-headers<br/>(current client's extra params)"]
-    AddEcho --> Return["Return to client"]
-
-    CacheMiss["Cache MISS"] --> Build["Build manifest response<br/>(without extra param echo)"]
-    Build --> Store["cache.put(response)"]
-    Store --> Clone2["Clone stored response"]
-    Clone2 --> AddEcho2["Add expo-server-defined-headers"]
-    AddEcho2 --> Return2["Return to client"]
-```
 
 ## Analytics Integration
 
@@ -97,7 +72,7 @@ This enables filtering analytics by extra param values (e.g., "manifest requests
 | Header                        | Direction       | Interaction with extra params                                                                                                |
 | ----------------------------- | --------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `expo-manifest-filters`       | Server → Client | None. Manifest filters control client-side asset filtering. Extra params are client → server metadata. Independent concerns. |
-| `expo-server-defined-headers` | Server → Client | Server echoes extra params here for client persistence.                                                                      |
+| `expo-server-defined-headers` | Server → Client | None. The server does not send this header.                                                                                  |
 | `eas-client-id`               | Client → Server | Independent. Client ID is used for rollouts; extra params are for custom metadata.                                           |
 
 ## Future: Server-Side Targeting
@@ -113,4 +88,4 @@ This requires:
 | **Configuration**       | Project-level setting declaring which extra param keys are targeting keys |
 | **Resolution change**   | Add targeting evaluation between channel resolution and update query      |
 
-This is explicitly out of scope for the initial implementation. The current design (parse, log, echo) provides the foundation without the cache fragmentation cost.
+This is explicitly out of scope for the initial implementation. The current design (parse and record) provides the foundation without the cache fragmentation cost.

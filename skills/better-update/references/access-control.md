@@ -1,7 +1,8 @@
 # Access control, devices, and webhooks
 
 This reference covers the organization-management surfaces: GitLab-style RBAC (fixed org + project
-roles, protected environments/credentials), Apple device registration, and webhook subscriptions.
+roles, protected environments/credentials), Apple device registration, and webhook subscriptions
+(stored only: events are not delivered yet).
 
 ## Access model — GitLab-style RBAC
 
@@ -10,11 +11,17 @@ Two fixed role ladders; no policy documents, no groups, no allow/deny statements
 **Org roles** (`owner | admin | member`):
 
 - **Owner** — org root (set at org creation). Unconditional allow; org delete, granting/revoking
-  `admin`.
+  `admin`, removing an admin.
 - **Admin** — org management (members, invitations, robots, vault access, webhooks, audit log,
   environments + protection toggles, org settings) and an **implicit maintainer on every project**.
-- **Member** — baseline. Sees the org, but only the projects where they hold a project role
-  (no role ⇒ the project 404s). Any member may create a project (becoming its maintainer).
+- **Member** — baseline. Sees the org, but works only in the projects where they hold a project role:
+  without one, reads there answer 403, listing its branches, channels, updates and a channel's
+  compatible builds included. Any member may create a project (becoming its maintainer).
+
+Any member may leave the organization (Members page), except its last owner. Inviting an address that
+already has a pending invitation replaces that one: the old link stops working and only the new role
+and projects apply. Inviting someone who is already a member answers 409; change their role or project
+membership instead.
 
 **Project roles** (`maintainer | developer | reporter`, granted per principal per project):
 
@@ -28,24 +35,27 @@ Effective role on a project = max(org-role-implied, project role). Human roles a
 web dashboard (Members page for org roles; a project's Settings → Members for project roles;
 invitations can carry an org role + project grants).
 
-**Robots are project-scoped** (GitLab project-access-token shape): one robot = **one project + one
-project role**, both fixed at creation (`credentials robot create --project <id> --role
-<maintainer|developer|reporter>` — see `references/credentials.md`). A robot authenticates as an org
-_member_ with exactly that one project membership: it can never manage org members, webhooks, or
-org settings, cannot create projects, and cannot WRITE org-global env vars (it can still READ them
-with developer+). Robot management (create/rotate/revoke) takes **Maintainer+ on the robot's
-project** (org admin/owner implicitly), while GRANTING a robot vault access stays an org-admin
-operation (`vaultAccess:*`) — a plain Maintainer mints an OTA-publishing robot, an admin makes it
-credential-decrypting (`credentials access grant <robot-id>`). `robot list` scopes to the session's
-active org and, for non-admins, to projects they maintain — an empty list can just mean the wrong
-active org (`better-update org list`). The dashboard lists a project's robots read-only (project →
-Robot accounts, visible to Maintainer+); all mutations stay CLI-only.
+**Robots are project-scoped** (GitLab project-access-token shape): one robot = **one project + one project
+role** (`credentials robot create --project <id> --role <maintainer|developer|reporter>` — see
+`references/credentials.md`). The project is fixed at creation; `credentials robot update` changes the role
+in place, with the same secret. A bot that reads several projects needs one robot in each. A robot
+authenticates as an org _member_ with exactly that one project membership: it can never manage org members,
+webhooks, or org settings, cannot create projects, and cannot WRITE org-global env vars (it can still READ
+them with developer+). Robot management (create/rotate/revoke) takes **Maintainer+ on the robot's project**
+(org admin/owner implicitly), while GRANTING a robot vault access stays an org-admin operation
+(`vaultAccess:*`) — a plain Maintainer mints an OTA-publishing robot, an admin makes it
+credential-decrypting with `credentials access grant <vault-key-id>` (the robot's vault key, not the robot
+id; see `references/credentials.md`). `robot list` scopes to the session's active org and, for non-admins,
+to projects they maintain — an empty list can just mean the wrong active org (`better-update org list`).
+The dashboard lists a project's robots read-only (project → Robot accounts, visible to Maintainer+); all
+mutations stay CLI-only.
 
 **Vault participation** (self-service: `identity create`/`register`, self-linking your own device,
 fetching your own key wrap to unlock, account-key enrolment in the web) requires **developer or
 higher on at least one project** — org admins/owner always qualify; reporter-only members and
 members with no project role are refused (403). GRANTING vault access to someone (or something)
-else, bootstrap, and rotation stay org-admin operations. Losing your last developer+ project role
+else, bootstrap, and rotation stay org-admin operations. A person must qualify before an admin can grant
+to their key (400 otherwise): give them Developer on a project first. Losing your last developer+ project role
 (downgrade to reporter, removal, project delete) drops your vault wraps and flags the vault for
 rotation — access must be re-granted after you regain a qualifying role.
 
@@ -53,6 +63,14 @@ rotation — access must be re-granted after you regain a qualifying role.
 (and org admins/owner) — developers cannot publish/edit branches, channels, updates, rollouts, or
 env vars inside them. Toggle protection in the dashboard (Environment variables → Environments) or
 via the API (org admin+).
+
+A protected channel also protects **every branch it serves**, whatever the branch is called, the target
+of an active branch rollout included. Publishing, republishing, changing a rollout and renaming such a
+branch, and uploading source maps for its updates, need Maintainer (403 `Branch "main" is served by
+protected channel "production"`). For CI,
+publish to a branch no protected channel serves and let a maintainer promote the update; or raise the
+robot with `credentials robot update <id> --role maintainer`, knowing that a maintainer robot can also
+create and revoke robots.
 
 **Org credentials are usable in a project only when BOUND to it.** Apple teams, team-less ASC API
 keys, Google service-account keys, and upload keystores are stored at org scope, but a
@@ -92,6 +110,12 @@ existing children. Google service-account keys and upload keystores have per-row
 protection is org admin+. Note RBAC gates the API only: decrypting credential blobs still requires
 vault access (E2E).
 
+**Credentials bound to all projects** can only be deleted by an org admin/owner, protected or not, whatever
+the caller's project role (for an Apple credential the team's binding counts). Any member can create a
+project and is its Maintainer, so they can read and download such a credential **even when it is
+protected**, and decrypt it if they have vault access. Bind a credential that must stay restricted to named
+projects.
+
 ## devices — Apple UDID registration
 
 For ad-hoc / development provisioning, Apple needs the device UDIDs. These register them with
@@ -103,7 +127,8 @@ are unmanaged: builds never auto-regenerate them).
 ```bash
 better-update devices add [--udid <udid>] [--name <name>] [--device-class IPHONE|IPAD|MAC|UNKNOWN] \
   [--apple-team-id <uuid>] [--invite] [--expires-in 24h] [--no-qr]
-better-update devices list [--device-class <…>] [--apple-team-id <uuid>] [--query <q>] [--enabled true|false] [--page <n>] [--limit <n>=20]
+                                                            # class default: MAC for a --udid in UUID form, else IPHONE
+better-update devices list [--device-class <…>] [--apple-team-id <uuid>] [--query <q>] [--enabled | --no-enabled] [--page <n>] [--limit <n>=20]   # --limit at most 100
 better-update devices view <id>
 better-update devices sync [--apple-team-id <uuid>] [--asc-api-key-id <id>] [--no-push] [--no-pull]
 better-update devices rename <id> [--name <new-name>]
@@ -113,16 +138,22 @@ better-update devices delete <id> [--yes]
 ```
 
 - `devices add` either registers directly (`--udid`) or, with `--invite`, generates a self-service
-  enrollment URL (a QR by default; `--no-qr` to suppress, `--expires-in` to set its TTL, e.g. `7d`).
+  enrollment URL (a QR by default; `--no-qr` to suppress, `--expires-in` to set its TTL in hours or days,
+  `1h` to `168h`, e.g. `24h` or `7d`).
 - `devices sync` reconciles with App Store Connect — `--no-push` skips registering local-only devices
   on Apple, `--no-pull` skips importing Apple-registered ones; it requires `--apple-team-id` or
-  `--asc-api-key-id`. `--apple-team-id` is the internal team UUID, not the Apple Team Identifier.
+  `--asc-api-key-id`. `--apple-team-id` is the internal team UUID, not the Apple Team Identifier. Only
+  devices enabled in better-update are pushed. A device disabled on the Apple portal is neither
+  imported nor registered again. Macs are registered as macOS devices.
 
 ## webhooks — event subscriptions
 
+**Events are not delivered yet**: these commands only store the subscription. For automation today, poll
+`update list` / `builds list`, or let the CI job that publishes call your endpoint.
+
 ```bash
 better-update webhooks list
-better-update webhooks create --name <name> --url <https-url> --events <csv> [--project-id <id>]
+better-update webhooks create --name <name> --url <url> --events <csv> [--project-id <id>]
 better-update webhooks view <id>
 better-update webhooks update <id> [--name <name>] [--url <url>] [--events <csv>] [--enable] [--disable]
 better-update webhooks delete <id> [--yes]

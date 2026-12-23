@@ -54,8 +54,9 @@ Project role  (project_member.role)    maintainer | developer | reporter
   webhooks, audit log, org environments, protection toggles, org settings.
   Implicit **maintainer on every project**.
 - **Member** — baseline. Sees the org, sees ONLY projects where they hold a
-  `project_member` row. No row ⇒ the project 404s (enumeration-safe, reuses
-  `auth/ownership.ts`).
+  `project_member` row. No row ⇒ the project is left out of lists and reading it
+  or anything in it is a `403`. A project of another organization is a `404`
+  (`auth/ownership.ts`).
 
 Project roles (per `project_member` row; one row per principal per project):
 
@@ -103,7 +104,8 @@ allowed iff SOME bound project gives them the required effective rank —
 `developer` for read/create/update/download, `maintainer` for delete, and
 `maintainer` for EVERYTHING when the row is protected (§3b). An UNBOUND
 credential is admin-only. Owner/admin/superadmin bypass bindings entirely
-(implicit maintainer everywhere).
+(implicit maintainer everywhere). Deleting is stricter when the credential is
+bound to all projects (below).
 
 Binding management: org admin/owner (`credentialBinding:*` = ≥A), routes
 mirror the protection toggles. PLUS auto-bind: when a project Maintainer
@@ -137,6 +139,22 @@ explicit per-project rows remain. Credential list responses expose
 `bindings list` entries synthesized from the org-wide row carry
 `allProjects: true` and shadow an explicit row for the same resource.
 
+DELETE of a credential bound to all projects takes an org admin, owner or
+superadmin, whatever the caller's project role, protected or not, and also when
+the credential is bound to one of the caller's projects explicitly: any member
+may create a project and is its maintainer, so maintainer rank there says
+nothing about a credential every project uses. The binding that counts is the
+row's own for a Google key or an upload keystore, the Apple team's for every
+team-scoped Apple credential (team ASC keys included), and the key's own for a
+team-less ASC key. Read, list, create, update, download and resolve, and
+everything on devices, keep the rank rule above.
+
+So an all-projects binding lets any member who creates a project read and
+download the credential even when it is PROTECTED. Decrypting still needs vault
+access: "protected" keeps out developers, but not a member who creates a project
+and holds vault access. Bind a credential that must stay restricted to named
+projects instead.
+
 The v1 `anywhereRank` helper survives for exactly ONE rule: org-global env-var
 reads (`envVar:read` on the `global` sentinel) stay at ≥D-anywhere — global
 env vars are org config shared by design, not credentials.
@@ -155,10 +173,13 @@ nothing org-level.
 Management is project-scoped: create/rotate/revoke/read = effective ≥M on the
 robot's project (`robotAccount:*` moves into PROJECT_RULES). Routes stay flat
 (`/api/robot-accounts` with `projectId` in body/row) so legacy rows remain
-listable/revocable. Vault mechanics unchanged: the robot's machine key is an
-org-vault recipient; GRANTING vault access still takes an org admin who holds
+listable/revocable. The robot's machine key is an org-vault recipient; GRANTING vault access still takes an org admin who holds
 vault membership (`vaultAccess:*` unchanged) — a plain Maintainer can mint an
 OTA-publishing robot but not a credential-decrypting one.
+
+Revoking a robot, or deleting its project, also drops the robot's vault wraps
+and revokes its machine key, in the same batch as the robot row, and flags the
+vault for rotation: the holder of the key may have kept what it could decrypt.
 
 Migration posture: existing robots (all v1, org-scoped) get
 `project_id = NULL` and STOP AUTHENTICATING (`verifyBearer` requires a
@@ -201,9 +222,9 @@ protected environment).
 
 | resource                                            | rule                                                                                                                                                                                                                                                                                                                                           |
 | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| organization                                        | read: any member · update: ≥A · delete: O (better-auth, unchanged)                                                                                                                                                                                                                                                                             |
-| member                                              | read (directory): any member · role change / remove: ≥A · granting or revoking `admin`/`owner`: O only                                                                                                                                                                                                                                         |
-| invitation                                          | org-level (role member/admin): ≥A · project-level grants ≤ maintainer: project ≥M may invite to THEIR project                                                                                                                                                                                                                                  |
+| organization                                        | read: any member · update: ≥A · delete: O (better-auth route, see UNIFIED-AUTHZ)                                                                                                                                                                                                                                                               |
+| member                                              | read (directory): any member · role change / remove: ≥A · granting or revoking `admin`/`owner`, and removing an admin: O (or superadmin) only · removing yourself: any member, except the last owner                                                                                                                                           |
+| invitation                                          | read / create / cancel: ≥A · inviting an `admin`: O (or superadmin) only · a robot cannot invite · an address that is already a member: 409 · inviting an address again replaces its pending invitation · a project maintainer adds existing members through `project_member` instead                                                          |
 | project_member                                      | read: ≥R on that project · add/update/remove up to maintainer: ≥M on that project                                                                                                                                                                                                                                                              |
 | robotAccount                                        | v2: PROJECT rule — ≥M on the robot's project (create/rotate/revoke/read); legacy NULL-project rows: ≥A                                                                                                                                                                                                                                         |
 | credentialBinding                                   | v2: read ≥A · bind/unbind ≥A · auto-bind on create by project ≥M (create payload `projectId`)                                                                                                                                                                                                                                                  |
@@ -212,8 +233,8 @@ protected environment).
 | webhook                                             | ≥A                                                                                                                                                                                                                                                                                                                                             |
 | device                                              | ≥D⚓ via the device's team binding (read/create/update/delete); team-less registration requests: ≥A                                                                                                                                                                                                                                            |
 | environment (org env names + protection toggle)     | read: any member · create/update/delete/protect: ≥A                                                                                                                                                                                                                                                                                            |
-| appleCredential                                     | §3b — non-protected row: ≥D⚓ (read/update/download), delete ≥M⚓ · row-protected: ≥M⚓ (all actions) · create under a protected TEAM: ≥M⚓ · protect toggles: ≥A                                                                                                                                                                              |
-| androidCredential (org: upload keystores, GSA keys) | same ladder as appleCredential, per-row toggle + per-row binding                                                                                                                                                                                                                                                                               |
+| appleCredential                                     | §3b — non-protected row: ≥D⚓ (read/update/download), delete ≥M⚓ · row-protected: ≥M⚓ (all actions) · delete when the team or team-less key is bound to all projects: ≥A (§1a) · create under a protected TEAM: ≥M⚓ · protect toggles: ≥A                                                                                                   |
+| androidCredential (org: upload keystores, GSA keys) | same ladder as appleCredential, per-row toggle + per-row binding · delete when bound to all projects: ≥A (§1a)                                                                                                                                                                                                                                 |
 | project:create                                      | any org member; creator is auto-added as its maintainer                                                                                                                                                                                                                                                                                        |
 
 Superadmin (platform, cross-org) is untouched.
@@ -253,6 +274,17 @@ Only the guard's question changes:
 `auth/policy.ts:101-125`. The user-visible semantics of the toggle are
 identical to GitLab protected branches: developers cannot push to protected,
 maintainers can.)
+
+Devices receive a branch through channels, so a protected channel also protects
+every branch it serves, whatever the branch is called, the target of an active
+branch rollout included. Below maintainer, publishing to such a branch,
+republishing to it, changing a rollout on it and renaming it are a `403` that
+names the channels (`auth/branch-access.ts`). Creating an unprotected channel
+that points at such a branch stays allowed.
+
+Creating a branch is a write to the environment of its name, as creating a
+channel is, and uploading an update's source map is a write to its branch: both
+need maintainer where publishing does.
 
 ### 3b. Protected credentials
 
@@ -297,6 +329,14 @@ the generic `assertAccess` (which would need its own repo lookups). Toggle
 mutations: `PUT/DELETE /api/apple/<type>/:id/protection` per child type plus
 the team route, ≥A (`assertOrgAdmin`), audit-logged (`appleTeam.protect` /
 `apple.distribution-certificate.protect` / `.unprotect`, etc.).
+
+Protection does not limit who may delete or download a credential bound to all
+projects: deleting takes an org admin with or without it, and any member who
+creates a project is a maintainer there and may download it (§1a).
+
+Uploading a provisioning profile over an existing row changes that row, so it
+needs `update` on it, judged by the row's own flag, not only the right to create
+under the team.
 
 `apple-team-access.ts` survives: same responsibilities (internal id ↔ 10-char
 team id, list filtering, create-before-upsert gate), but `isAllowed`/glob calls
@@ -395,7 +435,7 @@ get `org_role='admin'`; other robots get developer rows on all projects
 (same prune-by-hand story).
 
 `member.role` becomes meaningful beyond `owner`: `owner | admin | member`
-(written ONLY via IAM routes; better-auth's own role routes stay dormant).
+(written ONLY via IAM routes; better-auth's own role routes are disabled).
 
 ### 4b. Code
 
@@ -444,8 +484,10 @@ Added/changed:
 - `GET/POST /api/projects/:id/members`,
   `PATCH/DELETE /api/projects/:id/members/:principalId` (role in body;
   `principal_type` member|robot).
-- `PATCH /api/members/:id` — org role change (admin↔member; owner transfer
-  stays better-auth/owner-only).
+- `PATCH /api/members/:id` — org role change (admin↔member). No endpoint
+  changes the owner; an operator does that with SQL (`docs/self-hosting.md`).
+- `GET /api/members/project-memberships` names only the projects the caller may
+  read; owner, admin and superadmin see all.
 - `POST /api/invitations` body gains `role: 'admin'|'member'` +
   `projects: [{projectId, role}]`; accept materializes `project_member` rows
   (successor of `applyInvitationGrants`).
@@ -457,7 +499,9 @@ Added/changed:
   `PUT/DELETE /api/projects/:id/credential-bindings/:resourceType/:resourceId`,
   plus `GET /api/credential-bindings/plan` (config-derived bind plan, §1a).
   Credential create payloads accept optional `projectId` for the ≥M auto-bind
-  path. Credential list/detail responses carry `boundProjectIds`.
+  path. Credential list/detail responses carry `boundProjectIds`, and
+  `boundProjects` with names: only of projects the caller may read, and empty
+  when the credential is bound org-wide.
 - Project-member routes admit `principalType: "member"` ONLY (v2): robots
   are not project members — their single project role lives on
   `robot_account` (§1b), so the API literal, the server types, and the web

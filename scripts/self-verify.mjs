@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Autonomous self-verification orchestrator.
 //
-// Runs every test tier that can execute headlessly — lint/typecheck, unit,
+// Runs every test tier that can execute headlessly — lint/typecheck/format, unit,
 // server integration, and the full end-to-end suites (server pool + remote-R2,
 // CLI, web) — captures each tier's exit code, duration, and full log to
 // `.self-verify/`, then writes a machine-readable `summary.json` and prints a
@@ -64,10 +64,11 @@ const hasRemoteR2Creds = () => {
 const TIERS = [
   {
     id: "lint",
-    label: "Lint + typecheck (oxlint + tsgolint, all packages)",
+    label: "Lint + typecheck + format check (the merge-request job's command)",
     group: "static",
     cwd: ROOT,
-    cmd: ["bun", "run", "lint"],
+    // Not `lint`, which is `oxlint --fix`: a gate must not edit the tree.
+    cmd: ["bun", "run", "check"],
   },
   {
     id: "unit",

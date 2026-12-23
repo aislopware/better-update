@@ -8,6 +8,8 @@ Gradual rollouts allow releasing an update to a percentage of users, then increa
 
 EAS Update encodes rollout logic in a **branchMapping** JSON expression tree stored on the channel. The server evaluates this tree using the client's `EAS-Client-ID` header to decide which branch to serve.
 
+`better-update` uses the same names but supports only three conditions: `"true"`, `rolloutToken hash_lt` and `runtimeVersion ==`, combined with `and`.
+
 ## BranchMapping Data Model
 
 The `channels` table has `branch_mapping_json` (JSON expression tree). When set, it overrides `branch_id` for manifest resolution. When `NULL`, the simple `branch_id` mapping applies.

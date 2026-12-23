@@ -91,7 +91,7 @@ better-update env import .env.production                              # KEY=VALU
 better-update env import .env.staging --environment staging --visibility sensitive
 better-update env push [.env.local] --environment production         # auto-classify: EXPO_PUBLIC_* → plaintext, others → sensitive
 better-update env export --environment production > .env.cached       # prints KEY='value' per line (ALL values)
-better-update env pull --environment staging                         # writes .env.local by DEFAULT (KEY="value"), prompts before overwrite
+better-update env pull --environment staging                         # writes .env.local by DEFAULT (KEY='value'), prompts before overwrite
 better-update env pull --environment staging --stdout                # prints `export KEY='value'` for shell sourcing
 ```
 
@@ -102,9 +102,24 @@ better-update env pull --environment staging --stdout                # prints `e
   profile defines in its `env` block are **skipped by default** (so a `pull --profile` → `push`
   round-trip can't copy eas.json config into the server store); pass `--include-profile-keys` to
   push them anyway.
+- Each request of up to 300 values (keys x environments) is saved completely or not at all. A larger
+  `env import`, `push` or `set` is sent in several requests; if a later one fails, the earlier ones stay
+  saved, the error says how many (`--json` error `data`: `{ saved, total }`), and it is safe to run again.
+- A project holds at most 5000 values, counted per environment, and so do the organization's global
+  variables. A request that would go over the limit is refused; changing existing values still works.
+- `env push --json` returns `{ created, updated, skipped, skippedKeys }`: `skipped` counts repeated keys,
+  `skippedKeys` lists the ones an eas.json profile defines.
 - `env export` prints all values to stdout. `env pull` **writes a dotenv file by default** (`.env.local`,
   overridable with `--path`, `--force` to skip the overwrite prompt). To source into a shell, use
-  `--stdout`: `eval "$(better-update env pull --environment staging --stdout)"`.
+  `--stdout`: `eval "$(better-update env pull --environment staging --stdout)"`; a passphrase prompt goes
+  to stderr, so it stays visible. The quotes in the file depend on the value: read it with a dotenv parser,
+  not with a pattern. A value that no dotenv quote style can hold (it mixes quotes, backslashes or carriage
+  returns, or needs quotes and ends in a backslash, as `#x\` does) fails the pull with its key: use
+  `--stdout` or `env exec` for it.
+- `env import` and `env push` skip, and name, keys that are not uppercase letters, digits and underscores.
+- An older CLI stored the escapes of a pulled file as text when the file was pushed back. A value with a
+  quote, backslash, `$` or line break that went through such a round trip may be wrong: check it with
+  `env get --include-sensitive` and set it again.
 - `export`/`pull`/`exec` accept `--profile <name>`: the eas.json build profile's `environment`
   becomes the default scope (a profile that sets none resolves it like EAS: `store` → production,
   `developmentClient` → development, otherwise preview) and its `env` block overlays the server set (profile wins on
@@ -117,6 +132,9 @@ better-update env pull --environment staging --stdout                # prints `e
 better-update env exec staging -- npm run e2e        # runs the command with the env's vars injected; exits with its code
 better-update env exec --profile preview -- bun run dev   # scope + overlay from the eas.json profile
 ```
+
+Like a shell, `env exec` exits 127 when the command is not found, 126 when it cannot be run, and 128+n
+when signal n ended it.
 
 ## What gets injected at publish time
 
@@ -152,3 +170,7 @@ better-update environments delete qa
 ```
 
 A var's `--environment` must name an environment that exists in this set.
+
+`rename` is refused (409) while any variable uses the environment, because the name is sealed inside each
+encrypted value. To move to a new name: create the new environment, set the variables there, change
+`--environment` in CI, then delete the old one.

@@ -292,9 +292,7 @@ half-migrated in a shipped state.
   `lucide-react` are gone, `components.json` is retired, the shadcn colour-role
   aliases in `app.css` are deleted (only `terminal*`/`brand*` survive, which
   Kumo has no word for), `CLAUDE.md`'s UI rules are rewritten and the e2e
-  selectors are retargeted. `tw-animate-css` stays: Kumo's
-  dropdown draws its enter/exit with `animate-in`/`slide-in-from-*` and ships
-  no definitions for them.
+  selectors are retargeted.
 
 ---
 

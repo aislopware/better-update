@@ -33,6 +33,11 @@ better-update branches delete <id>
 `branches view` accepts either a branch ID or a name. Publish to a branch with
 `update publish --branch <name>` (see `publishing.md`).
 
+A **protected** channel (`production` by default) protects every branch it serves, the target of a
+running channel rollout included: publishing, republishing, changing a rollout and renaming such a branch
+need the Maintainer role. Starting a channel rollout from a protected channel therefore locks the target
+branch at once. Details: `access-control.md`.
+
 ## Channels
 
 Each channel has: a name (e.g. `production`), a `branchId` it points at, a `paused` flag (paused

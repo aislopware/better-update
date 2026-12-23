@@ -241,7 +241,7 @@ export function createAuth(env: Env) {
       organization({
         allowUserToCreateOrganization: true,
         organizationLimit: 5,
-        membershipLimit: 100,
+        membershipLimit: 99, // the member list binds one parameter per member plus its LIMIT, and D1 takes 100
         creatorRole: "owner",
       }),
       apiKey([
@@ -312,7 +312,12 @@ flowchart LR
 
 ### 4.3 Auth Middleware
 
-A unified middleware resolves the caller identity from either session cookie or API key, then enforces organization membership and permissions.
+A unified middleware resolves the caller identity from a session cookie, a CLI session or a robot token, then enforces organization membership and permissions.
+
+- **The CLI has its own session.** `better-update login` opens the browser, which asks `/api/auth/one-time-token/generate` for a token that lives 3 minutes; the CLI exchanges it at `/api/auth/one-time-token/verify` for a new session that carries a server-side CLI mark. The browser sign-in must be from the last 24 hours, and an impersonated or CLI session cannot start another one. Signing out in the browser, or switching organization there, does not touch the CLI session, and the other way round.
+- **One resolver.** Cookie and bearer sessions go through the same code. Better Auth validates the session, and one D1 query then reads the user's approval, superadmin flag and membership. Project roles take a second query, only for a plain member.
+- **A bearer must be a CLI session or a robot token.** The token of a browser session sent as a bearer is a `401`, although Better Auth itself would accept it.
+- **`401` means the credential was refused.** A failure to read KV or D1 is a `500`, so an outage does not tell clients to sign in again. With a valid session, a missing approval, no active organization and no membership are each a `403`.
 
 ```mermaid
 flowchart TD
@@ -351,7 +356,8 @@ While the app is in development it must not be publicly usable. New users defaul
 - **`approved` (user column)** — Better Auth `additionalFields`, `defaultValue: false`, `input: false`. New sign-ups are unapproved; the column is never client-settable.
 - **Superadmin** — the Better Auth `admin` plugin adds a global `role` (`admin` | `user`). `role = "admin"` marks a superadmin (distinct from per-org membership roles). Bootstrapped on first sign-up for any email in `SUPERADMIN_EMAILS` (comma-separated `wrangler.jsonc` var, rendered from `BU_SUPERADMIN_EMAILS`; empty by default).
 - **Gate location** — `resolveSession` reads `approved`/`role` **straight from D1** (not the compact cookie cache, which may omit custom fields) right after `getSession`, before the active-org check. An unapproved, non-superadmin session → `403 Forbidden` ("Account pending superadmin approval"). Applies to both transports (browser cookie + CLI session bearer); API keys are minted by already-approved users.
-- **Org creation** — runs through Better Auth's own routes, not the HttpApi middleware, so it has its own gate: `organization.allowUserToCreateOrganization` checks approval in D1.
+- **Organization routes** — Better Auth's own `/organization/*` routes do not pass through the HttpApi middleware, so a plugin (`auth/approval-gate.ts`) gates them. An unapproved user may only accept, reject, read and list invitations, and list and select organizations; `organization.allowUserToCreateOrganization` checks approval for creation. Every other route, new ones included, answers `403`.
+- **Member list** — `/organization/list-members` returns at most 99 members, whatever `limit` asks for, oldest membership first (`auth/member-list-limit.ts`). `sortBy`, `filterField` and a `limit` or `offset` that is not a whole number answer 400 (`auth/input-checks.ts`). `total` counts all of them; a client reads on with `offset`.
 - **Test mode** — email/password sign-ups (only enabled when `TEST_MODE=true`) are auto-approved so the e2e/integration suites run as approved users. Real (OAuth) sign-ups stay gated.
 - **`isSuperadmin`** is surfaced on `AuthContext`; `assertSuperadmin` gates the `/api/admin/*` group (`listUsers`, `approveUser`, `revokeUser`). The dashboard `/admin` page lets a superadmin approve/revoke users; unapproved users are held at `/pending-approval`.
 
@@ -406,7 +412,7 @@ The middleware also enforces **project ownership** — the requested project mus
 
 ### KV for Session Storage
 
-Sessions are stored in KV via `secondaryStorage` instead of D1. This avoids D1 read latency on every authenticated request and keeps session checks at sub-millisecond edge latency.
+Sessions are stored only in KV, via `secondaryStorage`, not in D1.
 
 | KV Key            | Value               | TTL                          |
 | ----------------- | ------------------- | ---------------------------- |
@@ -414,7 +420,9 @@ Sessions are stored in KV via `secondaryStorage` instead of D1. This avoids D1 r
 
 ### Cookie Cache
 
-With `cookieCache.strategy: "compact"`, the session is cached in a signed cookie for 5 minutes. During this window, the middleware reads the session from the cookie without hitting KV or D1 — making auth overhead ~0ms for most requests.
+With `cookieCache.strategy: "compact"`, the session is cached in a signed cookie for 5 minutes. During this window a browser request needs no KV read for its session. A CLI session arrives as a bearer without that cookie, so each of its requests reads KV. Approval and membership are read from D1 on every request, whatever the transport.
+
+So a browser session that was ended elsewhere can act for up to 5 more minutes. Requests that would leave access behind after the session is gone do not trust the cookie and read KV again: creating or rotating a robot, inviting, changing the role of a member, a project member or a robot (all projects included), approving an account, minting a CLI session, unlocking the vault in the browser and deleting an organization. They refuse an ended session: the CLI login at its exchange with `400`, the others with `403`. KV itself can show a deleted session for up to a minute at another location.
 
 ### Wrangler Bindings
 
@@ -457,26 +465,19 @@ Better Auth mounts at `/api/auth/*`. Key endpoints:
 
 ### Organization Management
 
-| Method | Path                                        | Purpose                            |
-| ------ | ------------------------------------------- | ---------------------------------- |
-| POST   | `/api/auth/organization/create`             | Create organization                |
-| POST   | `/api/auth/organization/set-active`         | Set active org for session         |
-| GET    | `/api/auth/organization/full`               | Get org with members & invitations |
-| GET    | `/api/auth/organization/list`               | List user's organizations          |
-| POST   | `/api/auth/organization/invite-member`      | Send invitation                    |
-| POST   | `/api/auth/organization/accept-invitation`  | Accept invitation                  |
-| PATCH  | `/api/auth/organization/update-member-role` | Change member role                 |
-| DELETE | `/api/auth/organization/remove-member`      | Remove member                      |
-| GET    | `/api/auth/organization/has-permission`     | Check caller permission            |
+| Method | Path                                       | Purpose                    |
+| ------ | ------------------------------------------ | -------------------------- |
+| POST   | `/api/auth/organization/create`            | Create organization        |
+| POST   | `/api/auth/organization/set-active`        | Set active org for session |
+| GET    | `/api/auth/organization/list`              | List user's organizations  |
+| POST   | `/api/auth/organization/accept-invitation` | Accept invitation          |
+| GET    | `/api/auth/organization/has-permission`    | Check caller permission    |
 
-### API Key Management
+The plugin's own routes to invite, update or remove a member, to edit the organization and to read it
+whole answer `404`. `/api/invitations`, `/api/members` and `/api/organization` replace them (see
+[Disabled better-auth routes](../authz/UNIFIED-AUTHZ.md#disabled-better-auth-routes)).
 
-| Method | Path                       | Purpose                   |
-| ------ | -------------------------- | ------------------------- |
-| POST   | `/api/auth/api-key/create` | Create org-scoped API key |
-| GET    | `/api/auth/api-key/list`   | List keys for active org  |
-| POST   | `/api/auth/api-key/verify` | Verify a key              |
-| DELETE | `/api/auth/api-key/delete` | Revoke a key              |
+There are no API key routes: robot accounts took the place of API keys.
 
 ---
 
@@ -549,13 +550,17 @@ Better Auth auto-creates these tables via migration:
 
 ### Rate Limiting
 
-| Endpoint Category       | Window | Max Requests |
-| ----------------------- | ------ | ------------ |
-| Sign-in/sign-up         | 60s    | 5            |
-| Password reset          | 60s    | 3            |
-| API key verification    | 60s    | 120          |
-| Organization management | 60s    | 30           |
-| General auth endpoints  | 10s    | 100          |
+| Paths under `/api/auth`                                       | Window | Max requests per client address and path |
+| ------------------------------------------------------------- | ------ | ---------------------------------------- |
+| `/sign-in/*`, `/sign-up/*`, `/one-time-token/*`, `/passkey/*` | 10s    | 20                                       |
+| Everything else                                               | 10s    | 100                                      |
+
+Two Workers rate-limit bindings count the requests. They count per Cloudflare location and
+approximately, so this slows a guessing attack down but is not an exact quota. When a binding is
+missing or fails, the request goes through and the Worker logs a warning.
+
+Only `/api/auth/*` is limited. The management API, robot tokens, manifests and downloads are not: use
+Cloudflare WAF rules in front of the Worker for those.
 
 ### API Key Security
 
@@ -568,7 +573,8 @@ Better Auth auto-creates these tables via migration:
 ### Session Security
 
 - Cookies: `Secure`, `HttpOnly`, `SameSite=Lax`, `__Secure-` prefix
-- Session cached in signed cookie (compact strategy) for 5 min — reduces KV reads
+- Session cached in signed cookie (compact strategy) for 5 min — reduces KV reads of browser requests
+- Signing out ends only that session
 - Session refresh every 24 hours — extends expiry on active use
 - `trustedOrigins` configured for dashboard domain only
 

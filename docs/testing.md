@@ -43,23 +43,24 @@ Exit code is non-zero iff any tier failed. `.self-verify/` is git-ignored.
 Wall-clock figures are from one local run (Apple silicon) for rough ordering,
 not a benchmark.
 
-| id                | runtime                                           | autonomous | ≈ time      | notes                                               |
-| ----------------- | ------------------------------------------------- | ---------- | ----------- | --------------------------------------------------- |
-| `lint`            | oxlint + tsgolint                                 | ✅ yes     | ~7s         | lint + typecheck, all packages                      |
-| `unit`            | node/bun via turbo                                | ✅ yes     | ~15s        | every app + package                                 |
-| `integration`     | `@cloudflare/vitest-plugin`, local D1/R2          | ✅ yes     | ~2m         | real worker, local bindings                         |
-| `cli-integration` | compiled `dist/better-update` spawned, no server  | ✅ yes     | ~1m         | argv/help/`--json` envelope/exit codes, every leaf  |
-| `e2e-server`      | vitest-plugin, **local** D1/R2                    | ✅ yes     | ~1m45s      | pure-API OTA flows (~440 tests); no Cloudflare auth |
-| `e2e-server-r2`   | vitest-plugin, **remote** R2 binding              | ✅ yes\*   | ~20s        | the single direct-upload checksum contract          |
-| `e2e-cli`         | wrangler `createTestHarness` + real `expo export` | ✅ yes     | several min | publish / rollout / rollback / env / codesign       |
-| `e2e-web`         | `createTestHarness` + vite + chromium, all local  | ✅ yes     | several min | API + browser dashboard flows                       |
-| `cli-slow`        | real Android Gradle build                         | ❌ no      | minutes     | needs the Android SDK; `--include-slow` only        |
+| id              | runtime                                           | autonomous | ≈ time      | notes                                                            |
+| --------------- | ------------------------------------------------- | ---------- | ----------- | ---------------------------------------------------------------- |
+| `lint`          | `bun run check` (oxlint + tsgolint + oxfmt)       | ✅ yes     | ~7s         | lint + typecheck + format check, all packages; never edits files |
+| `unit`          | node/bun via turbo                                | ✅ yes     | ~15s        | every app + package                                              |
+| `integration`   | `@cloudflare/vitest-plugin`, local D1/R2          | ✅ yes     | ~2m         | real worker, local bindings                                      |
+| `e2e-server`    | vitest-plugin, **local** D1/R2                    | ✅ yes     | ~1m45s      | pure-API OTA flows (~440 tests); no Cloudflare auth              |
+| `e2e-server-r2` | vitest-plugin, **remote** R2 binding              | ✅ yes\*   | ~20s        | the single direct-upload checksum contract                       |
+| `e2e-cli`       | wrangler `createTestHarness` + real `expo export` | ✅ yes     | several min | publish / rollout / rollback / env / codesign                    |
+| `e2e-web`       | `createTestHarness` + vite + chromium, all local  | ✅ yes     | several min | API + browser dashboard flows                                    |
+| `cli-slow`      | real Android Gradle build                         | ❌ no      | minutes     | needs the Android SDK; `--include-slow` only                     |
 
 \* `e2e-server-r2` reaches the real `*-e2e` R2 bucket via an **API token** read
 from `apps/server/.env.local` (`E2E_CF_ACCOUNT_ID` + `E2E_CLOUDFLARE_API_TOKEN`,
 mapped by `scripts/e2e-r2.sh`) — **never an interactive `wrangler login`**. When
 those vars are absent the tier is **skipped** (logged as `skipped`, not failed),
-so the gate stays green on a machine without the e2e bucket configured.
+so the gate stays green on a machine without the e2e bucket configured. Run through
+`bun run test:e2e`, a `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN` already in the
+environment takes precedence over `.env.local`.
 
 ### Why remote R2 for one file
 
@@ -69,7 +70,8 @@ so the gate stays green on a machine without the e2e bucket configured.
 contract is the one thing miniflare cannot simulate, so this file alone runs on
 the `e2e-pool-r2` project with `remote: true`. Every other e2e flow seeds local
 R2 directly (`seedAssetObject`) and runs fully local on `e2e-pool`. See the
-header comment in `apps/server/vitest.config.ts`.
+header comment in `apps/server/vitest.config.ts`. The local pools block every outbound
+request, and answer `api.cloudflare.com` with a 403, so a test cannot reach a real account.
 
 ### How the out-of-process tiers boot the worker
 
@@ -148,6 +150,10 @@ process plus a result file, so wall-clock time never blocks the caller.
 
 ## Coverage
 
+In the e2e tiers a CLI command is killed after 110 s (890 s in the slow project), because
+`spawnSync` blocks the worker and vitest's own timeout cannot stop it. Interactive (pty) tests take
+their environment from `ptyCliEnv` in `apps/cli/tests/helpers/pty-driver.ts`.
+
 `e2e-cli` exercises the full publish→manifest→rollout→rollback lifecycle against
 a real Expo export and a live worker, including:
 
@@ -164,11 +170,12 @@ a real Expo export and a live worker, including:
   `enableBsdiffPatchSupport` (default on; `--no-enable-bsdiff` flips it off), the
   device-side toggle the whole A-IM negotiation depends on.
 - **bsdiff publish flags** (`publish-bsdiff-flags.test.ts`): the
-  precompute-at-publish path end-to-end through the CLI + server + local R2 — a
-  second publish uploads a real bsdiff patch against the prior update (the
-  producer is portable and runs under bun; ~99.98% smaller than the full bundle),
-  while `--no-patches` skips the phase and `--patch-base-window 0` diffs the
-  embedded baseline only. This is genuine patch _production_, not the hand-seeded
+  precompute-at-publish path end-to-end through the CLI + server + local R2. The
+  first two publishes have different bundles, and the second uploads one real
+  bsdiff patch against the first (the producer is portable and runs under bun). A
+  device on v1 is served that patch, smaller than the full bundle, and a base with
+  the same bundle gets no patch. `--no-patches` skips the phase and
+  `--patch-base-window 0` diffs the embedded baseline only. This is genuine patch _production_, not the hand-seeded
   patch bytes of the integration suite.
 - **resource lifecycles via the CLI surface** — `channels-lifecycle`,
   `branches-lifecycle`, `webhooks-lifecycle`, `devices-lifecycle`: each drives the
@@ -203,7 +210,8 @@ a real Expo export and a live worker, including:
 resolution, bundle/patch negotiation, signing-policy 204s, the reaper, scopeKey
 isolation, env-var delivery, and the webhooks + fingerprints management endpoints
 (`webhooks-flow`, `fingerprints-flow`); `integration` adds the build-artifact
-reaper (`build-gc`, per-profile TTL retention).
+reaper (`build-gc`, per-profile TTL retention) and the daily sweep of assets that no
+update links to.
 
 ### Committed-but-never-run bugs this suite caught
 

@@ -14,6 +14,8 @@ On first publish to a branch that doesn't exist:
 2. Create channel with the same name (linked to the new branch)
 3. Proceed with publish
 
+A new channel's name must not start or end with whitespace or contain control characters (`400`): devices send it in the `expo-channel-name` header, which cannot carry those. Channels that already exist are not checked.
+
 This simplifies the initial setup — `eas update --branch production` just works without pre-creating resources.
 
 ## Validation: Same-Project Enforcement

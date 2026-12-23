@@ -212,6 +212,10 @@ New management API endpoints that proxy to the WAE SQL API.
 
 Every response carries `unavailable: boolean` — see [Read path and availability](#read-path-and-availability).
 
+Timestamps are ISO 8601 in UTC. A channel name with a quote, a backslash or a control character cannot
+be put into an Analytics Engine query, so it returns `unavailable: true`; an `updateId` that is not a
+UUID returns zeros, because no device can have reported it.
+
 ### GET /api/analytics/adoption
 
 Adoption rate: unique devices that received each update.

@@ -74,7 +74,13 @@ build profile in `eas.json`:
 - **`cwd`** (optional) — working directory, relative to the project root.
 - **`env`** (optional) — extra environment variables injected into the command.
 - **`artifactPath`** (optional) — where the built `.ipa`/`.apk`/`.aab` lands (relative to `cwd` or
-  project root), so the CLI can pick it up for upload/submit.
+  project root), so the CLI can pick it up for upload/submit. A literal path or a real glob (`*`, `**`,
+  `{a,b}`); the newest match **written by this build** is used, and `**` skips `node_modules` and
+  dot-directories. A command that copies the file with its old timestamp must `touch` it afterwards.
+
+An iOS custom command that needs signing material finds it in `BETTER_UPDATE_IOS_P12_PATH`,
+`BETTER_UPDATE_IOS_P12_PASSWORD` and `BETTER_UPDATE_IOS_PROVISIONING_PROFILES`. They are unset for
+simulator and `withoutCredentials` profiles.
 
 Everything downstream — credential vault, env vars, upload, submit, fingerprints, OTA — works the same
 regardless of project type. OTA JS updates still require an Expo-compatible runtime; native builds,
@@ -126,6 +132,9 @@ fall back to the server's default, and tells you what to do about it. A command 
 native project itself (`expo prebuild`, codegen) overwrites the injection and owns the channel from
 that point on.
 
+Outside Expo, the `appVersion` and `nativeVersion` runtime policies need a literal version in the native
+files or in `eas.json`; one that Gradle or Xcode computes cannot be read.
+
 The `runtimeVersion` side is **best-effort**: no Expo config, an unreadable one, or one that declares
 no `runtimeVersion` all leave the field empty and print a warning at most — a project that does not
 publish OTA never gets a red build over bookkeeping.
@@ -134,7 +143,8 @@ publish OTA never gets a red build over bookkeeping.
 whatever the Expo config says, so an Expo build that ships `expo-updates` **warns** when
 `updates.url` is missing or is not this project's manifest URL (`<server>/manifest/<projectId>`),
 e.g. still `https://u.expo.dev/…` after a move from EAS. Fix it with `better-update update configure
---force` (a dynamic `app.config.ts` gets the fields to paste). Ignore the warning only if that URL
+--force` (a dynamic `app.config.ts` gets the fields to paste; a pinned `runtimeVersion` stays unless
+`--runtime-policy` is passed). Ignore the warning only if that URL
 is a proxy in front of the server.
 
 ### How eas.json build profiles map
@@ -156,11 +166,32 @@ The CLI reads `eas.json` the way EAS does:
 - `builds upload` records an `.apk` as APK and an `.aab` as AAB whatever the profile says.
 - **`android.buildType: "apk" | "app-bundle"`** (EAS's field) selects the artifact like `format`
   does; an explicit `format` wins. `buildType: "debug" | "release"` is the Gradle variant.
+- A flavor with its own `applicationId` or `applicationIdSuffix` needs `android.applicationId` in the
+  profile. `android.module` also decides where version overrides and the application id are read and written.
+- An eas.json Android version of a non-Expo project replaces the literal in the module's `defaultConfig`, or is
+  written to the react-native-config key that sets it. A computed version is left alone. A product flavor with
+  its own `versionCode` / `versionName` wins over `defaultConfig`, and so does a line that sets
+  `defaultConfig.versionCode` again after the block. The CLI warns in these cases, and the build
+  record still shows the eas.json value. `ext.versionCode` is a property of its own, never the app version.
+- A non-Expo project with `react-native-config` gets the environment's variables written to its staged `.env`.
+  That file is read line by line, so a variable whose value has a line break inside is left out, and the build
+  log names it. A key the file defines more than once is left with one definition. The build fails if `.env`
+  cannot be written.
+- On iOS the **scheme** decides which targets are signed. The project directory is that of `ios.project`;
+  with only `ios.workspace` it is the workspace's own directory if it holds an `.xcodeproj`, else `ios/`.
+  `pod install` runs next to the workspace if there is a Podfile, else next to the project.
+  A bundle id that holds a build variable, such as `com.example.$(TARGET_NAME)`, is resolved with
+  `xcodebuild -showBuildSettings`.
+- `autoIncrement` and `update configure` rewrite `app.json` as plain JSON. Comments in it are lost, with a warning.
+- Booleans and numbers in a profile's `env` become strings (`true` is `"true"`). Quote a number whose digits
+  matter: `2.0` arrives as `"2"`, and one too large to be read exactly is left out with a warning.
 - Settings that only make sense on an EAS worker are **ignored with a warning**, listed per field:
   `node`, `bun`, `yarn`, `pnpm`, `corepack` (the build uses the tools installed on the machine),
   `image`, `resourceClass`, any other key the CLI does not read at the profile level or in its
   `ios` / `android` sections, and `cli.appVersionSource: "remote"` (versions always come from the
-  local app config). Keys inside `macos` / `windows` / `linux` are not checked.
+  local app config). Unknown keys inside `macos` / `windows` / `linux` are not checked.
+- A field the CLI does read but whose **value it does not accept** (a misspelled `distribution`, a string where
+  a boolean goes) is ignored too, in every section. The same warning names it with the allowed values.
 
 ### Android App Bundle → universal APK (device installs)
 
@@ -178,6 +209,9 @@ APK; **Download** still hands out the `.aab` for Play.
   warning and no APK.
 - Attaching is best-effort: the `.aab` is the deliverable, an APK failure only warns. The build
   summary's `Universal APK` line says `attached` / `none` / `upload failed`.
+- With Gradle ABI splits the CLI takes the universal APK, or converts the bundle with bundletool when
+  there is none. An `apk` profile that produces only splits uploads the `arm64-v8a` one with a warning: set
+  `universalApk true` in the Gradle `splits` block.
 - `--output <path>` also copies the APK beside the bundle as `<name>.universal.apk`.
 - The APK is signed with the **upload** key. If Play App Signing re-signs your releases, a device
   that installed the app from Play holds a different signature — uninstall it before installing the
@@ -197,10 +231,15 @@ APK; **Download** still hands out the `.aab` for Play.
 | `--clear-cache`                     | off          | Build without cached state: clears Metro's cache and skips Gradle's build cache for this run.                                                                   |
 | `--no-doctor`                       | off          | Skip the warning-only `expo-doctor` check (Expo builds). Same as `BETTER_UPDATE_BUILD_DISABLE_EXPO_DOCTOR_STEP=1`.                                              |
 | `--freeze-credentials`              | off          | Fail fast if credentials are missing instead of prompting (CI). A stale (roster-changed) profile still regenerates headless when the Apple team has an ASC key. |
-| `--allow-dirty`                     | off          | Proceed even with uncommitted git changes.                                                                                                                      |
+| `--allow-dirty`                     | off          | Proceed even with uncommitted changes, or when git cannot tell.                                                                                                 |
 | `--auto-submit`, `-s`               | off          | After upload, submit using the `eas.json` submit profile of the same name.                                                                                      |
 | `--auto-submit-with-profile <name>` | —            | After upload, submit using a specific submit profile.                                                                                                           |
 | `--what-to-test <text>`             | —            | iOS-only TestFlight changelog when auto-submitting.                                                                                                             |
+
+`--auto-submit` checks the submit profile before the build starts (Google Play needs a profile that builds
+an `.aab`, App Store Connect an `app-store` device build). With `--json` the outcome is the `autoSubmit`
+key of the build's result. A skipped submit warns and still exits 0; a failed one exits non-zero, although
+the build is stored. Details: `references/cli.md#build`.
 
 ### Scaffold build profiles
 
@@ -223,7 +262,9 @@ Build subprocesses (including dynamic `app.config.ts`) also see `BETTER_UPDATE_B
 `BETTER_UPDATE_BUILD_RUNNER=cli`, `BETTER_UPDATE_BUILD_GIT_COMMIT_HASH`,
 `BETTER_UPDATE_BUILD_WORKINGDIR`, and the platform version pair
 (`BETTER_UPDATE_BUILD_IOS_APP_VERSION`/`_IOS_BUILD_NUMBER` or
-`BETTER_UPDATE_BUILD_ANDROID_VERSION_NAME`/`_ANDROID_VERSION_CODE`).
+`BETTER_UPDATE_BUILD_ANDROID_VERSION_NAME`/`_ANDROID_VERSION_CODE`). With the `fingerprint` runtime policy,
+do not read these or the `EAS_BUILD_*` ones below in the app config: `update publish` does not have them, so
+its hash never matches the build's.
 
 The same values are set under the names `eas build --local` uses — `EAS_BUILD=1`,
 `EAS_BUILD_PLATFORM`, `EAS_BUILD_PROFILE`, `EAS_BUILD_GIT_COMMIT_HASH`, `EAS_BUILD_WORKINGDIR` and
@@ -280,13 +321,13 @@ silently run plain clang. Export it in CI or set it in the profile's `env`.
 ## `builds` — server-side build records
 
 ```bash
-better-update builds list [--platform <ios|android>] [--profile <name>] [--runtime-version <v>] \
-                          [--distribution <app-store|ad-hoc|development|enterprise|simulator|play-store|direct>] \
+better-update builds list [--platform <ios|android|macos>] [--profile <name>] [--runtime-version <v>] \
+                          [--distribution <app-store|ad-hoc|development|enterprise|simulator|play-store|direct|developer-id>] \
                           [--sort <createdAt|platform|distribution|runtimeVersion|appVersion>] [--limit <n>=10]
 better-update builds get <id>
 better-update builds download <id> [--output <path>]          # download artifact; default ./<id>.<ext>
 better-update builds download-symbols <id> [--type <t>] [--output <dir>]  # download stored debug symbols
-better-update builds run [<id>] [--latest --platform <ios|android>] [--simulator <name|udid>] \
+better-update builds run [<id>] [--latest --platform <ios|android|macos>] [--simulator <name|udid>] \
                          [--device-id <udid>] [--device] [--emulator <serial>] [--package <name>]
 better-update builds delete <id>
 better-update builds install-link <id>
@@ -306,7 +347,10 @@ better-update builds resign --build <id> [--profile-id <id>] [--cert-id <id>]
   build profile env sets `SOURCEMAP_FILE` (e.g. for a Sentry upload phase), the CLI respects it and
   captures the embedded-bundle sourcemap from that path instead of overriding it.
 - `builds run` downloads the artifact and installs + launches it on a simulator/emulator or a real
-  device. With no `<id>`, pass `--latest --platform <p>`. `--device` forces a real-device iOS install.
+  device. With no `<id>`, pass `--latest --platform <p>`; that needs a linked project, a build id does not.
+  `--device` forces a real-device iOS install, and `--device-id` implies it. `--simulator` boots a
+  simulator that is not running. On a Mac, the app or package of a macOS build opens from a temp directory
+  that is kept.
   For an `.aab` build it installs the attached universal APK (see above); an `.aab` uploaded
   without one cannot be run.
 - `builds download --apk` fetches the universal APK of an `.aab` build (`./<id>.universal.apk`)
@@ -314,13 +358,17 @@ better-update builds resign --build <id> [--profile-id <id>] [--cert-id <id>]
 - `builds install-link` returns `artifactUrl` (always the primary artifact), `installUrl` — what a
   device opens: an `itms-services://` manifest on iOS, the universal APK for an `.aab` build, the
   APK itself for an `apk` build, `null` when nothing is installable — and an `expires` timestamp.
+  `--json` still carries the old label keys (`Artifact URL`, `Install URL`, `Expires`) until the next minor
+  release; read the camelCase ones.
   Send to QA for ad-hoc installs; the signed URL expires.
 - `builds compatibility-matrix` answers "if I publish to channel X today, will any device receive
   it?" — prints runtime-version coverage per channel and flags gaps. Run before a publish if unsure.
 - `builds resign` prints step-by-step instructions (fastlane sigh / codesign) for re-signing an iOS
   build locally with a new provisioning profile — for iOS builds the CLI does not drive codesign
   itself, so it downloads the profile/cert to a tmp path and gives you the commands plus a
-  re-upload path (iOS only; the build id is the `--build` flag, not a positional). For **macOS**
+  re-upload path (iOS only; the build id is the `--build` flag, not a positional). Take the signing
+  identity's SHA-1 from `security find-identity -v -p codesigning`, as the instructions say; `--cert-id` only names
+  the certificate's Apple team. For **macOS**
   apps, signing IS driven by the CLI — see the section below.
 - `submit --id` refuses a build of another platform (a macOS DMG never goes to a store).
 
@@ -348,6 +396,8 @@ it applies to iOS/Android, and the shared `distribution` shorthand never implies
     "notarize": true,               // default; Gatekeeper blocks an unnotarized download
     "notarizeTimeout": "45m",       // stop waiting; the build uploads as "pending with Apple"
     "ascApiKeyId": "<vault key id>",// else: the one stored key of the cert's team, else a picker
+    "certificateId": "<vault cert id>",          // Developer ID Application; needed in CI when several are stored
+    "installerCertificateId": "<vault cert id>", // Developer ID Installer, for "pkg"
     "universal": true,              // ARCHS="arm64 x86_64" (Xcode 27 drops Intel at macOS 27+)
     "workspace": "macos/App.xcworkspace", "scheme": "App-macOS", "buildConfiguration": "Release",
     "entitlements": "macos/App.entitlements"   // only when the CLI (re-)signs the outer app
@@ -387,7 +437,9 @@ it applies to iOS/Android, and the shared `distribution` shorthand never implies
   signed; an already-stapled container is not notarized twice.
 - Notarization waits for Apple's verdict (a new certificate's first submissions can take hours).
   With `notarizeTimeout`, an unfinished submission does not fail the build: it uploads, the build
-  records `pending`, and `macos notarize <file> --submission-id <id>` resumes and staples later.
+  records `pending`, and `macos notarize <file> --submission-id <id>` resumes and staples later. It
+  staples a `.dmg`, a `.pkg` or the unpacked `.app` only: unpack a zip or tar.gz first.
+- An expired certificate is never used; naming one is an error.
 - Recorded on the build: platform `macos`, distribution `developer-id`, version/build number and
   bundle id read from the built app, and `metadata.macos` (minimum macOS, architectures, team,
   notarization state) — shown by `builds get` and the dashboard. `builds run <id>` on a Mac
@@ -441,7 +493,7 @@ the feeds from releases; the CLI hashes and EdDSA-signs the stored artifact loca
 private key never leaves the machine.
 
 ```bash
-better-update macos release create [<buildId>…]         # default: every unreleased build of the newest version
+better-update macos release create [<buildId>…]         # default: the newest version's unreleased builds
   [--channel latest] [--notes "…" | --notes-file CHANGES.md] [--critical] [--rollout 20] \
   [--phased-rollout-hours 24] [--sparkle-key-file ./sparkle_private_key] [--maximum-deltas 3] \
   [--environment production] [--file ./MyApp.dmg]
@@ -461,6 +513,8 @@ better-update macos release halt|resume|delete <releaseId>
   `latest-mac.yml`. Any other name (`beta`, …) is opt-in: `sparkle:channel` (the app returns it from
   `allowedChannels(for:)`) / `<name>-mac.yml` (electron-updater `channel: "<name>"`). Re-releasing a
   build to the same channel replaces it and resumes it if halted.
+- **Default of `release create`**: the builds of the newest version not yet on the channel. Of builds
+  rebuilt for the same format and architecture (for a deb, also the same package name) only the newest.
 - **Sparkle key**: `generate_keys -x <file>` exports it (32-byte seed; the 96-byte pre-2.0 format
   works too). Looked up as `--sparkle-key-file` › `$SPARKLE_PRIVATE_KEY` › `SPARKLE_PRIVATE_KEY` in
   the `--environment`'s variables. `build --platform macos` records the app's `SUPublicEDKey`, and
@@ -488,8 +542,8 @@ better-update macos release halt|resume|delete <releaseId>
   Releases created by an older CLI carry no blockmap and fall back to full downloads.
 - **Sparkle deltas**: releasing a Sparkle-signed zip, tar.gz or dmg on macOS also makes binary
   deltas from the newest older Sparkle-signed releases (any channel, one per `CFBundleVersion`,
-  `--maximum-deltas` of them, default 3, `0` for none), the way `generate_appcast` does: Sparkle
-  2.10.0's `BinaryDelta` (downloaded once into `~/.better-update/tools`, SHA-256-pinned) in the
+  `--maximum-deltas` of them, default 3, `0` for none), the way `generate_appcast` does:
+  Sparkle's `BinaryDelta` (downloaded once into `~/.better-update/tools`, SHA-256-pinned) in the
   format the old app's embedded Sparkle applies (4 from Sparkle 2.7, 3 from 2.1, else 2), kept only
   under ⅞ of the archive, signed with the same key. The appcast lists them in `<sparkle:deltas>`
   (`deltaFrom`, the old framework's executable size and locales); a client on that version
@@ -507,15 +561,16 @@ better-update macos release halt|resume|delete <releaseId>
     listed only for installs whose install id (`installId` query parameter or `X-Install-Id`
     header) hashes into the bucket (Sparkle: a stable per-install UUID via
     `feedParameters(for:)`; without one, only fully rolled-out releases are listed).
-    electron-updater stages itself from `stagingPercentage`.
+    electron-updater stages itself from `stagingPercentage`; a channel file has one for all its
+    files, so the architectures and formats of one version share the lowest percentage among them.
   - `--phased-rollout-hours H` (Sparkle only, no app code): `sparkle:phasedRolloutInterval` — each
     client sits in one of 7 random groups, and one more group gets the release every H hours after
     it is published (all of them after 6·H). Critical updates and "Check for Updates…" skip it.
     `release rollout <id> --phased-rollout-hours 0` turns it off.
 - **Halt** stops offering a release (Macs that installed it keep it); the previous live release
   becomes the newest item again. `--critical` sets `sparkle:criticalUpdate`; electron-updater channel
-  files name the newest critical release's version as `minimumSupportedVersion`, a key the updater
-  passes through for the app to act on. `minimumSystemVersion` comes from the app's
+  files name the newest critical release's version as `minimumSupportedVersion` once its rollout is at
+  100 %, a key the updater passes through for the app to act on. `minimumSystemVersion` comes from the app's
   `LSMinimumSystemVersion`.
 - Releasing needs the `developer` role (same as creating a build); deleting needs `maintainer`.
   Released builds are never garbage-collected.
@@ -549,7 +604,8 @@ better-update builds upload --platform windows|linux <file>…   # artifacts bui
 - **`build --platform windows|linux`** runs `custom.<platform>.command` in the staged project
   (`sh -c`; `cmd /c` on Windows) with the profile env, then uploads **every** file `artifactPath`
   matches (a real glob: `*`, `**`, `{a,b}`) that the command wrote. Lifecycle hooks run as for
-  other builds. `--output` copies one artifact to the path, several into it as a directory.
+  other builds. `--output` copies one artifact to the path, several into it as a directory (files with
+  the same name keep the subdirectories that tell them apart).
 - **Where the CLI runs**: macOS, Linux and Windows x64 (`install.ps1`), so a Windows runner runs
   `build --platform windows` itself. Cross-building on Linux (`electron-builder --win` with Wine,
   Tauri `cargo xwin`) works too, and any OS uploads any platform's files (`builds upload`).
@@ -570,7 +626,7 @@ better-update builds upload --platform windows|linux <file>…   # artifacts bui
 Release them exactly like macOS builds — same flags, same rollout model:
 
 ```bash
-better-update windows release create [<buildId>…]   # default: every unreleased build of the newest version
+better-update windows release create [<buildId>…]   # default: the newest version's unreleased builds, as on macOS
   [--channel latest] [--notes …] [--rollout 20] [--winsparkle-key-file <path>] [--tauri-key-file <path>]   [--environment production] [--file <path>]        # --file only with one build
 better-update linux release create [<buildId>…] [--channel …] [--tauri-key-file <path>] …
 better-update windows|linux release list|rollout|halt|resume|delete …
@@ -590,6 +646,8 @@ better-update windows|linux release list|rollout|halt|resume|delete …
 - **electron-updater**: point the `generic` provider at `<server>/feeds/<projectId>/<platform>`
   (+ `channel`). Windows gets NSIS `.exe` files; `release create` computes the installer's
   blockmap so updates download differentially (the server finds the running version's blockmap).
+  `<channel>.yml` serves the newest version that has an x64 installer, so an arm64-only release waits for
+  its x64 one. An app that drops x64 must halt or delete its last x64 release.
   Linux picks the file by `process.arch` (`-arm64` / `-arm` / `-ia32` channel files) and the
   package type the app was installed as (AppImage, deb, rpm); an AppImage with an embedded
   blockmap updates differentially, deb/rpm download in full.
@@ -605,7 +663,7 @@ better-update windows|linux release list|rollout|halt|resume|delete …
   `{os}-{arch}-{installer}` keys plus `{os}-{arch}` for the preferred installer; the dynamic
   endpoint matches the exact installer the app runs as.
 - **Rollout / halt / resume / delete** behave as on macOS: electron-updater stages itself from
-  `stagingPercentage`; WinSparkle and Tauri see a partial release only with an `installId` (query
+  `stagingPercentage` (the lowest among a version's files); WinSparkle and Tauri see a partial release only with an `installId` (query
   or `X-Install-Id`) that hashes into the bucket. First-install links and `releases.json` list
   fully rolled-out releases only.
 - **Analytics**: every feed check and download is counted (the dashboard's _Desktop updates_
@@ -639,7 +697,7 @@ better-update windows|linux release list|rollout|halt|resume|delete …
 ```bash
 better-update submit --platform <ios|android> [--profile <name>=production] \
   (--latest | --id <buildId> | --path <ipa/aab|file://> | --url <url>) \
-  [--what-to-test <text>] [--service-account-key-id <id>] [--no-wait]
+  [--what-to-test <text>] [--service-account-key-id <id>]
 ```
 
 Submits a build to App Store Connect (iOS) or Google Play (Android), straight from the CLI. iOS
@@ -650,8 +708,9 @@ Build Upload API is unavailable or the IPA's version strings can't be read, or f
 `BETTER_UPDATE_IOS_UPLOADER=altool` (see `references/cli.md` for the full submit flow). Provide
 exactly one archive source (`--latest`/`--id`/`--path`/`--url`); if several are
 passed, precedence is `--path` > `--url` > `--id` > `--latest`. `--what-to-test` is the iOS TestFlight "What to test" changelog;
-`--service-account-key-id` overrides the Android service account from the submit profile; `--no-wait`
-returns without blocking until a terminal status. (`build --auto-submit` runs build → submit in one
+`--service-account-key-id` overrides the Android service account from the submit profile. `--latest` is the
+newest **store** build (`app-store` `.ipa`, `play-store` `.aab`), and `--id` accepts only such a build. With no
+upload credentials the command uploads nothing and exits 5. (`build --auto-submit` runs build → submit in one
 step, with the same iOS uploader selection.) Note: this performs the _upload/submission_ — it does not poll store **review**.
 
 ### Store feed — tell installed apps a newer binary exists
@@ -682,9 +741,13 @@ better-update uses Expo's fingerprint to decide whether a build and an update ar
 with the same native sources produce the same hash.
 
 ```bash
-better-update fingerprint generate [--platform <ios|android>]   # combined hash, or per-platform with --platform
-better-update fingerprint compare [hash] [--build-id <id[,id]>] [--update-id <id[,id]>] [--platform <ios|android>]
+better-update fingerprint generate [--platform <ios|android>] [--environment <name>] [--profile <name>]   # combined hash, or per-platform with --platform
+better-update fingerprint compare [hash] [--build-id <id[,id]>] [--update-id <id[,id]>] [--platform <ios|android>] [--environment <name>] [--profile <name>]
 ```
+
+- When the app config reads variables, pass the `--environment` / `--profile` of the build or publish:
+  they are part of the hash. An app config that reads `EAS_BUILD_*` or `BETTER_UPDATE_BUILD_*` cannot match.
+  A build recorded by an older CLI reports a mismatch once.
 
 - `generate` prints the hash (and a `<N> sources` line when sources are present). `--platform` yields
   the per-platform hash that matches what's recorded on builds/updates.

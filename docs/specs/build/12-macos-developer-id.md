@@ -156,6 +156,9 @@ partial signing story.
   when `~/Library/Preferences` does not exist (fresh `HOME`); create it first and
   verify the search list afterwards (by file name — security reports
   `/private/var/…` for `/var/…`).
+- The user's search list is read right before the ephemeral keychain is added to
+  it and is never restored from a snapshot, because other builds change it
+  meanwhile. `security delete-keychain` removes the entry with the keychain.
 - Sign with the identity's SHA-1: the same certificate in the login keychain
   and the ephemeral one makes a name ambiguous to codesign.
 
@@ -212,7 +215,8 @@ partial signing story.
   (`MacosBuildMetadata`: minimum macOS, architectures, team, notarization
   `{status: accepted|pending|skipped, submissionId, stapled}`) rather than new
   columns: it is written once at upload and only displayed. A build whose
-  notarization outlives `notarizeTimeout` uploads as `pending`.
+  notarization outlives `notarizeTimeout` uploads as `pending`, and so does one
+  whose notary service could not be reached while it waited.
 - Web: macOS builds download directly (no itms-services); no submit, no
   compatibility matrix.
 
@@ -229,6 +233,8 @@ partial signing story.
     "notarize": true,
     "notarizeTimeout": "45m",
     "ascApiKeyId": "<vault key id>",
+    "certificateId": "<vault certificate id>",          // optional: which Developer ID Application
+    "installerCertificateId": "<vault certificate id>", // optional: which Installer, for a pkg
     "universal": true,
     "entitlements": "macos/App.entitlements",   // optional override
     "bundleIdentifier": "com.example.app"       // fallback only; the built app wins
@@ -302,8 +308,9 @@ metadata.macos
   bundle target's id and `CODE_SIGN_ENTITLEMENTS` (`-showBuildSettings -json`),
   and for one claiming entitlements beyond `com.apple.security.*` reuses the
   stored profile for that bundle id + certificate or creates one with the
-  build's ASC key, then installs it for the build and selects it per target in
-  the staged pbxproj. The export / CLI signer embeds it and adds
+  build's ASC key, then installs a copy of its own for this run (removed
+  afterwards, so parallel builds do not touch each other's) and selects it per
+  target in the staged pbxproj. The export / CLI signer embeds it and adds
   `com.apple.application-identifier` + `com.apple.developer.team-identifier`.
   A fresh profile that still lacks an entitlement means the App ID lacks the
   capability: the build stops and names the `capability enable` command.
@@ -311,9 +318,9 @@ metadata.macos
   profile creation once it is on, `codesign --verify --strict`, a launch the
   kernel lets through, and reuse on the next build.
   - **[verified]** Xcode looks profiles up under the account's home directory
-    (Directory Services), not `$HOME`; Bun's `os.homedir()` and
-    `os.userInfo().homedir` both return `$HOME`, so the CLI resolves the home
-    with `dscl`.
+    (Directory Services), not `$HOME`. `os.homedir()` returns `$HOME`, while
+    `os.userInfo().homedir` reads the user database since Bun 1.5, so the CLI
+    uses the latter.
   - **[verified]** `security cms -D` needs a default keychain (it imports the
     signer's certificates) and fails without one; the CLI reads the plist out
     of the CMS bytes instead, for iOS profiles too.
@@ -375,6 +382,10 @@ signature with the fixture's `SUPublicEDKey`.
 | Tauri v2 updater                           | `<channel>-tauri.json` (static, or dynamic with `?arch=`), 204 = no update | `.app.tar.gz`      | minisign `.sig` (mandatory; version-bound)               | none — app adds `X-Install-Id`                                                         |
 | Squirrel.Mac raw                           | JSON, 204 = no update                                                      | zip                | —                                                        | none                                                                                   |
 
+- Sparkle's appcast lists the newest 25 releases of **each** channel, so a busy
+  channel does not push another one out.
+- `minimumSupportedVersion` in the electron-updater file is the newest critical
+  release that is at 100 %. Below that most installs cannot get it yet.
 - Server-side percentage rollout: bucket on the install id, serve the
   "previous" or "candidate" feed state; no id ⇒ stable.
 - Rollback is a halt, not a downgrade: Sparkle never offers older versions, and

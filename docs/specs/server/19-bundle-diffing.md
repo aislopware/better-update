@@ -84,6 +84,10 @@ against the requested update's runtime version:
 Patches are uploaded by the CLI at publish time. Update ids are lowercase uuids
 matching the ids the client sends.
 
+The CLI makes each patch from a copy of the published bundle, checked against its
+hash, and uploads none for a base when the patch is over ⅞ of the full bundle or the
+diff takes more than 60 seconds. Devices on that base get the full bundle.
+
 ## Embedded-bundle baseline
 
 To let the **first** post-install update be a patch, the embedded bundle must be a
@@ -95,12 +99,15 @@ valid patch base. The CLI publishes the embedded update through the normal
 - sets `is_embedded = 1`. A partial unique index on
   `(branch_id, runtime_version, platform) WHERE is_embedded = 1` guarantees
   exactly one baseline per (runtime, platform); publishing a new one clears the
-  previous flag inside the same serialized publish.
+  previous flag inside the same serialized publish. Registering another bundle
+  under the same id also drops the patches made from the earlier one, and so does
+  deleting the baseline.
 
 Baseline rows are **registration records only** — every serving/read path
-excludes `is_embedded = 1`: manifest resolution (`resolveUpdates` /
-`resolveFullyRolledOutUpdate`), the clock-skew guard (`findLatestServedRow`),
-the active-rollout check, and the default `GET /api/updates` list (pass
+reads only rows with `is_embedded = 0`, because a retired baseline holds `2`:
+manifest resolution (`resolveUpdates` / `resolveFullyRolledOutUpdate`), the
+clock-skew guard (`findLatestServedRow`), the active-rollout check, the update
+counts, the compatibility matrix, and the default `GET /api/updates` list (pass
 `isEmbedded=true` to list baselines; the CLI surfaces this as
 `update embedded:list/view/delete`).
 
@@ -145,7 +152,7 @@ never set `content-encoding`.
 
 ## Workers Cache (in front of the Worker)
 
-`apps/server/wrangler.jsonc` enables **Workers Cache** (`cache.enabled`, with
+`apps/server/cloudflare.config.ts` enables **Workers Cache** (`cache.enabled`, with
 `cross_version_cache` so content-addressed entries survive deploys): an HTTP
 cache placed _before_ the fetch handler. A hit returns the stored response
 without invoking the Worker at all — no CPU billed, no D1 lookup, no R2 read.
@@ -176,9 +183,17 @@ How the bundle route composes with it:
   not purge (rate-limited API; aged entries evict via TTL/LRU).
 - Everything else the Worker serves is pinned non-cacheable at the boundary:
   `src/index.ts` stamps `cache-control: no-store` on any response that does not
-  set its own header; `/api/config` alone opts in
-  (`public, max-age=60, stale-while-revalidate=300` — bounds killswitch
-  propagation).
+  set its own header. These responses opt in:
+  - `/api/config`: `public, max-age=60, stale-while-revalidate=300` — bounds
+    killswitch propagation;
+  - the desktop feeds' `releases.json` and `latest/download`, and
+    `ios|android/store.json`: `public, max-age=60`;
+  - the APT signing keys: `public, max-age=3600`, and `Packages` files
+    addressed by their digest: `public, max-age=31536000, immutable`.
+
+  The desktop update feeds are `private, max-age=60` and blockmaps
+  `private, max-age=300`: devices may reuse them, but every request has to reach
+  the Worker to be counted.
 
 Local dev / vitest-pool-workers do **not** simulate Workers Cache; tests pin
 the header contract (`tests/integration/cache-headers.test.ts`), and hit/miss

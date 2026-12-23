@@ -4,49 +4,49 @@
 
 | Method | Path                       | Purpose                                             | Auth                       |
 | ------ | -------------------------- | --------------------------------------------------- | -------------------------- |
-| POST   | `/api/builds`              | Reserve build ID + get presigned staging upload URL | API key / session          |
-| POST   | `/api/builds/:id/complete` | Finalize build after artifact upload                | API key / session          |
-| GET    | `/api/builds`              | List builds for project                             | API key / session          |
-| GET    | `/api/builds/:id`          | Get build details                                   | API key / session          |
-| DELETE | `/api/builds/:id`          | Delete build + artifact                             | API key / session          |
-| GET    | `/api/builds/:id/artifact` | Download build artifact                             | API key / session          |
+| POST   | `/api/builds`              | Reserve build ID + get presigned staging upload URL | Session / CLI / robot      |
+| POST   | `/api/builds/:id/complete` | Finalize build after artifact upload                | Session / CLI / robot      |
+| GET    | `/api/builds`              | List builds for project                             | Session / CLI / robot      |
+| GET    | `/api/builds/:id`          | Get build details                                   | Session / CLI / robot      |
+| DELETE | `/api/builds/:id`          | Delete build + artifact                             | Session / CLI / robot      |
+| GET    | `/api/builds/:id/artifact` | Download build artifact                             | Session / CLI / robot      |
 | GET    | `/api/builds/:id/install`  | iOS OTA install manifest (itms-services)            | None (signed token in URL) |
 
 ## Credential Management
 
 Credentials are **end-to-end encrypted**: the CLI encrypts client-side and the server stores only ciphertext + a wrapped DEK + `vault_version` + plaintext metadata, and **never decrypts**. The full design (key architecture, server-relay upload, ciphertext download/resolve, recipient/access model) is canonical in [02-credential-vault.md](./02-credential-vault.md); exact request/response shapes live in `@better-update/api`. The table below is summary-level.
 
-| Method | Path                            | Purpose                                                                        | Auth              |
-| ------ | ------------------------------- | ------------------------------------------------------------------------------ | ----------------- |
-| POST   | `/api/credentials`              | Upload credential (server-relay: ciphertext + wrappedDek + metadata)           | API key / session |
-| GET    | `/api/credentials`              | List credentials (plaintext metadata only, never ciphertext)                   | API key / session |
-| GET    | `/api/credentials/:id`          | Get credential metadata                                                        | API key / session |
-| GET    | `/api/credentials/:id/download` | Download credential **ciphertext** + wrappedDek (Worker-relayed; CLI decrypts) | API key / session |
-| DELETE | `/api/credentials/:id`          | Delete credential (R2 ciphertext + D1 row)                                     | API key / session |
+| Method | Path                            | Purpose                                                                        | Auth                  |
+| ------ | ------------------------------- | ------------------------------------------------------------------------------ | --------------------- |
+| POST   | `/api/credentials`              | Upload credential (server-relay: ciphertext + wrappedDek + metadata)           | Session / CLI / robot |
+| GET    | `/api/credentials`              | List credentials (plaintext metadata only, never ciphertext)                   | Session / CLI / robot |
+| GET    | `/api/credentials/:id`          | Get credential metadata                                                        | Session / CLI / robot |
+| GET    | `/api/credentials/:id/download` | Download credential **ciphertext** + wrappedDek (Worker-relayed; CLI decrypts) | Session / CLI / robot |
+| DELETE | `/api/credentials/:id`          | Delete credential (R2 ciphertext + D1 row)                                     | Session / CLI / robot |
 
 ### Vault identities & access
 
 Client-side E2E adds endpoints for per-device identity keys and per-org vault-key wraps. Shapes are defined in `@better-update/api` (`userEncryptionKeys` + `orgVault` groups); see [02-credential-vault.md](./02-credential-vault.md) for semantics.
 
-| Method | Path                            | Purpose                                                                       | Auth              |
-| ------ | ------------------------------- | ----------------------------------------------------------------------------- | ----------------- |
-| POST   | `/api/encryption-keys`          | Register a recipient public key (device/recovery/machine)                     | API key / session |
-| GET    | `/api/encryption-keys`          | List recipient keys (public keys + fingerprints + last-used)                  | API key / session |
-| DELETE | `/api/encryption-keys/:id`      | Revoke a recipient key (flags vault rotation-pending)                         | API key / session |
-| GET    | `/api/orgs/:orgId/vault`        | Get current `vault_version` + this recipient's wrapped vault key              | API key / session |
-| POST   | `/api/orgs/:orgId/vault/wraps`  | Add a wrap row (grant / device-link) — authz below; version-guarded           | API key / session |
-| POST   | `/api/orgs/:orgId/vault/rotate` | Atomic rotation: new wrap rows + bulk DEK re-wrap + new `vault_version` (CAS) | API key / session |
+| Method | Path                            | Purpose                                                                       | Auth                  |
+| ------ | ------------------------------- | ----------------------------------------------------------------------------- | --------------------- |
+| POST   | `/api/encryption-keys`          | Register a recipient public key (device/recovery/machine)                     | Session / CLI / robot |
+| GET    | `/api/encryption-keys`          | List recipient keys (public keys + fingerprints + last-used)                  | Session / CLI / robot |
+| DELETE | `/api/encryption-keys/:id`      | Revoke a recipient key (flags vault rotation-pending)                         | Session / CLI / robot |
+| GET    | `/api/orgs/:orgId/vault`        | Get current `vault_version` + this recipient's wrapped vault key              | Session / CLI / robot |
+| POST   | `/api/orgs/:orgId/vault/wraps`  | Add a wrap row (grant / device-link) — authz below; version-guarded           | Session / CLI / robot |
+| POST   | `/api/orgs/:orgId/vault/rotate` | Atomic rotation: new wrap rows + bulk DEK re-wrap + new `vault_version` (CAS) | Session / CLI / robot |
 
 ## Environment Variable Management
 
-| Method | Path                   | Purpose                                       | Auth              |
-| ------ | ---------------------- | --------------------------------------------- | ----------------- |
-| POST   | `/api/env-vars`        | Create env var                                | API key / session |
-| GET    | `/api/env-vars`        | List env vars for project+environment         | API key / session |
-| PATCH  | `/api/env-vars/:id`    | Update env var value/visibility               | API key / session |
-| DELETE | `/api/env-vars/:id`    | Delete env var                                | API key / session |
-| POST   | `/api/env-vars/import` | Bulk import from `.env` format                | API key / session |
-| GET    | `/api/env-vars/export` | Bulk export all values as JSON (for CLI pull) | **API key only**  |
+| Method | Path                        | Purpose                                                  | Auth                  |
+| ------ | --------------------------- | -------------------------------------------------------- | --------------------- |
+| POST   | `/api/env-vars`             | Create env var                                           | Session / CLI / robot |
+| GET    | `/api/env-vars`             | List env vars for project+environment                    | Session / CLI / robot |
+| PATCH  | `/api/env-vars/:id`         | Update env var value/visibility                          | Session / CLI / robot |
+| DELETE | `/api/env-vars/:id`         | Delete env var                                           | Session / CLI / robot |
+| POST   | `/api/env-vars/bulk-import` | Upsert 1 to 300 sealed values in one atomic batch        | Session / CLI / robot |
+| GET    | `/api/env-vars/export`      | Export all sealed values of an environment (for the CLI) | **CLI / robot only**  |
 
 ## Authentication
 
@@ -55,15 +55,12 @@ Same as existing management API:
 | Method             | Header                                           | Use case  |
 | ------------------ | ------------------------------------------------ | --------- |
 | **Session cookie** | `cookie: __Secure-better-auth.session_token=...` | Dashboard |
-| **API key**        | `Authorization: Bearer bu_...`                   | CLI       |
+| **CLI session**    | `Authorization: Bearer <session token>`          | CLI       |
+| **Robot token**    | `Authorization: Bearer bu_robot_...`             | CI        |
 
-**CLI-only endpoints**: The following endpoint returns plaintext secret values and is restricted to **API key auth only**. Session/cookie auth is rejected with `403` to prevent browser-side exfiltration. Responses include `Cache-Control: no-store`.
+**CLI-only endpoint**: `GET /api/env-vars/export` returns every sealed value of an environment at once, so it takes a CLI login or a robot token only; a browser session is answered with `403`. The browser reads one value at a time, through `GET /api/env-vars/:id/value` after a passkey step-up.
 
-| Endpoint                   | Reason                                  |
-| -------------------------- | --------------------------------------- |
-| `GET /api/env-vars/export` | Returns plaintext secret env var values |
-
-The credential download/resolve endpoints return only **ciphertext** the server cannot read, so they are not browser-exfiltration risks; they accept API key or session auth and the CLI decrypts locally with its device identity key (see [02-credential-vault.md](./02-credential-vault.md)). Responses still set `Cache-Control: no-store`.
+The credential download/resolve endpoints return only **ciphertext** the server cannot read, so they are not browser-exfiltration risks; they accept every auth method and the CLI decrypts locally with its device identity key (see [02-credential-vault.md](./02-credential-vault.md)). Responses still set `Cache-Control: no-store`.
 
 ## RBAC Permissions
 
@@ -183,19 +180,19 @@ Content-Type: application/json
 
 Server-side:
 
-1. Read reservation from KV (`BUILD_RESERVATIONS`) using the build ID. Return `404` if expired or missing.
+1. Read reservation from KV (`BUILD_RESERVATIONS`) using the build ID. When it is gone, return the stored build if a completion with the same checksum and size already made it, else `404`.
 2. Verify the R2 **staging** object exists at `staging/{org_id}/{build_id}.{ext}`
 3. Verify `byteSize` matches the R2 object size
 4. Verify the R2 object's stored SHA-256 checksum matches the reserved checksum
 5. **Copy** the staging object to the final key (`builds/{org_id}/{project_id}/{build_id}.{ext}`)
-6. **Insert `builds` and `build_artifacts` rows in D1 atomically** (this is when the build record is created — see [data model](./04-data-model.md)). If the D1 insert fails, **delete the copied final object** (compensating rollback) and return `500`.
+6. **Insert `builds` and `build_artifacts` rows in D1 atomically** (this is when the build record is created — see [data model](./04-data-model.md)). If the D1 insert fails, return `500` and keep the object and the reservation, so the call can be sent again.
 7. **Delete** the staging object (only after D1 commit succeeds — if this delete fails, staging cleanup happens via Cron, no data loss)
-8. Delete the KV reservation (best-effort — TTL handles eventual cleanup)
+8. Delete the KV reservation, last
 9. Return the complete build record
 
 Response `200 OK`: full build record (same shape as `GET /api/builds/:id`).
 
-Response `409 Conflict`: if `/complete` has already been called for this build ID (idempotent guard — D1 row already exists).
+A repeated call returns the same build. The completions of install artifacts, debug artifacts, Sparkle deltas and sourcemaps can be repeated the same way.
 
 If the CLI never calls `/complete` (crash, timeout), only an orphaned R2 staging object and an expiring KV entry remain — no dangling D1 rows. The daily Cron handler cleans up R2 objects under `staging/` older than 2 hours.
 
@@ -211,7 +208,7 @@ GET /api/builds?projectId=uuid&platform=ios&profile=production&runtimeVersion=1.
 
 Returns `302 Found` redirect to presigned R2 URL (15-minute expiry). Returns `404` if artifact deleted by retention.
 
-**Auth**: API key or session. Additionally accepts a **signed token** in the URL (`?token=<base64>&expires=<unix>`) for unauthenticated public downloads (used for Android APK QR code install links). The token uses the same HMAC-SHA256 mechanism as the iOS install endpoint — scoped to buildId, 1-hour expiry.
+**Auth**: Session, CLI session or robot token. Additionally accepts a **signed token** in the URL (`?token=<base64>&expires=<unix>`) for unauthenticated public downloads (used for Android APK QR code install links). The token uses the same HMAC-SHA256 mechanism as the iOS install endpoint — scoped to buildId, 1-hour expiry.
 
 ### GET /api/builds/:id/install — iOS OTA Install
 
@@ -268,57 +265,7 @@ Recipient-key registration (`/api/encryption-keys`), per-org wrapped-key fetch (
 
 ## Endpoint Details — Environment Variables
 
-### POST /api/env-vars — Create
-
-```json
-{
-  "projectId": "uuid",
-  "environment": "production",
-  "key": "EXPO_PUBLIC_API_URL",
-  "value": "https://api.example.com",
-  "visibility": "plaintext"
-}
-```
-
-### GET /api/env-vars — List
-
-```
-GET /api/env-vars?projectId=uuid&environment=production
-```
-
-Returns all variables. Sensitive values masked. Secret values show key name only (no value).
-
-### GET /api/env-vars/export — Export for CLI
-
-```
-GET /api/env-vars/export?projectId=uuid&environment=production
-```
-
-Returns **all values** as a flat JSON object (env vars are stored plaintext — see migration 0038 / [03-environment-variables](./03-environment-variables.md)). The CLI uses this to export before building.
-
-```json
-{
-  "EXPO_PUBLIC_API_URL": "https://api.example.com",
-  "SENTRY_AUTH_TOKEN": "actual-secret-value",
-  "APP_VARIANT": "production"
-}
-```
-
-### POST /api/env-vars/import — Bulk Import
-
-```
-POST /api/env-vars/import
-Content-Type: text/plain
-
-projectId=uuid
-environment=production
-visibility=sensitive
-
-EXPO_PUBLIC_API_URL=https://api.example.com
-SENTRY_DSN=https://xxx@sentry.io/123
-```
-
-Parses `.env` format. Lines starting with `#` are ignored.
+Values are sealed on the client: no endpoint takes or returns a plain value, and the server cannot parse a `.env` file. Create, update and bulk import take a sealed envelope per value, list returns metadata only, and export returns the envelopes for the CLI to open. The request and response schemas are in `packages/api` (`src/groups/env-vars.ts`, `src/domain/env-var.ts`); the flows are in [03-environment-variables.md](./03-environment-variables.md).
 
 ---
 
@@ -339,9 +286,9 @@ Parses `.env` format. Lines starting with `#` are ignored.
 | ------ | -------------------------------------------------------------------------------------------------------------------------- |
 | `400`  | Invalid platform/format, missing required fields, invalid env var key format, install endpoint called for non-ad-hoc build |
 | `401`  | Missing or invalid authentication                                                                                          |
-| `403`  | Insufficient permissions (RBAC), or session auth used on CLI-only endpoint                                                 |
+| `403`  | Insufficient permissions (RBAC), or a browser session on a CLI-only endpoint                                               |
 | `404`  | Resource not found (also used for cross-org access attempts — never `403` for resources in other orgs)                     |
-| `409`  | Duplicate env var key in same project+environment, or duplicate `/complete` call for same build                            |
+| `409`  | Duplicate env var key in same project+environment                                                                          |
 | `413`  | Artifact exceeds 500 MB                                                                                                    |
 | `422`  | Corrupt credential file, invalid metadata                                                                                  |
 | `429`  | Rate limit exceeded                                                                                                        |

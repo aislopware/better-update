@@ -43,6 +43,7 @@ While the server does not validate cryptographic signatures (that is the client'
 
 **Validation performed on `manifestBody`:**
 
+- `id` is a lower-case UUID. It becomes the update's id, because devices report it as running or failed and it is part of the bundle URL. A different `id` in the request is refused (`400`), and so is an id that another update already has (`409`)
 - `runtimeVersion` in the signed body matches the request's `runtimeVersion`
 - Asset keys and hashes in the signed body match the `assets[]` array in the request
 - `extra` fields are consistent (if provided)
@@ -50,7 +51,11 @@ While the server does not validate cryptographic signatures (that is the client'
 **Validation performed on `directiveBody`:**
 
 - `type` must be `"rollBackToEmbedded"`
-- `parameters.commitTime` must be valid ISO 8601
+- `parameters.commitTime` must be UTC with milliseconds, such as `2026-01-01T00:00:00.000Z`; the expo-updates client cannot parse other forms
+
+**Validation performed on `signature`:**
+
+- `sig` is base64 with its `=` padding and without spaces. expo-updates on iOS decodes no other form, so the update would be refused by every iOS device
 
 If validation fails, the server returns `400 Bad Request` before writing any data. See [spec 06](./06-publishing.md#signed-body-structural-validation) for the full validation rules.
 

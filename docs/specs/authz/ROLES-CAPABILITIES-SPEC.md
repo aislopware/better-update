@@ -412,7 +412,8 @@ authority — hiding is UX, `assertAccess` still guards every endpoint.
 - `GET /api/environments` (existing surface) gains `protected: boolean` per
   environment (merge from `protected_environment`).
 - `PUT/DELETE /api/environments/:name/protection` — gate
-  `assertAccess("environment", "update")` (org target). Audit-logged.
+  `assertAccess("environment", "update")` (org target). Audit-logged. Answers 404
+  when the environment is renamed or deleted at the same moment.
 
 ---
 
@@ -514,7 +515,8 @@ Single Sheet, three sections + advanced:
 1. **Org role** — radio: `Member` (default) / `Admin`, with one-line
    descriptions. Switching to Admin attaches `managed:admin` (and the section
    explains project roles/capabilities become moot); switching away detaches
-   it. Owner transfer stays in Organization settings (unchanged).
+   it. Owner transfer is not in the console: an operator does it with SQL
+   (`docs/self-hosting.md`).
 2. **Project access** — list of grant rows: `[scope: All projects | <project
    picker>] [role: Maintainer | Developer | Viewer]` + remove. Each role option
    shows its one-line description (from §8b summaries) and a "Developer

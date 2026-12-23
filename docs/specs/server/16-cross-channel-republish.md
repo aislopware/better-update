@@ -12,13 +12,15 @@ This extends the existing within-branch republish (spec 09) to work across branc
 
 **Single update republish:**
 
-| Field                 | Type   | Required | Description                                                    |
-| --------------------- | ------ | -------- | -------------------------------------------------------------- |
-| `sourceUpdateId`      | string | \*       | ID of the update to republish                                  |
-| `sourceGroupId`       | string | \*       | Group ID — republish all updates in the group                  |
-| `destinationBranchId` | string | \*\*     | Target branch ID                                               |
-| `destinationChannel`  | string | \*\*     | Target channel name (resolved to its linked branch)            |
-| `message`             | string | No       | Override publish message (defaults to source update's message) |
+| Field                 | Type   | Required | Description                                                                                                                 |
+| --------------------- | ------ | -------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `sourceUpdateId`      | string | \*       | ID of the update to republish                                                                                               |
+| `sourceGroupId`       | string | \*       | Group ID — republish all updates in the group                                                                               |
+| `destinationBranchId` | string | \*\*     | Target branch ID                                                                                                            |
+| `destinationChannel`  | string | \*\*     | Target channel name (resolved to its linked branch)                                                                         |
+| `message`             | string | No       | Override publish message (defaults to source update's message)                                                              |
+| `rolloutPercentage`   | number | No       | 1-100, the rollout of every copy from the moment it exists (default 100)                                                    |
+| `signedUpdates`       | array  | No       | Replacement signed manifests, one per signed source update: `{ sourceUpdateId, manifestBody, signature, certificateChain }` |
 
 \* Exactly one of `sourceUpdateId` or `sourceGroupId` must be provided.
 
@@ -46,11 +48,15 @@ Auth: API key (`Authorization: Bearer <key>`).
 
 ### Code Signing Guard
 
-When code signing is enabled for the project, `POST /api/updates/republish` returns **`400 Bad Request`** with error `"Cannot republish in a signed project. Use POST /api/updates with a pre-signed manifest instead."`
+A signature covers the exact manifest, its id and its date included, so it cannot be copied to a new update. For every source update that is signed or has a stored body, the request must carry a replacement in `signedUpdates`; without one the endpoint returns **`400 Bad Request`** and names the source updates.
 
-Republish creates new update records with `signature = NULL` and `certificate_chain = NULL`. Clients that expect signed manifests (`expo-expect-signature` header) will reject these unsigned updates. Rather than silently creating unverifiable updates, the endpoint rejects upfront.
+For each replacement the server:
 
-Projects with code signing should use the client-side republish flow via `POST /api/updates`, where the publisher constructs and signs the full manifest before uploading.
+- checks the manifest against the source update's runtime version, assets and `extra`, and verifies the signature against the certificate;
+- takes the new update's id from the manifest's own `id`. It must be a lower-case UUID that no update has yet, the source included (`409`), and `launchAsset.url` must name this project and that id (`400`);
+- requires its `createdAt` to be newer than the destination's live update, as on publish (`409`).
+
+`better-update update promote --private-key-path <key>` signs the replacement manifests.
 
 ## Processing Flow
 
@@ -70,7 +76,7 @@ flowchart TD
     ChanLookup -->|No| R404b["404: Channel not found"]
     UseChanBranch --> Continue
     Continue --> DO["6 · Route to PublishCoordinator DO<br/>(destination branch)"]
-    DO --> GenID["7a · Generate new UUIDv7(s)"]
+    DO --> GenID["7a · New ids<br/>(from the signed manifest, else generated)"]
     GenID --> GenGroup["7b · Generate new group_id"]
     GenGroup --> InsUpd["7c · INSERT INTO updates<br/>(new id, destination branch_id,<br/>same runtime_version, platform,<br/>metadata_json, extra_json)"]
     InsUpd --> InsAssets["7d · INSERT INTO update_assets<br/>(same asset_key, asset_hash, is_launch)"]
@@ -106,35 +112,28 @@ COMMIT;
 
 For each source update in the group:
 
-| Field               | Value                                                    |
-| ------------------- | -------------------------------------------------------- |
-| `id`                | New UUIDv7                                               |
-| `branch_id`         | Destination branch                                       |
-| `runtime_version`   | Copied from source                                       |
-| `platform`          | Copied from source                                       |
-| `message`           | Override from request body, or copied from source        |
-| `metadata_json`     | Copied from source                                       |
-| `extra_json`        | Copied from source                                       |
-| `group_id`          | New UUIDv7 (shared across all updates in this republish) |
-| `is_rollback`       | `0`                                                      |
-| `signature`         | `NULL` (see Code Signing Implications)                   |
-| `certificate_chain` | `NULL` (see Code Signing Implications)                   |
-| `created_at`        | Current timestamp                                        |
+| Field                | Value                                                                                        |
+| -------------------- | -------------------------------------------------------------------------------------------- |
+| `id`                 | The signed replacement's own `id`, or a generated one                                        |
+| `branch_id`          | Destination branch                                                                           |
+| `runtime_version`    | Copied from source                                                                           |
+| `platform`           | Copied from source                                                                           |
+| `message`            | Override from request body, or copied from source                                            |
+| `metadata_json`      | Copied from source                                                                           |
+| `extra_json`         | Copied from source                                                                           |
+| `group_id`           | New UUIDv7 (shared across all updates in this republish)                                     |
+| `is_rollback`        | `0`                                                                                          |
+| `rollout_percentage` | `rolloutPercentage` from the request, or `100`                                               |
+| `manifest_body`      | From the signed replacement, or `NULL`                                                       |
+| `signature`          | From the signed replacement, or `NULL`                                                       |
+| `certificate_chain`  | From the signed replacement, or `NULL`                                                       |
+| `created_at`         | The signed manifest's `createdAt`, or the server clock (at least 1 ms after the live update) |
 
 `update_assets` rows are copied verbatim — same `asset_key`, `asset_hash`, `is_launch` — pointing to the new `update_id`. No new rows in the `assets` table; no new R2 objects.
 
 ## Code Signing Implications
 
-Signatures are **not copied** from the source update. A signature covers the exact manifest JSON (including the update ID and branch context). Since the republished update has a new ID on a different branch, the original signature is invalid for the new manifest.
-
-Two scenarios:
-
-| Scenario                | Behavior                                                                                                                                                                                                                                                                                                                                                    |
-| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **No code signing**     | Republish works as-is. No signature fields needed.                                                                                                                                                                                                                                                                                                          |
-| **Code signing active** | The publisher must re-sign the new manifest after republish. Use the two-phase flow: republish server-side, then sign the returned manifest and update the signature via a separate endpoint (future work), or use the existing `POST /api/updates` client-side republish flow where the publisher constructs and signs the full manifest before uploading. |
-
-For the initial implementation, `POST /api/updates/republish` is intended for projects **without** code signing. Projects with code signing should use the existing client-side republish flow via `POST /api/updates` (same as spec 09).
+Signatures are never copied from the source update. An unsigned source is republished as it is; a signed one needs a replacement manifest that the publisher signed for the new update (see [Code Signing Guard](#code-signing-guard)). The server signs nothing itself.
 
 ## Cache Impact
 
@@ -149,18 +148,20 @@ Purge is dispatched via `ctx.waitUntil` (fire-and-forget), following the same pa
 
 ## Edge Cases
 
-| Case                                                          | Behavior                                                                                                                         |
-| ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| Republish to **same branch**                                  | Equivalent to within-branch republish (spec 09). Creates a new update row.                                                       |
-| Source is a **rollback directive**                            | Return `400`. Rollback directives are branch-specific and cannot be promoted.                                                    |
-| **Code signing enabled** on project                           | Return `400`. Republished updates cannot carry valid signatures. Use `POST /api/updates` with pre-signed manifest.               |
-| Source update **not found**                                   | Return `404`.                                                                                                                    |
-| Source group **empty** (no updates)                           | Return `404`.                                                                                                                    |
-| Destination branch **does not exist** (`destinationBranchId`) | Return `404`. No auto-creation — branch IDs reference specific existing resources.                                               |
-| Destination channel **does not exist** (`destinationChannel`) | Return `404`. No auto-creation — republish targets existing infrastructure.                                                      |
-| Destination channel has **active rollout**                    | Republish targets the channel's `branch_id` (default branch), not the rollout branch. The rollout configuration is not modified. |
-| **Duplicate republish** (same source, same destination)       | Allowed. Creates another new update row. Idempotency is the caller's responsibility.                                             |
-| Source and destination on **different projects**              | Not supported. Both must belong to the same project. Return `400` if mismatched.                                                 |
+| Case                                                                                                 | Behavior                                                                                                                         |
+| ---------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Republish to **same branch**                                                                         | Equivalent to within-branch republish (spec 09). Creates a new update row.                                                       |
+| Source is a **rollback directive**                                                                   | Return `400`. Rollback directives are branch-specific and cannot be promoted.                                                    |
+| Source is **signed** and has no entry in `signedUpdates`                                             | Return `400` with the ids of those source updates.                                                                               |
+| Source is an **embedded baseline**                                                                   | Return `400`. It lists only its launch bundle, so a copy would miss images and fonts.                                            |
+| Source group spans **several branches**, or has several updates for one platform and runtime version | Return `400`. Republish its updates one at a time.                                                                               |
+| Source update **not found**                                                                          | Return `404`.                                                                                                                    |
+| Source group **empty** (no updates)                                                                  | Return `404`.                                                                                                                    |
+| Destination branch **does not exist** (`destinationBranchId`)                                        | Return `404`. No auto-creation — branch IDs reference specific existing resources.                                               |
+| Destination channel **does not exist** (`destinationChannel`)                                        | Return `404`. No auto-creation — republish targets existing infrastructure.                                                      |
+| Destination channel has **active rollout**                                                           | Republish targets the channel's `branch_id` (default branch), not the rollout branch. The rollout configuration is not modified. |
+| **Duplicate republish** (same source, same destination)                                              | Allowed. Creates another new update row. Idempotency is the caller's responsibility.                                             |
+| Source and destination on **different projects**                                                     | Not supported. Both must belong to the same project. Return `400` if mismatched, `404` for a branch of another organization.     |
 
 ## Group Republish
 

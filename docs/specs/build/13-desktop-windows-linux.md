@@ -37,6 +37,8 @@ Read from the tools' source at the tags named (2026-10-06).
   `blockMapSize` in the yml; otherwise it falls back to a full download.
   deb / rpm / pacman always download in full.
 - Staged rollout stays client-side (`stagingPercentage`, `x-user-staging-id`).
+  A channel file has one percentage for all its files, so the server writes the
+  lowest one among the version's architectures and formats.
 - No Authenticode check without `publisherName` in `app-update.yml`: unsigned
   installers update.
 
@@ -59,7 +61,7 @@ Read from the tools' source at the tags named (2026-10-06).
   An enclosure without `sparkle:os` counts as Windows-compatible, so Windows
   items get their own appcast.
 
-### Sparkle 2.10.0 deltas
+### Sparkle deltas
 
 - `<sparkle:deltas><enclosure sparkle:deltaFrom="<old CFBundleVersion>" url length
   type sparkle:edSignature sparkle:deltaFromSparkleExecutableSize
@@ -130,6 +132,11 @@ directory.
   `<App> Setup <version>[-arm64|-ia32].exe` made URL-safe
   (`<App>-Setup-<version>…`), Linux `<App>-<version>[-arm64].AppImage`,
   `<name>_<version>_<amd64|arm64>.deb`, `<name>-<version>.<x86_64|aarch64>.rpm`.
+- One Windows electron-updater file serves every architecture, and x64 machines
+  read it too: it lists the newest version that has an x64 installer, if any
+  version has one. A version released for arm64 alone does not replace it.
+- `minimumSupportedVersion` (electron-updater files) is the newest critical
+  release that is at 100 %.
 - `minimumSystemVersion`: macOS `LSMinimumSystemVersion` converted to Darwin
   (macOS ≥ 11: major + 9; 10.x: x + 4), always `M.m.p`; Windows taken as given
   and padded to three parts.
@@ -201,14 +208,15 @@ The dashboard shows per release downloads and checks by client version over
   built elsewhere (a Windows CI runner); eas.json is optional there.
 - `windows release` / `linux release` (`create|list|rollout|halt|resume|delete`)
   share `macos release`'s implementation. `create` without build ids releases
-  every build of the newest version not yet on the channel; several ids may be
-  given. `--json` keeps printing one release as an object (a list for several).
+  the newest version's builds that are not yet on the channel. Of several builds
+  for one format and architecture (for a deb also the package name) it takes only
+  the newest and names the ones it skips; several ids may be given. `--json` keeps printing one release as an object (a list for several).
   Signs Tauri (minisign) and WinSparkle (EdDSA, `$WINSPARKLE_PRIVATE_KEY`)
   locally and computes the NSIS blockmap.
 - `macos release create` generates Sparkle deltas from the newest older
   Sparkle-signed releases on any channel (the appcast serves every channel),
   one per `CFBundleVersion`, `--maximum-deltas` (default 3): BinaryDelta from
-  a pinned, SHA-256-checked Sparkle 2.10.0 tarball, format by the old app's
+  a pinned, SHA-256-checked Sparkle tarball, format by the old app's
   Sparkle version, kept under ⅞ of the archive (generate_appcast's rules),
   signed with the release key and uploaded (`POST /api/builds/:id/sparkle-deltas`
   - `/complete`, presigned PUT). Best-effort: a failure warns. macOS hosts only.
