@@ -5,7 +5,7 @@ import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
 import type { JsonResponse } from "../helpers/e2e-worker-pool";
 
-const { get, parseCookies, post } = setupE2EWorker(".wrangler/state/e2e-vault");
+const { get, parseCookies, post } = setupE2EWorker();
 
 // ── Opaque-blob helpers ───────────────────────────────────────────
 // The server is zero-knowledge: every public key, wrap, and DEK is an opaque
@@ -181,6 +181,15 @@ describe("Credential vault lifecycle", () => {
       { cookie: cookiesA },
     );
     expect(res.status).toBe(400);
+  });
+
+  it("rejects a bootstrap whose env recovery recipient is no recovery key", async () => {
+    const res = await post(
+      "/api/vault",
+      { wraps: [wrapFor(deviceA), wrapFor(recovery)], envWraps: [envWrapFor("recovery", deviceA)] },
+      { cookie: cookiesA },
+    );
+    expect(res.status).toBe(404);
   });
 
   it("born-forks the vault at version 1 with the device + recovery recipients", async () => {
@@ -442,6 +451,72 @@ describe("Credential vault lifecycle", () => {
     const cert = await certResponse.json();
     expect(cert.vaultVersion).toBe(3);
     expect(cert.wrappedDek).toBe(nextDek);
+  });
+
+  // ── Section 7: who may be a recipient of a rotation ─────────────
+
+  it("refuses to rotate the vault to a key that holds no wrap", async () => {
+    // Revoked above: only a grant can bring it back, never a rotation.
+    const res = await post(
+      "/api/vault/rotate",
+      {
+        fromVersion: 3,
+        recipientWraps: [wrapFor(deviceA), wrapFor(recovery), wrapFor(machine)],
+        credentialDeks: [
+          {
+            credentialType: "appleDistributionCertificate",
+            credentialId: certId,
+            wrappedDek: opaque(),
+          },
+        ],
+      },
+      { cookie: cookiesA },
+    );
+    expect(res.status).toBe(409);
+    const { message } = await res.json();
+    expect(message).toContain(machine);
+  });
+
+  it("refuses an env rotation whose recipients are not what they claim", async () => {
+    const rotateTo = async (wraps: readonly ReturnType<typeof envWrapFor>[]) =>
+      post("/api/env-vault/rotate", { fromVersion: 1, wraps, envDeks: [] }, { cookie: cookiesA });
+
+    const unknownRecovery = await rotateTo([
+      envWrapFor("device", deviceA),
+      envWrapFor("recovery", rand()),
+    ]);
+    expect(unknownRecovery.status).toBe(409);
+    const deviceAsRecovery = await rotateTo([envWrapFor("recovery", deviceA)]);
+    expect(deviceAsRecovery.status).toBe(409);
+    const ungranted = await rotateTo([
+      envWrapFor("device", deviceA2),
+      envWrapFor("recovery", recovery),
+    ]);
+    expect(ungranted.status).toBe(409);
+  });
+
+  it("rotates the env vault to its current recipients", async () => {
+    const res = await post(
+      "/api/env-vault/rotate",
+      {
+        fromVersion: 1,
+        wraps: [envWrapFor("device", deviceA), envWrapFor("recovery", recovery)],
+        envDeks: [],
+      },
+      { cookie: cookiesA },
+    );
+    expect(res.status).toBe(200);
+    const { envVaultVersion } = await res.json();
+    expect(envVaultVersion).toBe(2);
+  });
+
+  it("refuses an env grant that names a key under another kind", async () => {
+    const res = await post(
+      "/api/env-vault/wraps",
+      { envVaultVersion: 2, wrap: envWrapFor("recovery", deviceA2) },
+      { cookie: cookiesA },
+    );
+    expect(res.status).toBe(404);
   });
 
   // ── Section 8: isolation + unauthenticated ──────────────────────

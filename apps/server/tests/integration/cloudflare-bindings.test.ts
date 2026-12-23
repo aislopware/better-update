@@ -125,37 +125,19 @@ const createUpdateOnBranch = async (params: {
 
 describe("Cloudflare bindings integration", () => {
   describe("AssetStorage -- local R2", () => {
-    it("stores, reads, and deletes asset objects via local R2 simulation", async () => {
+    it("heads and deletes asset objects via local R2 simulation", async () => {
       const key = `integration/assets/${crypto.randomUUID()}.txt`;
-      const content = "asset body from local r2";
-      const bytes = textEncoder.encode(content);
-
-      await runAssetStorage(
-        Effect.gen(function* () {
-          const storage = yield* AssetStorage;
-          yield* storage.putObject({
-            key,
-            body: bytes,
-            contentType: "text/plain",
-          });
-        }),
-      );
+      const bytes = textEncoder.encode("asset body from local r2");
+      await env.ASSETS_BUCKET.put(key, bytes, { httpMetadata: { contentType: "text/plain" } });
 
       const stored = await runAssetStorage(
         Effect.gen(function* () {
           const storage = yield* AssetStorage;
-          return yield* storage.getObject({ key });
+          return yield* storage.headObject({ key });
         }),
       );
 
-      expect(stored).not.toBeNull();
-      if (!stored) {
-        throw new Error("Expected stored asset to exist");
-      }
-
-      expect(stored.size).toBe(bytes.byteLength);
-      expect(stored.contentType).toBe("text/plain");
-      await expect(readTextBody(stored.body)).resolves.toBe(content);
+      expect(stored).toMatchObject({ size: bytes.byteLength, contentType: "text/plain" });
 
       await runAssetStorage(
         Effect.gen(function* () {
@@ -377,6 +359,7 @@ describe("Cloudflare bindings integration", () => {
             payload: {
               branchId: targetBranch.branchId,
               message: null,
+              rolloutPercentage: 100,
               updates: [
                 {
                   runtimeVersion: "1.0.0",

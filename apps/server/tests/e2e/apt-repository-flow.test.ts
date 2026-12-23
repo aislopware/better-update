@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
-const { get, parseCookies, patch, post } = setupE2EWorker(".wrangler/state/e2e-apt-repository");
+const { get, parseCookies, patch, post } = setupE2EWorker();
 
 /**
  * A project's APT repository through the real Worker + D1: the signed
@@ -174,7 +174,7 @@ describe("APT repository flow", () => {
     const amd64 = await repo("dists/latest/main/binary-amd64/Packages");
     expect(amd64.headers.get("cache-control")).toBe("no-store");
     const amd64Text = await amd64.text();
-    expect(createHash("sha256").update(amd64Text).digest("hex")).toBe(digests["amd64"]);
+    expect(createHash("sha256").update(amd64Text).digest("hex")).toBe(digests.amd64);
     expect(amd64Text).toBe(
       `${control("1.0.0", "amd64")}Filename: pool/${releases["amd64"]}/example-desktop_1.0.0_amd64.deb\nSize: ${String(bytes.byteLength)}\nSHA256: ${sha256}\nSHA512: ${Buffer.from(sha512, "base64").toString("hex")}\n`,
     );
@@ -185,7 +185,7 @@ describe("APT repository flow", () => {
   it("serves an index by the digest InRelease names, and no other", async () => {
     const { digests } = await inRelease();
     const byHash = await repo(
-      `dists/latest/main/binary-amd64/by-hash/SHA256/${String(digests["amd64"])}`,
+      `dists/latest/main/binary-amd64/by-hash/SHA256/${String(digests.amd64)}`,
     );
     expect(byHash.status).toBe(200);
     expect(byHash.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");

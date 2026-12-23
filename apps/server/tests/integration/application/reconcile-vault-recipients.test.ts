@@ -1,30 +1,12 @@
 import { env } from "cloudflare:workers";
-import { Effect, Layer } from "effect";
+import { Effect } from "effect";
 
 import { reconcileVaultRecipients } from "../../../src/application/reconcile-vault-recipients";
-import { AccountKeyRepoLive } from "../../../src/repositories/account-keys";
-import { MemberRepoLive } from "../../../src/repositories/member-repo";
-import { OrgEnvVaultRepoLive } from "../../../src/repositories/org-env-vault";
 import { OrgVaultRepo, OrgVaultRepoLive } from "../../../src/repositories/org-vault";
-import { ProjectMemberRepoLive } from "../../../src/repositories/project-members";
-import { UserEncryptionKeyRepoLive } from "../../../src/repositories/user-encryption-keys";
 import { runWithLayerAndEnv } from "../../helpers/runtime";
 
-// reconcile pulls together the credential + env vaults, account keys,
-// user-keys, member, and project-member repos (vault participation = org
-// admin/owner OR ≥ developer on some project — resolved from the member +
-// project_member rows) — provide the real D1-backed layers.
-const REPOS = Layer.mergeAll(
-  OrgVaultRepoLive,
-  OrgEnvVaultRepoLive,
-  AccountKeyRepoLive,
-  UserEncryptionKeyRepoLive,
-  MemberRepoLive,
-  ProjectMemberRepoLive,
-);
-
-const run = async <Ret, Err>(effect: Effect.Effect<Ret, Err, Layer.Success<typeof REPOS>>) =>
-  runWithLayerAndEnv(effect, REPOS, env);
+const run = async <Ret, Err>(effect: Effect.Effect<Ret, Err, OrgVaultRepo>) =>
+  runWithLayerAndEnv(effect, OrgVaultRepoLive, env);
 
 const ORG = "rec-org";
 
@@ -70,6 +52,29 @@ const insertProjectMember = async (projectId: string, memberId: string, role: st
     .bind(`pm-${projectId}-${memberId}`, ORG, projectId, memberId, role)
     .run();
 
+const insertAllProjectsRole = async (memberId: string, role: string) =>
+  env.DB.prepare(
+    `INSERT INTO "org_project_member" ("id", "organization_id", "principal_type", "principal_id", "role", "created_at") VALUES (?, ?, 'member', ?, ?, '2026-01-01T00:00:00Z')`,
+  )
+    .bind(`opm-${memberId}`, ORG, memberId, role)
+    .run();
+
+const insertAccountKey = async (id: string, userId: string) =>
+  env.DB.prepare(
+    `INSERT INTO "account_keys" ("id", "user_id", "age_public_key", "ed25519_public_key", "escrow_ct", "salt", "kdf_params", "fingerprint") VALUES (?, ?, ?, 'ed', 'escrow', 'salt', '{}', ?)`,
+  )
+    .bind(id, userId, `age1${id}`, `SHA256:${id}`)
+    .run();
+
+const envRecipientIds = async () => {
+  const { results } = await env.DB.prepare(
+    `SELECT "recipient_id" FROM "org_env_vault_key_wraps" WHERE "organization_id" = ? ORDER BY "recipient_id"`,
+  )
+    .bind(ORG)
+    .all<{ recipient_id: string }>();
+  return results.map((row) => row.recipient_id);
+};
+
 const insertOrgKey = async (id: string) =>
   env.DB.prepare(
     `INSERT INTO "user_encryption_keys" ("id", "user_id", "organization_id", "kind", "public_key", "label", "fingerprint", "created_at") VALUES (?, NULL, ?, 'recovery', ?, ?, ?, ?)`,
@@ -103,6 +108,15 @@ beforeAll(async () => {
   await insertMember("rec-m-projdev", "rec-u-projdev", "member");
   await insertProjectMember("rec-p1", "rec-m-projdev", "developer");
   await insertDeviceKey("rec-dk-projdev", "rec-u-projdev");
+  // member whose only role is the org-wide one: kept, and env access alone counts.
+  await insertUser("rec-u-webdev");
+  await insertMember("rec-m-webdev", "rec-u-webdev", "member");
+  await insertAllProjectsRole("rec-m-webdev", "developer");
+  await insertAccountKey("rec-ak-webdev", "rec-u-webdev");
+  // web-only env access and no role left: dropped, though no device key says so.
+  await insertUser("rec-u-webviewer");
+  await insertMember("rec-m-webviewer", "rec-u-webviewer", "member");
+  await insertAccountKey("rec-ak-webviewer", "rec-u-webviewer");
   // reporter-only member: dropped — below the participation rank everywhere.
   await insertUser("rec-u-reporter");
   await insertMember("rec-m-reporter", "rec-u-reporter", "member");
@@ -132,10 +146,11 @@ beforeAll(async () => {
           { userEncryptionKeyId: "rec-dk-gone", wrappedKey: "w-gone" },
           { userEncryptionKeyId: "rec-r", wrappedKey: "w-recovery" },
         ],
-        // Born-forked requires env wraps; this suite asserts only CV-recipient
-        // reconciliation, so a recovery-only env wrap keeps env recipients (which
-        // carry no user) out of the reconcile set — behavior is unchanged.
-        envWraps: [{ recipientKind: "recovery", recipientId: "rec-r", wrappedKey: "env-recovery" }],
+        envWraps: [
+          { recipientKind: "recovery", recipientId: "rec-r", wrappedKey: "env-recovery" },
+          { recipientKind: "account", recipientId: "rec-ak-webdev", wrappedKey: "env-webdev" },
+          { recipientKind: "account", recipientId: "rec-ak-webviewer", wrappedKey: "env-viewer" },
+        ],
         now: "2026-05-01T00:00:00Z",
       });
     }),
@@ -148,13 +163,15 @@ describe("reconcileVaultRecipients — D1 integration", () => {
       reconcileVaultRecipients({ organizationId: ORG, reason: "downgrade-test" }),
     );
 
-    // Dropped: the reporter-only member, the row-less member, and the
-    // no-longer-a-member user.
+    // Dropped: the reporter-only member, the row-less members (one with only an
+    // account key), and the no-longer-a-member user.
     expect([...dropped].toSorted((left, right) => left.localeCompare(right))).toStrictEqual([
       "rec-u-gone",
       "rec-u-reporter",
       "rec-u-viewer",
+      "rec-u-webviewer",
     ]);
+    await expect(envRecipientIds()).resolves.toStrictEqual(["rec-ak-webdev", "rec-r"]);
 
     // Their wraps are gone.
     await expect(countWraps("rec-dk-reporter")).resolves.toBe(0);
@@ -177,6 +194,7 @@ describe("reconcileVaultRecipients — D1 integration", () => {
     );
     expect(vault?.rotationPending).toBe(true);
     expect(vault?.rotationPendingReason).toBe("downgrade-test");
+    expect(vault?.envRotationPending).toBe(true);
   });
 
   it("is a no-op on a second pass (everyone left now qualifies)", async () => {
@@ -184,5 +202,16 @@ describe("reconcileVaultRecipients — D1 integration", () => {
       reconcileVaultRecipients({ organizationId: ORG, reason: "downgrade-test-2" }),
     );
     expect(dropped).toStrictEqual([]);
+  });
+
+  it("counts an org-wide role only while the org has a project", async () => {
+    await env.DB.prepare(`DELETE FROM "projects" WHERE "organization_id" = ?`).bind(ORG).run();
+    const dropped = await run(
+      reconcileVaultRecipients({ organizationId: ORG, reason: "last-project-deleted" }),
+    );
+    expect([...dropped].toSorted((left, right) => left.localeCompare(right))).toStrictEqual([
+      "rec-u-projdev",
+      "rec-u-webdev",
+    ]);
   });
 });

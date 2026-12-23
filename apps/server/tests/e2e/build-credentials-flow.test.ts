@@ -5,7 +5,7 @@ import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
 import type { CredentialEnvelope } from "../helpers/credential-envelope";
 
-const { parseCookies, post } = setupE2EWorker(".wrangler/state/e2e-build-credentials");
+const { parseCookies, post } = setupE2EWorker();
 
 const TEAM = "ABCDE12345";
 const IOS_BUNDLE = "com.example.buildcreds";

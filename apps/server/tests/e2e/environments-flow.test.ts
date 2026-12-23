@@ -1,6 +1,7 @@
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
+import { seedD1 } from "../helpers/seed-d1";
 
-const { del, get, parseCookies, patch, post } = setupE2EWorker(".wrangler/state/e2e-environments");
+const { del, get, parseCookies, patch, post, put } = setupE2EWorker();
 
 // ── Environments API E2E ─────────────────────────────────────────
 // Environments are org-scoped: three virtual built-ins (development/preview/
@@ -102,6 +103,31 @@ describe("Environments API flow", () => {
     expect(response.status).toBe(200);
     const responseBody = await response.json();
     expect(responseBody.name).toBe("qa");
+  });
+
+  it("keeps protection across a rename", async () => {
+    const protectedRes = await put("/api/environments/qa/protection", {}, { cookie: cookies });
+    expect(protectedRes.status).toBe(200);
+
+    const renamed = await patch("/api/environments/qa", { name: "uat" }, { cookie: cookies });
+    expect(renamed.status).toBe(200);
+    await expect(renamed.json()).resolves.toMatchObject({ name: "uat", protected: true });
+
+    const back = await patch("/api/environments/uat", { name: "qa" }, { cookie: cookies });
+    expect(back.status).toBe(200);
+  });
+
+  it("refuses a rename while variables use the environment (409)", async () => {
+    await seedD1(`
+      INSERT INTO "env_vars" ("id", "organization_id", "project_id", "scope", "environment", "key", "visibility")
+        VALUES ('env-flow-var', '${organizationId}', NULL, 'global', 'qa', 'API_URL', 'plaintext');
+    `);
+    const refused = await patch("/api/environments/qa", { name: "uat" }, { cookie: cookies });
+    expect(refused.status).toBe(409);
+    await expect(refused.json()).resolves.toMatchObject({
+      message: expect.stringContaining('Cannot rename environment "qa" while 1 variable(s) use it'),
+    });
+    await seedD1(`DELETE FROM "env_vars" WHERE "id" = 'env-flow-var';`);
   });
 
   it("rejects renaming a built-in environment (409)", async () => {

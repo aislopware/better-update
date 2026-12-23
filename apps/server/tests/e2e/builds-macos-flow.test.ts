@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
-const { get, parseCookies, post } = setupE2EWorker(".wrangler/state/e2e-builds-macos");
+const { get, parseCookies, post } = setupE2EWorker();
 
 /**
  * macOS Developer ID builds through the real Worker + D1: the widened

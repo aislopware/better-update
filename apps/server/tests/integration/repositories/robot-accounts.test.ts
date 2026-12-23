@@ -3,7 +3,10 @@ import { Effect, Layer } from "effect";
 
 import { CryptoServiceLive } from "../../../src/cloudflare/crypto-service";
 import { RobotAccountRepo, RobotAccountRepoLive } from "../../../src/repositories/robot-accounts";
+import { auditEntryFor } from "../../helpers/audit-entry";
 import { runWithLayerAndEnv } from "../../helpers/runtime";
+
+import type { RobotAccountRepository } from "../../../src/repositories/robot-accounts";
 
 // ── Setup ─────────────────────────────────────────────────────────
 
@@ -59,12 +62,22 @@ beforeAll(async () => {
 
 // ── Tests ─────────────────────────────────────────────────────────
 
+const revoke = (repo: RobotAccountRepository, id: string, organizationId: string) =>
+  repo.revoke({
+    id,
+    organizationId,
+    audit: auditEntryFor(organizationId, {
+      action: "robotAccount.delete",
+      resourceType: "robotAccount",
+      resourceId: id,
+    }),
+  });
+
 describe("RobotAccountRepo — create → verifyBearer (the linchpin)", () => {
   it("a self-minted bearer verifies and resolves to the minting org (with its name)", async () => {
     const created = await createRobot("org-robot-1", "ci-deploy");
 
     expect(created.bearerSecret.startsWith("bu_robot_")).toBe(true);
-    expect(created.model.bearerStart).toBe(created.bearerSecret.slice(0, 6));
     expect(created.model.userEncryptionKeyId).not.toBeNull();
 
     const verified = await run(
@@ -80,6 +93,35 @@ describe("RobotAccountRepo — create → verifyBearer (the linchpin)", () => {
       projectId: "proj-org-robot-1",
       role: "developer",
     });
+  });
+
+  it("stores a bearer start that tells robots apart, and rotation renews it", async () => {
+    const [first, second] = [
+      await createRobot("org-robot-1", "start-a"),
+      await createRobot("org-robot-1", "start-b"),
+    ];
+    const rotated = await run(
+      RobotAccountRepo.use((repo) =>
+        repo.rotateBearer({ id: second.model.id, organizationId: "org-robot-1" }),
+      ),
+    );
+    const afterRotation = await run(
+      RobotAccountRepo.use((repo) =>
+        repo.findById({ id: second.model.id, organizationId: "org-robot-1" }),
+      ),
+    );
+
+    for (const [start, secret] of [
+      [first.model.bearerStart, first.bearerSecret],
+      [second.model.bearerStart, second.bearerSecret],
+      [afterRotation.bearerStart, rotated.bearerSecret],
+    ] as const) {
+      expect(start.length).toBeGreaterThan("bu_robot_".length);
+      expect(secret.startsWith(start)).toBe(true);
+    }
+    expect(
+      new Set([first.model.bearerStart, second.model.bearerStart, afterRotation.bearerStart]).size,
+    ).toBe(3);
   });
 
   it("create also lands the machine-kind vault recipient row, linked 1:1", async () => {
@@ -273,16 +315,30 @@ describe("RobotAccountRepo — update (rename / role change in place)", () => {
 
 describe("RobotAccountRepo — list / rotateBearer / revoke (org-scoped)", () => {
   it("lists an org's robots newest-first and never surfaces the hashed bearer", async () => {
-    await createRobot("org-robot-2", "robot-A");
+    await insertOrg("org-robot-order");
+    await insertProject("proj-org-robot-order", "org-robot-order");
+    // Neither the insertion order nor its reverse, so only a sort can pass.
+    const createdAt = { "robot-A": "2026-01-02", "robot-B": "2026-01-03", "robot-C": "2026-01-01" };
+    await createRobot("org-robot-order", "robot-A");
+    await createRobot("org-robot-order", "robot-B");
+    await createRobot("org-robot-order", "robot-C");
+    await env.DB.batch(
+      Object.entries(createdAt).map(([name, day]) =>
+        env.DB.prepare(`UPDATE "robot_account" SET "created_at" = ? WHERE "name" = ?`).bind(
+          `${day}T00:00:00Z`,
+          name,
+        ),
+      ),
+    );
 
     const listed = await run(
       Effect.gen(function* () {
         const repo = yield* RobotAccountRepo;
-        return yield* repo.list({ organizationId: "org-robot-2" });
+        return yield* repo.list({ organizationId: "org-robot-order" });
       }),
     );
 
-    expect(listed.some((model) => model.name === "robot-A")).toBe(true);
+    expect(listed.map((model) => model.name)).toStrictEqual(["robot-B", "robot-A", "robot-C"]);
     expect(listed.every((model) => !("bearerKeyHash" in model))).toBe(true);
   });
 
@@ -332,10 +388,10 @@ describe("RobotAccountRepo — list / rotateBearer / revoke (org-scoped)", () =>
     const crossOrg = await run(
       Effect.gen(function* () {
         const repo = yield* RobotAccountRepo;
-        return yield* repo.revoke({ id: created.model.id, organizationId: "org-robot-1" });
+        return yield* revoke(repo, created.model.id, "org-robot-1");
       }),
     );
-    expect(crossOrg).toBe(false);
+    expect(crossOrg).toStrictEqual({ deleted: false, droppedMachineKeyIds: [] });
     const stillValid = await run(
       Effect.gen(function* () {
         const repo = yield* RobotAccountRepo;
@@ -347,10 +403,10 @@ describe("RobotAccountRepo — list / rotateBearer / revoke (org-scoped)", () =>
     const deleted = await run(
       Effect.gen(function* () {
         const repo = yield* RobotAccountRepo;
-        return yield* repo.revoke({ id: created.model.id, organizationId: "org-robot-2" });
+        return yield* revoke(repo, created.model.id, "org-robot-2");
       }),
     );
-    expect(deleted).toBe(true);
+    expect(deleted).toStrictEqual({ deleted: true, droppedMachineKeyIds: [] });
 
     const verifiedAfter = await run(
       Effect.gen(function* () {
@@ -363,9 +419,9 @@ describe("RobotAccountRepo — list / rotateBearer / revoke (org-scoped)", () =>
     const again = await run(
       Effect.gen(function* () {
         const repo = yield* RobotAccountRepo;
-        return yield* repo.revoke({ id: created.model.id, organizationId: "org-robot-2" });
+        return yield* revoke(repo, created.model.id, "org-robot-2");
       }),
     );
-    expect(again).toBe(false);
+    expect(again.deleted).toBe(false);
   });
 });

@@ -188,7 +188,7 @@ describe("BranchRepo — D1 integration (Kysely + session)", () => {
     ]);
   });
 
-  describe("findByProject query search (LIKE)", () => {
+  describe("findByProject query search", () => {
     const seedSearchBranches = async () => {
       const suffix = crypto.randomUUID();
       const orgId = `org-${suffix}`;

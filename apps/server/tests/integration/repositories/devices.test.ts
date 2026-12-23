@@ -4,6 +4,7 @@ import { Effect, Result } from "effect";
 import { DeviceRepo, DeviceRepoLive } from "../../../src/repositories/devices";
 import { runResultWithLayerAndEnv, runWithLayerAndEnv } from "../../helpers/runtime";
 
+import type { DeviceModel } from "../../../src/models";
 import type { DeviceRepository } from "../../../src/repositories/devices";
 
 // ── Helpers ───────────────────────────────────────────────────────
@@ -33,6 +34,20 @@ const insertOrg = async (id: string) =>
     `INSERT INTO "organization" ("id", "name", "slug", "created_at") VALUES (?, ?, ?, ?)`,
   )
     .bind(id, `Org ${id}`, id, "2026-01-01T00:00:00Z")
+    .run();
+
+const insertTeam = async (id: string, organizationId: string) =>
+  env.DB.prepare(
+    `INSERT INTO "apple_teams" ("id", "organization_id", "apple_team_id", "apple_team_type", "created_at", "updated_at") VALUES (?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(
+      id,
+      organizationId,
+      id,
+      "COMPANY_ORGANIZATION",
+      "2026-01-01T00:00:00Z",
+      "2026-01-01T00:00:00Z",
+    )
     .run();
 
 const insertDevice = async (device: {
@@ -126,7 +141,7 @@ describe("DeviceRepo — D1 integration (Kysely + session)", () => {
     });
   });
 
-  it("matches via FTS for 3+ char queries and LIKE for short queries", async () => {
+  it("matches via FTS for 3+ char queries and by substring for short queries", async () => {
     const fts = await call((repo) =>
       repo.findByOrg({
         organizationId: "io-org",
@@ -182,30 +197,6 @@ describe("DeviceRepo — D1 integration (Kysely + session)", () => {
     expect(synced.items.map((device) => device.id)).toStrictEqual(["dev-mac"]);
   });
 
-  it("finds a device by COALESCE'd identifier match and rejects a team mismatch", async () => {
-    const found = await call((repo) =>
-      repo.findByIdentifier({
-        organizationId: "io-org",
-        appleTeamId: null,
-        identifier: "ID-IPHONE-0001",
-      }),
-    );
-    expect(found.id).toBe("dev-iphone");
-
-    // The stored apple_team_id is null; a non-null lookup must not COALESCE-match.
-    const mismatch = await callResult((repo) =>
-      repo.findByIdentifier({
-        organizationId: "io-org",
-        appleTeamId: "team-x",
-        identifier: "ID-IPHONE-0001",
-      }),
-    );
-    expect(Result.isFailure(mismatch)).toBe(true);
-    if (Result.isFailure(mismatch)) {
-      expect(mismatch.failure).toMatchObject({ _tag: "NotFound" });
-    }
-  });
-
   it("inserts a device and rejects a duplicate identifier with Conflict", async () => {
     await call((repo) =>
       repo.insert({
@@ -245,6 +236,150 @@ describe("DeviceRepo — D1 integration (Kysely + session)", () => {
     if (Result.isFailure(conflict)) {
       expect(conflict.failure).toMatchObject({ _tag: "Conflict" });
     }
+  });
+
+  it("filters by enabled state before paging, so the total agrees", async () => {
+    await insertOrg("io-org-enabled");
+    await insertTeam("team-enabled", "io-org-enabled");
+    await Promise.all(
+      Array.from({ length: 5 }, async (_, index) =>
+        insertDevice({
+          id: `dev-enabled-${String(index)}`,
+          organizationId: "io-org-enabled",
+          identifier: `ID-ENABLED-${String(index)}`,
+          name: "Phone",
+          deviceClass: "IPHONE",
+          createdAt: `2026-03-0${String(index + 1)}T00:00:00Z`,
+        }),
+      ),
+    );
+    // The oldest device, so an unfiltered first page would not hold it.
+    await call((repo) =>
+      repo.update({ id: "dev-enabled-0", enabled: false, updatedAt: "2026-03-09T00:00:00Z" }),
+    );
+
+    const list = async (enabled: boolean) =>
+      call((repo) =>
+        repo.findByOrg({
+          organizationId: "io-org-enabled",
+          sort: "createdAt",
+          order: "desc",
+          limit: 1,
+          offset: 0,
+          enabled,
+        }),
+      );
+    await expect(list(false)).resolves.toMatchObject({
+      total: 1,
+      items: [{ id: "dev-enabled-0" }],
+    });
+    await expect(list(true)).resolves.toMatchObject({ total: 4, items: [{ id: "dev-enabled-4" }] });
+  });
+
+  it("drops the portal id when a device changes team, and only then", async () => {
+    await insertOrg("io-org-move");
+    await insertTeam("team-a", "io-org-move");
+    await insertTeam("team-b", "io-org-move");
+    await insertDevice({
+      id: "dev-move",
+      organizationId: "io-org-move",
+      identifier: "ID-MOVE",
+      name: "Phone",
+      deviceClass: "IPHONE",
+      createdAt: "2026-03-01T00:00:00Z",
+      portalId: "PORTAL-NONE",
+    });
+    const moveTo = async (appleTeamId: string | null | undefined, portalId: string) => {
+      await call((repo) =>
+        repo.applySync({
+          inserts: [],
+          links: [{ id: "dev-move", appleTeamId: "team-a", appleDevicePortalId: portalId }],
+          updatedAt: "2026-03-02T00:00:00Z",
+        }),
+      );
+      await call((repo) =>
+        repo.update({ id: "dev-move", appleTeamId, updatedAt: "2026-03-03T00:00:00Z" }),
+      );
+      const device = await call((repo) => repo.findById({ id: "dev-move" }));
+      return [device.appleTeamId, device.appleDevicePortalId];
+    };
+
+    await expect(moveTo(undefined, "P1")).resolves.toStrictEqual(["team-a", "P1"]);
+    await expect(moveTo("team-a", "P2")).resolves.toStrictEqual(["team-a", "P2"]);
+    await expect(moveTo("team-b", "P3")).resolves.toStrictEqual(["team-b", null]);
+    await expect(moveTo(null, "P4")).resolves.toStrictEqual([null, null]);
+  });
+
+  it("writes a sync larger than one batch and counts the rows it added", async () => {
+    await insertOrg("io-org-sync");
+    await insertTeam("team-sync", "io-org-sync");
+    await insertDevice({
+      id: "dev-adopt",
+      organizationId: "io-org-sync",
+      identifier: "ID-ADOPT",
+      name: "Phone",
+      deviceClass: "IPHONE",
+      createdAt: "2026-03-01T00:00:00Z",
+    });
+    const incoming = (index: number): DeviceModel => ({
+      id: `dev-sync-${String(index)}`,
+      organizationId: "io-org-sync",
+      appleTeamId: "team-sync",
+      identifier: `ID-SYNC-${String(index)}`,
+      name: `Phone ${String(index)}`,
+      model: null,
+      deviceClass: "IPHONE",
+      enabled: true,
+      appleDevicePortalId: `PORTAL-${String(index)}`,
+      createdAt: "2026-03-02T00:00:00Z",
+      updatedAt: "2026-03-02T00:00:00Z",
+    });
+    // Registered by someone else after the plan was made.
+    await call((repo) => repo.insert({ ...incoming(0), id: "dev-raced", name: "Raced" }));
+
+    const result = await call((repo) =>
+      repo.applySync({
+        inserts: Array.from({ length: 100 }, (_, index) => incoming(index)),
+        links: [{ id: "dev-adopt", appleTeamId: "team-sync", appleDevicePortalId: "PORTAL-A" }],
+        updatedAt: "2026-03-02T00:00:00Z",
+      }),
+    );
+    expect(result).toStrictEqual({ created: 99 });
+
+    const devices = await call((repo) =>
+      repo.findAllByOrg({ organizationId: "io-org-sync", appleTeamId: "team-sync" }),
+    );
+    expect(devices).toHaveLength(101);
+    expect(devices.find((device) => device.id === "dev-raced")).toMatchObject({ name: "Raced" });
+    expect(devices.find((device) => device.id === "dev-adopt")).toMatchObject({
+      appleDevicePortalId: "PORTAL-A",
+    });
+  });
+
+  it("reports adopting a device its team already has as a Conflict", async () => {
+    await insertOrg("io-org-clash");
+    await insertTeam("team-clash", "io-org-clash");
+    const row = {
+      organizationId: "io-org-clash",
+      identifier: "ID-CLASH",
+      name: "Phone",
+      deviceClass: "IPHONE",
+      createdAt: "2026-03-01T00:00:00Z",
+    };
+    await insertDevice({ ...row, id: "dev-clash-team" });
+    await call((repo) =>
+      repo.update({ id: "dev-clash-team", appleTeamId: "team-clash", updatedAt: row.createdAt }),
+    );
+    await insertDevice({ ...row, id: "dev-clash-none" });
+
+    const result = await callResult((repo) =>
+      repo.applySync({
+        inserts: [],
+        links: [{ id: "dev-clash-none", appleTeamId: "team-clash", appleDevicePortalId: "P" }],
+        updatedAt: row.createdAt,
+      }),
+    );
+    expect(Result.isFailure(result) && result.failure).toMatchObject({ _tag: "Conflict" });
   });
 
   it("fails with NotFound for an unknown id", async () => {

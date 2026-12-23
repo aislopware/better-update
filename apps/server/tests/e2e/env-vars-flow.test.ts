@@ -4,12 +4,12 @@ import { MAX_VARS_PER_PROJECT } from "../../src/handlers/env-vars-helpers";
 import { credentialEnvelope } from "../helpers/credential-envelope";
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
-const { del, get, parseCookies, patch, post } = setupE2EWorker(".wrangler/state/e2e-env-vars");
+const { del, get, parseCookies, patch, post } = setupE2EWorker();
 
 // Env-value writes from a cookie session require a WebAuthn step-up
-// (assert-web-env-step-up). e2e cannot drive a real passkey ceremony, so mark
-// every live session as stepped-up directly in D1 — the equivalent of having
-// just verified.
+// (assert-web-env-step-up). The passkey plugin is off in this env, so mark every
+// live session as stepped-up directly in D1 — the equivalent of having just
+// verified. `passkey-step-up-flow.test.ts` runs the real ceremony.
 const seedStepUp = async (cookie: string) => {
   const sessionRes = await get("/api/auth/get-session", { cookie });
   expect(sessionRes.status).toBe(200);
@@ -264,19 +264,6 @@ describe("Environment variables API flow (E2E encrypted)", () => {
     expect(sentry.scope).toBe("project");
   });
 
-  it("filters by environment", async () => {
-    const response = await get(
-      `/api/env-vars?projectId=${state.projectId}&scope=project&environments=production`,
-      { cookie: state.cookies },
-    );
-    expect(response.status).toBe(200);
-    const body = await response.json();
-    const keys = [...new Set<string>(body.items.map((item: { key: string }) => item.key))].toSorted(
-      (left, right) => left.localeCompare(right),
-    );
-    expect(keys).toStrictEqual(["EXPO_PUBLIC_API_URL", "SENTRY_AUTH_TOKEN"]);
-  });
-
   it("filters by search", async () => {
     const response = await get(
       `/api/env-vars?projectId=${state.projectId}&scope=project&search=sentry`,
@@ -311,9 +298,8 @@ describe("Environment variables API flow (E2E encrypted)", () => {
     expect(body.value).toBeUndefined();
   });
 
-  it("sets non-secret documentation without a vault or step-up", async () => {
-    // No vault is bootstrapped in this flow, so a successful 200 proves the
-    // documentation endpoint does not gate on vault access or a WebAuthn step-up.
+  // `env-vars-step-up.test.ts` covers that this needs no step-up.
+  it("sets non-secret documentation without a vault", async () => {
     const response = await post(
       "/api/env-vars/description",
       {
@@ -540,6 +526,34 @@ describe("Environment variables API flow (E2E encrypted)", () => {
     await expect(response.json()).resolves.toStrictEqual({ created: 1, updated: 1, skipped: 0 });
   });
 
+  it("filters by environment", async () => {
+    const keysIn = async (environments: string) => {
+      const response = await get(
+        `/api/env-vars?projectId=${state.projectId}&scope=project&environments=${environments}`,
+        { cookie: state.cookies },
+      );
+      expect(response.status).toBe(200);
+      const { items } = await response.json<{ items: { key: string; environment: string }[] }>();
+      return items.map((item) => `${item.environment} ${item.key}`);
+    };
+    const production = [
+      "production APP_TOKEN",
+      "production EXPO_PUBLIC_API_URL",
+      "production EXPO_PUBLIC_WEB_URL",
+      "production SENTRY_AUTH_TOKEN",
+    ];
+    const development = [
+      "development APP_TOKEN",
+      "development BULK_NEW_KEY",
+      "development EXPO_PUBLIC_WEB_URL",
+    ];
+
+    await expect(keysIn("production")).resolves.toStrictEqual(production);
+    await expect(keysIn("development")).resolves.toStrictEqual(development);
+    const both = await keysIn("development,production");
+    expect(new Set(both)).toStrictEqual(new Set([...development, ...production]));
+  });
+
   it("bulk imports global-scoped entries", async () => {
     const response = await post(
       "/api/env-vars/bulk-import",
@@ -626,24 +640,47 @@ describe("Environment variables API flow (E2E encrypted)", () => {
     expect(projectResponse.status).toBe(201);
     const { id: limitProjectId } = await projectResponse.json<{ id: string }>();
 
-    // A single bulk import past the cap is rejected wholesale — the guard runs on
-    // the entry count before any row is written, so we assert the rejection
-    // without first inserting MAX_VARS_PER_PROJECT rows (kept light on purpose).
-    const overflowImport = await post(
-      "/api/env-vars/bulk-import",
-      {
-        scope: "project",
-        projectId: limitProjectId,
-        entries: Array.from({ length: MAX_VARS_PER_PROJECT + 1 }, (_, index) => ({
-          key: `LIMIT_KEY_${index}`,
-          environment: "development",
-          visibility: "plaintext",
-          value: credentialEnvelope(),
-        })),
-      },
-      { cookie: state.cookies },
-    );
-    expect(overflowImport.status).toBe(400);
+    await env.DB.prepare(
+      `WITH RECURSIVE "seq"("n") AS (SELECT 1 UNION ALL SELECT "n" + 1 FROM "seq" WHERE "n" < ?)
+       INSERT INTO "env_vars" ("id", "organization_id", "project_id", "scope", "environment", "key", "visibility")
+       SELECT ? || "n", ?, ?, 'project', 'development', 'LIMIT_KEY_' || "n", 'plaintext' FROM "seq"`,
+    )
+      .bind(MAX_VARS_PER_PROJECT - 1, limitProjectId, state.organizationId, limitProjectId)
+      .run();
+    const importKeys = async (...keys: readonly string[]) =>
+      post(
+        "/api/env-vars/bulk-import",
+        {
+          scope: "project",
+          projectId: limitProjectId,
+          entries: keys.map((key) => ({
+            key,
+            environment: "development",
+            visibility: "plaintext",
+            value: credentialEnvelope(),
+          })),
+        },
+        { cookie: state.cookies },
+      );
+    const expectOverLimit = async (...keys: readonly string[]) => {
+      const response = await importKeys(...keys);
+      expect(response.status).toBe(400);
+      await expect(response.json()).resolves.toMatchObject({
+        message: `Import would exceed the ${MAX_VARS_PER_PROJECT} variable limit`,
+      });
+    };
+
+    // One slot is free, and the keys sort last, past any page of the list.
+    await expectOverLimit("Z_NEW_A", "Z_NEW_B");
+    const lastSlot = await importKeys("Z_NEW_A", "LIMIT_KEY_1");
+    expect(lastSlot.status).toBe(200);
+    await expect(lastSlot.json()).resolves.toStrictEqual({ created: 1, updated: 1, skipped: 0 });
+
+    // Full: a new variable is refused, a new value for a stored one is not.
+    await expectOverLimit("Z_NEW_A", "Z_NEW_B");
+    const updateOnly = await importKeys("Z_NEW_A", "LIMIT_KEY_4999");
+    expect(updateOnly.status).toBe(200);
+    await expect(updateOnly.json()).resolves.toStrictEqual({ created: 0, updated: 2, skipped: 0 });
   });
 
   // ── User-defined environments ───────────────────────────────────

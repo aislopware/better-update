@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
+import { testAsset } from "../helpers/test-asset";
 
 /**
  * The ONLY e2e file that exercises the real presigned-URL path against real R2
@@ -10,9 +11,7 @@ import { setupE2EWorker } from "../helpers/e2e-worker-pool";
  * only what miniflare cannot simulate — the direct-to-R2 PUT/GET contract and
  * R2's server-side `x-amz-checksum-sha256` enforcement. Keep it minimal.
  */
-const { get, parseCookies, post, postNoBody, putAbsolute } = setupE2EWorker(
-  ".wrangler/state/e2e-direct-upload",
-);
+const { get, parseCookies, post, postNoBody, putAbsolute } = setupE2EWorker();
 
 describe("Direct R2 upload contract (real R2)", () => {
   let cookies: string;
@@ -68,8 +67,8 @@ describe("Direct R2 upload contract (real R2)", () => {
 
   describe("asset direct upload", () => {
     const assetContent = "console.log('hello from asset')";
-    const assetHash = createHash("sha256").update(assetContent).digest("base64url");
-    const assetContentType = "application/javascript";
+    const asset = testAsset(assetContent);
+    const { hash: assetHash, contentType: assetContentType } = asset;
     let uploadUrl: string;
     let uploadHeaders: Record<string, string>;
 
@@ -78,7 +77,7 @@ describe("Direct R2 upload contract (real R2)", () => {
         "/api/assets/upload",
         {
           projectId,
-          assets: [{ hash: assetHash, contentType: assetContentType, fileExt: "js" }],
+          assets: [asset],
         },
         { cookie: cookies },
       );
@@ -121,15 +120,13 @@ describe("Direct R2 upload contract (real R2)", () => {
     });
 
     it("rejects direct upload when bytes do not match the signed hash", async () => {
-      const expectedContent = "console.log('expected')";
       const unexpectedContent = "console.log('unexpected')";
-      const mismatchedHash = createHash("sha256").update(expectedContent).digest("base64url");
 
       const registerResponse = await post(
         "/api/assets/upload",
         {
           projectId,
-          assets: [{ hash: mismatchedHash, contentType: assetContentType, fileExt: "js" }],
+          assets: [testAsset("console.log('expected')")],
         },
         { cookie: cookies },
       );

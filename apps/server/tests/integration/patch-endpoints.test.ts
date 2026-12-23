@@ -5,6 +5,7 @@ import { Effect, Layer } from "effect";
 
 import { AssetStorage, AssetStorageLive } from "../../src/cloudflare/asset-storage";
 import { ChannelRepo, ChannelRepoLive } from "../../src/repositories/channels";
+import { EMBEDDED_RETIRED } from "../../src/repositories/update-row-mapping";
 import { UpdateRepo, UpdateRepoLive } from "../../src/repositories/updates";
 import { runWithLayerAndEnv } from "../helpers/runtime";
 
@@ -279,6 +280,38 @@ describe("UpdateRepo.listPatchBases (real D1)", () => {
     expect(ids).toContain(recentNew);
     expect(ids).toContain(embeddedId);
     expect(ids).not.toContain(recentOld);
+  });
+
+  // The CLI keeps an embedded base whose bundle equals the new one, because
+  // that bundle is stored under another key and is still downloaded.
+  it("marks the baseline of an older binary as embedded", async () => {
+    const retired = `aaaa8888-0000-0000-0000-${suffix}00000000`;
+    const retiredRuntime = "21.0.0";
+    await insertAsset(`launch-${retired}`);
+    await insertUpdate({
+      id: retired,
+      branchId,
+      runtimeVersion: retiredRuntime,
+      platform: "ios",
+      createdAt: "2024-02-01T00:00:00.000Z",
+    });
+    await env.DB.prepare(`UPDATE "updates" SET "is_embedded" = ? WHERE "id" = ?`)
+      .bind(EMBEDDED_RETIRED, retired)
+      .run();
+    await linkLaunchAsset(retired, `launch-${retired}`);
+
+    const rows = await runUpdates(
+      UpdateRepo.use((repo) =>
+        repo.listPatchBases({
+          projectId,
+          branchId,
+          runtimeVersion: retiredRuntime,
+          platform: "ios",
+          limit: 10,
+        }),
+      ),
+    );
+    expect(rows.map((row) => [row.updateId, row.isEmbedded])).toStrictEqual([[retired, true]]);
   });
 });
 

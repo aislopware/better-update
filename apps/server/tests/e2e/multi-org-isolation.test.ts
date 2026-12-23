@@ -1,6 +1,6 @@
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
-const { get, parseCookies, post } = setupE2EWorker(".wrangler/state/e2e-isolation");
+const { get, parseCookies, post } = setupE2EWorker();
 
 // ── Cross-flow: auth → org ×2 → projects → API keys → isolation ─
 

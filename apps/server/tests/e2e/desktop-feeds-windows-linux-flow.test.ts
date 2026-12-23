@@ -4,7 +4,7 @@ import { env } from "cloudflare:workers";
 
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
-const { get, parseCookies, post } = setupE2EWorker(".wrangler/state/e2e-desktop-windows-linux");
+const { get, parseCookies, post } = setupE2EWorker();
 
 /**
  * Windows and Linux desktop releases through the real Worker + D1: builds of
@@ -209,6 +209,8 @@ describe("Windows + Linux desktop feeds flow", () => {
     expect(yml).toContain(
       `  - url: "download/${releases["winArm"] ?? ""}/Example-Desktop-Setup-2.0.0-arm64.exe"`,
     );
+    // The x64 installer is what clients that read a single file get.
+    expect(yml).toContain(`path: "download/${releases["winX64"] ?? ""}/`);
     expect(yml).not.toContain(".msi");
     expect(yml).toContain('minimumSystemVersion: "10.0.17763"');
   });

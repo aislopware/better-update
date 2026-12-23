@@ -1,7 +1,7 @@
 import { credentialEnvelope } from "../helpers/credential-envelope";
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
-const { get, parseCookies, post, put } = setupE2EWorker(".wrangler/state/e2e-credentials-android");
+const { get, parseCookies, post, put } = setupE2EWorker();
 
 interface BuildCredsItem {
   readonly id: string;
@@ -230,5 +230,23 @@ describe("Credentials Android flow", () => {
     expect(defaults[0]?.id).toBe(secondCredsId);
     const prevDefault = items.find((item) => item.id === defaultCredsId);
     expect(prevDefault?.isDefault).toBe(false);
+  });
+
+  it("answers 409 and keeps the default when a promotion takes a used name", async () => {
+    const res = await put(
+      `/api/android-build-credentials/${defaultCredsId}`,
+      { name: "Staging", isDefault: true },
+      { cookie: cookies },
+    );
+    expect(res.status).toBe(409);
+
+    const listRes = await get(
+      `/api/android-application-identifiers/${appIdentifierId}/build-credentials`,
+      { cookie: cookies },
+    );
+    const { items } = await listRes.json<{ items: BuildCredsItem[] }>();
+    expect(items.filter((item) => item.isDefault).map((item) => item.id)).toStrictEqual([
+      secondCredsId,
+    ]);
   });
 });

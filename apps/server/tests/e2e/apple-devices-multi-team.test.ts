@@ -1,7 +1,7 @@
 import { credentialEnvelope } from "../helpers/credential-envelope";
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
-const { get, parseCookies, post } = setupE2EWorker(".wrangler/state/e2e-apple-devices-multi");
+const { get, parseCookies, patch, post } = setupE2EWorker();
 
 const TEAM_A = "TEAMAAAAAA";
 const TEAM_B = "TEAMBBBBBB";
@@ -175,5 +175,49 @@ describe("Apple Devices multi-team flow", () => {
     const bravo = teams.find((team) => team.id === teamB);
     expect(alpha?.deviceCount).toBe(1);
     expect(bravo?.deviceCount).toBe(1);
+  });
+
+  it("lists the registration requests of one team", async () => {
+    const createRequest = async (appleTeamId: string) => {
+      const res = await post(
+        "/api/devices/registration-requests",
+        { appleTeamId },
+        { cookie: cookies },
+      );
+      expect(res.status).toBe(201);
+    };
+    await createRequest(teamA);
+    await createRequest(teamB);
+
+    const res = await get(`/api/devices/registration-requests?appleTeamId=${teamA}`, {
+      cookie: cookies,
+    });
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({ items: [{ appleTeamId: teamA }] });
+  });
+
+  it("reports a device moved to another team as not synced there", async () => {
+    const identifier = "00008030-001122334455667a";
+    const synced = await post(
+      "/api/devices/sync",
+      {
+        appleTeamId: teamA,
+        devices: [
+          { identifier, name: "Moving", deviceClass: "IPHONE", appleDevicePortalId: "PORTALA1" },
+        ],
+      },
+      { cookie: cookies },
+    );
+    expect(synced.status).toBe(200);
+    const listed = await get(`/api/devices?query=${identifier}`, { cookie: cookies });
+    const { items } = await listed.json<{ items: { id: string }[] }>();
+    const id = items[0]?.id ?? "";
+
+    const moved = await patch(`/api/devices/${id}`, { appleTeamId: teamB }, { cookie: cookies });
+    expect(moved.status).toBe(200);
+    const expected = { appleTeamId: teamB, appleDevicePortalId: null };
+    await expect(moved.json()).resolves.toMatchObject(expected);
+    const stored = await get(`/api/devices/${id}`, { cookie: cookies });
+    await expect(stored.json()).resolves.toMatchObject(expected);
   });
 });

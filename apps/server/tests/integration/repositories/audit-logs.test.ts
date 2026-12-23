@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { Effect } from "effect";
 
+import { provideCloudflareEnv } from "../../../src/cloudflare/context";
 import { decodeCursor } from "../../../src/lib/cursor";
 import { AuditLogRepo, AuditLogRepoLive } from "../../../src/repositories/audit-logs";
 import { runWithLayerAndEnv } from "../../helpers/runtime";
@@ -64,6 +65,44 @@ const list = async (params: {
     }),
   );
 
+/** How SQLite runs the query that `list` sends for a page past the first. */
+const pageQueryPlan = async (filters: {
+  readonly projectId?: string;
+  readonly resourceTypes?: readonly AuditLogResourceType[];
+}) => {
+  const statements: { sql: string; parameters: readonly unknown[] }[] = [];
+  const session = env.DB.withSession("first-primary");
+  const recorder = {
+    prepare: (sql: string) => ({
+      bind: (...parameters: unknown[]) => {
+        statements.push({ sql, parameters });
+        return session.prepare(sql).bind(...parameters);
+      },
+    }),
+  } as unknown as D1DatabaseSession;
+  await Effect.runPromise(
+    provideCloudflareEnv(
+      AuditLogRepo.use((repo) =>
+        repo.list({
+          organizationId: "org-audit",
+          ...filters,
+          from: "2026-01-01T00:00:00.000Z",
+          to: "2026-01-04T00:00:00.000Z",
+          cursor: { createdAt: "2026-01-03T00:00:00.000Z", id: "log-3" },
+          limit: 2,
+        }),
+      ).pipe(Effect.provide(AuditLogRepoLive)),
+      env,
+      recorder,
+    ),
+  );
+  const [statement] = statements;
+  const { results } = await env.DB.prepare(`EXPLAIN QUERY PLAN ${statement?.sql}`)
+    .bind(...(statement?.parameters ?? []))
+    .all<{ detail: string }>();
+  return results.map((row) => row.detail);
+};
+
 // ── Setup ─────────────────────────────────────────────────────────
 
 beforeAll(async () => {
@@ -106,6 +145,40 @@ describe("AuditLogRepo — D1 integration (Kysely + session)", () => {
 
     expect(second.items.map((item) => item.id)).toStrictEqual(["log-2", "log-1"]);
     expect(second.nextCursor).toBeNull();
+  });
+
+  it("separates rows of the same instant by id across pages", async () => {
+    const createdAt = "2020-01-01T00:00:00.000Z";
+    await insertLog({ id: "tie-1", createdAt });
+    await insertLog({ id: "tie-2", createdAt });
+    await insertLog({ id: "tie-3", createdAt });
+
+    const page = await list({ to: createdAt, cursor: { createdAt, id: "tie-3" } });
+    expect(page.items.map((item) => item.id)).toStrictEqual(["tie-2", "tie-1"]);
+
+    await env.DB.prepare(`DELETE FROM "audit_logs" WHERE "created_at" = ?`).bind(createdAt).run();
+  });
+
+  it("applies both the cursor and `to`, whichever is older", async () => {
+    const createdAt = "2026-01-03T00:00:00.000Z";
+    const cursorOlder = await list({
+      to: "2026-01-04T00:00:00.000Z",
+      cursor: { createdAt, id: "log-3" },
+    });
+    expect(cursorOlder.items.map((item) => item.id)).toStrictEqual(["log-2", "log-1"]);
+
+    const toOlder = await list({
+      to: "2026-01-01T00:00:00.000Z",
+      cursor: { createdAt, id: "log-3" },
+    });
+    expect(toOlder.items.map((item) => item.id)).toStrictEqual(["log-1"]);
+  });
+
+  it("starts a later page at the cursor instead of rereading the pages before it", async () => {
+    const seek = expect.stringContaining("(created_at,id)<(?,?)");
+    await expect(pageQueryPlan({})).resolves.toContainEqual(seek);
+    await expect(pageQueryPlan({ projectId: "proj-x" })).resolves.toContainEqual(seek);
+    await expect(pageQueryPlan({ resourceTypes: ["build"] })).resolves.toContainEqual(seek);
   });
 
   it("filters by projectId and resource types (multi-value IN)", async () => {

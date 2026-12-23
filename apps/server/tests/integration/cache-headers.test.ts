@@ -8,9 +8,11 @@ import { incomingRequest } from "../helpers/incoming-request";
 // Cache-Control opts in, so cacheability is a per-route contract enforced at
 // the worker boundary (src/index.ts withDefaultCacheControl + per-route
 // headers). These tests pin that contract end-to-end through the real fetch
-// handler: the only opt-ins are full OTA bundles and /api/config; everything
-// else must say `no-store` (or its own explicit private/no-store) so a front
-// cache can never store presigned redirects, plists, or management responses.
+// handler: only routes that answer every caller alike and count nothing opt in
+// (full OTA bundles, /api/config, a project's releases.json); everything else
+// must say `no-store` (or its own explicit private/no-store) so a front cache
+// can never store presigned redirects, plists, or management responses, nor
+// answer an update check the Worker has to count and bucket itself.
 // The cache itself is not simulated by vitest-plugin — headers are the
 // testable surface; hit/miss behavior is verified in prod via Cf-Cache-Status.
 
@@ -67,5 +69,26 @@ describe("worker boundary cache-control contract", () => {
     );
     expect(response.status).toBe(404);
     expect(response.headers.get("cache-control")).toBe("no-store");
+  });
+
+  it.each([
+    "/feeds/proj-x/macos/appcast.xml",
+    "/feeds/proj-x/windows/appcast.xml",
+    // Nothing released: the 204 is a check too.
+    "/feeds/proj-x/macos/latest-tauri.json",
+    "/feeds/proj-x/tauri/latest.json",
+  ])(
+    "keeps update checks out of shared caches, with or without an install id: %s",
+    async (path) => {
+      const bare = await dispatch(path);
+      expect(bare.headers.get("cache-control")).toBe("private, max-age=60");
+      const install = await dispatch(path, { headers: { "x-install-id": "install-1" } });
+      expect(install.headers.get("cache-control")).toBe("private, max-age=60");
+    },
+  );
+
+  it("shares releases.json, which counts nothing and is the same for everyone", async () => {
+    const response = await dispatch("/feeds/proj-x/releases.json");
+    expect(response.headers.get("cache-control")).toBe("public, max-age=60");
   });
 });

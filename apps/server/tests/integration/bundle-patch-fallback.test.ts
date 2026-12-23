@@ -135,9 +135,10 @@ describe("bundle route — patch failures fall back to the full bundle", () => {
     expect(analytics.points[0]?.blobs?.[7]).toBe("failed");
   });
 
+  // The 1 s read budget is pinned with TestClock in src/cloudflare/r2-live.test.ts.
+  // A read that is never abandoned fails here on the vitest timeout.
   it("serves the full bundle when the patch read hangs", async () => {
     const analytics = recordingDataset();
-    const startedAt = Date.now();
     const response = await fetchBundle({
       path,
       headers: patchHeaders,
@@ -155,7 +156,6 @@ describe("bundle route — patch failures fall back to the full bundle", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("im")).toBeNull();
     await expect(bytesOf(response)).resolves.toStrictEqual(FULL_BUNDLE_BYTES);
-    expect(Date.now() - startedAt).toBeLessThan(FALLBACK_BUDGET_MS);
     expect(analytics.points[0]?.blobs?.[3]).toBe("full");
     expect(analytics.points[0]?.blobs?.[7]).toBe("failed");
   });

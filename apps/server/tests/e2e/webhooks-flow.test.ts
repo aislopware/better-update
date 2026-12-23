@@ -1,6 +1,6 @@
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
-const { del, get, parseCookies, patch, post } = setupE2EWorker(".wrangler/state/e2e-webhooks");
+const { del, get, parseCookies, patch, post } = setupE2EWorker();
 
 // ── Webhooks API E2E ─────────────────────────────────────────────
 
@@ -109,6 +109,20 @@ describe("Webhooks API flow", () => {
     expect(body.projectId).toBe(projectId);
     expect(body.events).toStrictEqual(["update.published", "build.completed"]);
     projectScopedId = body.id;
+  });
+
+  it("refuses a project id that does not exist - 404", async () => {
+    const response = await post(
+      "/api/webhooks",
+      {
+        name: "No project",
+        url: "https://example.com/x",
+        events: ["update.published"],
+        projectId: "00000000-0000-0000-0000-000000000000",
+      },
+      { cookie: cookies },
+    );
+    expect(response.status).toBe(404);
   });
 
   it("lists webhooks - both appear, ordered created_at DESC", async () => {
@@ -315,6 +329,19 @@ describe("Webhooks API flow", () => {
     expect(response.status).toBe(200);
     const body = await response.json();
     expect(body.items).toHaveLength(0);
+
+    // org A's project exists, but not for org B: same answer as an unknown id
+    const foreignProject = await post(
+      "/api/webhooks",
+      {
+        name: "Foreign project",
+        url: "https://example.com/x",
+        events: ["update.published"],
+        projectId,
+      },
+      { cookie: cookies },
+    );
+    expect(foreignProject.status).toBe(404);
 
     // switch back to org A
     const backRes = await post(

@@ -1,6 +1,7 @@
-import { createHash } from "node:crypto";
+import { env } from "cloudflare:workers";
 
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
+import { testAsset } from "../helpers/test-asset";
 
 /**
  * Regression guard for the D1 100-bound-parameter ceiling on `/api/assets/upload`.
@@ -14,13 +15,12 @@ import { setupE2EWorker } from "../helpers/e2e-worker-pool";
  * Local D1 (miniflare) does not enforce the 100-param platform cap, so this also
  * functions as a correctness guard for the chunk/concat/dedup logic itself.
  */
-const { parseCookies, post } = setupE2EWorker(".wrangler/state/e2e-asset-bulk-register");
+const { parseCookies, post } = setupE2EWorker();
 
 // comfortably past the 100-param ceiling and >1 chunk
 const ASSET_COUNT = 250;
 
-const assetHash = (index: number): string =>
-  createHash("sha256").update(`bulk-asset-${index}`).digest("base64url");
+const bulkAsset = (index: number) => testAsset(`bulk-asset-${index}`);
 
 describe("Bulk asset registration (D1 param ceiling)", () => {
   let cookies: string;
@@ -64,11 +64,7 @@ describe("Bulk asset registration (D1 param ceiling)", () => {
   });
 
   it("registers a >100-asset batch in one request without hitting the D1 param ceiling", async () => {
-    const assets = Array.from({ length: ASSET_COUNT }, (_, index) => ({
-      hash: assetHash(index),
-      contentType: "application/javascript",
-      fileExt: "js",
-    }));
+    const assets = Array.from({ length: ASSET_COUNT }, (_, index) => bulkAsset(index));
 
     const response = await post("/api/assets/upload", { projectId, assets }, { cookie: cookies });
 
@@ -82,19 +78,19 @@ describe("Bulk asset registration (D1 param ceiling)", () => {
     );
   });
 
-  it("detects a stored-metadata conflict on a hash beyond the first chunk", async () => {
-    // Re-register all stored hashes, but flip the contentType of the LAST one —
-    // which lands in a later chunk. `assertStoredMetadataMatches` only catches it
-    // if `findByHashes` scanned every chunk, so a regression that returned only
-    // the first chunk's rows would silently 201 here instead of 400.
-    const assets = Array.from({ length: ASSET_COUNT }, (_, index) => ({
-      hash: assetHash(index),
-      contentType: index === ASSET_COUNT - 1 ? "image/png" : "application/javascript",
-      fileExt: index === ASSET_COUNT - 1 ? "png" : "js",
-    }));
+  it("returns the same slots for a retry, across chunks", async () => {
+    // `findByHashes` must scan every chunk: a row it misses would be inserted
+    // again, and its hash could never be reported as already uploaded.
+    const assets = Array.from({ length: ASSET_COUNT }, (_, index) => bulkAsset(index));
+    await env.DB.prepare(`UPDATE "assets" SET "byte_size" = 1 WHERE "hash" = ?`)
+      .bind(assets.at(-1)?.hash)
+      .run();
 
     const response = await post("/api/assets/upload", { projectId, assets }, { cookie: cookies });
 
-    expect(response.status).toBe(400);
+    expect(response.status).toBe(201);
+    const body = await response.json();
+    expect(body.uploaded).toHaveLength(ASSET_COUNT - 1);
+    expect(body.deduplicated).toStrictEqual([assets.at(-1)?.hash]);
   });
 });

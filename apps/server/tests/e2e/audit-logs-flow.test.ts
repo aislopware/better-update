@@ -1,7 +1,9 @@
 /* eslint-disable no-await-in-loop -- entries are created serially so the audit log's cursor order is deterministic. */
+import { env } from "cloudflare:workers";
+
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
-const { get, parseCookies, post } = setupE2EWorker(".wrangler/state/e2e-audit-logs");
+const { get, parseCookies, post } = setupE2EWorker();
 
 // ── Audit Logs API E2E ──────────────────────────────────────────
 
@@ -95,7 +97,7 @@ describe("Audit Logs API flow", () => {
   it("rejects an unknown resourceType with 400", async () => {
     // The url-param schema is the strict `AuditLogResourceType` union, so a value
     // outside it is a request-validation error, not a silent empty result.
-    const response = await get("/api/audit-logs?resourceType=credential", {
+    const response = await get("/api/audit-logs?resourceType=spaceship", {
       cookie: cookies,
     });
     expect(response.status).toBe(400);
@@ -140,6 +142,45 @@ describe("Audit Logs API flow", () => {
       const notNewerThanPreviousPage = item.createdAt <= lastFirstAt;
       expect(notNewerThanPreviousPage).toBe(true);
     }
+  });
+
+  it("lists the rows of retired sources and resource types", async () => {
+    const insert = env.DB.prepare(
+      `INSERT INTO "audit_logs" ("id", "organization_id", "actor_email", "action", "resource_type", "source", "created_at") VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    await env.DB.batch([
+      insert.bind(
+        "old-key",
+        organizationId,
+        "ci@example.com",
+        "apiKey.create",
+        "apiKey",
+        "session",
+        "2025-01-02T00:00:00.000Z",
+      ),
+      insert.bind(
+        "old-credential",
+        organizationId,
+        "ci@example.com",
+        "credential.upload",
+        "credential",
+        "api-key",
+        "2025-01-01T00:00:00.000Z",
+      ),
+    ]);
+
+    const response = await get("/api/audit-logs?to=2025-12-31T00:00:00.000Z", { cookie: cookies });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.items).toMatchObject([
+      { id: "old-key", resourceType: "apiKey", source: "session" },
+      { id: "old-credential", resourceType: "credential", source: "api-key" },
+    ]);
+
+    const filtered = await get("/api/audit-logs?resourceType=credential", { cookie: cookies });
+    expect(filtered.status).toBe(200);
+    const filteredBody = await filtered.json();
+    expect(filteredBody.items).toMatchObject([{ id: "old-credential" }]);
   });
 
   it("ignores invalid cursor and returns first page", async () => {

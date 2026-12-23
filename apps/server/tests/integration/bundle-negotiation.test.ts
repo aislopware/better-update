@@ -370,10 +370,6 @@ describe("embedded baseline — partial unique index + bundle resolution", () =>
     runUpdates(
       Effect.gen(function* () {
         const repo = yield* UpdateRepo;
-        // The publish coordinator retires the prior baseline first (see
-        // application/publish-coordination.ts); mirror that to respect the
-        // partial unique index.
-        yield* repo.retireEmbeddedBaseline({ branchId, platform: "ios", runtimeVersion });
         return yield* repo.insert({
           branchId,
           runtimeVersion,

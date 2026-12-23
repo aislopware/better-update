@@ -1,7 +1,12 @@
 import { env } from "cloudflare:workers";
 import { Effect } from "effect";
 
-import { buildBranchMapping } from "../../../src/domain/branch-mapping";
+import { d1Batch, kyselyDb } from "../../../src/cloudflare/db";
+import {
+  buildBranchMapping,
+  updateBranchMappingPercentage,
+} from "../../../src/domain/branch-mapping";
+import { bumpChannelsReachingBranch } from "../../../src/repositories/channel-cache-version";
 import { ChannelRepo, ChannelRepoLive } from "../../../src/repositories/channels";
 import { runWithLayerAndEnv } from "../../helpers/runtime";
 
@@ -52,7 +57,7 @@ const insertChannel = async (params: {
     )
     .run();
 
-describe("ChannelRepo -- findByProject query search (LIKE)", () => {
+describe("ChannelRepo -- findByProject query search", () => {
   const seedSearchChannels = async () => {
     const suffix = crypto.randomUUID();
     const organizationId = `org-search-${suffix}`;
@@ -170,10 +175,13 @@ describe("ChannelRepo -- cache version integration", () => {
 
     await run(
       Effect.gen(function* () {
-        const repo = yield* ChannelRepo;
-        yield* repo.bumpCacheVersionByBranch({ branchId: rolloutBranchId });
+        const db = yield* kyselyDb;
+        yield* d1Batch([bumpChannelsReachingBranch(db, rolloutBranchId)]);
       }),
     );
+    await expect(
+      run(ChannelRepo.use((repo) => repo.listNamesReachingBranch({ branchId: rolloutBranchId }))),
+    ).resolves.toStrictEqual(["direct", "rollout"]);
 
     const rows = await env.DB.prepare(
       `SELECT "name", "cache_version" FROM "channels" WHERE "project_id" = ? ORDER BY "name" ASC`,
@@ -186,5 +194,91 @@ describe("ChannelRepo -- cache version integration", () => {
       { name: "rollout", cache_version: 8 },
       { name: "rollout-similar", cache_version: 11 },
     ]);
+  });
+});
+
+describe("ChannelRepo -- setRouting", () => {
+  const seed = async () => {
+    const suffix = crypto.randomUUID();
+    const projectId = `proj-routing-${suffix}`;
+    const channelId = `channel-routing-${suffix}`;
+    const [main, next] = [`main-${suffix}`, `next-${suffix}`];
+    await insertOrg(`org-routing-${suffix}`);
+    await insertProject(projectId, `org-routing-${suffix}`);
+    await insertBranch(main, projectId, "main");
+    await insertBranch(next, projectId, "next");
+    await insertChannel({ id: channelId, projectId, name: "production", branchId: main });
+    const mapping = buildBranchMapping({
+      newBranchId: next,
+      oldBranchId: main,
+      percentage: 10,
+      salt: suffix,
+    });
+    return { channelId, main, next, mapping };
+  };
+
+  const setRouting = async (params: Parameters<ChannelRepo["Service"]["setRouting"]>[0]) =>
+    run(ChannelRepo.use((repo) => repo.setRouting(params)).pipe(Effect.result));
+
+  const stored = async (id: string) =>
+    env.DB.prepare(
+      `SELECT "branch_id", "branch_mapping_json", "cache_version" FROM "channels" WHERE "id" = ?`,
+    )
+      .bind(id)
+      .first();
+
+  it("does not let a late percentage change bring back a reverted rollout", async () => {
+    const { channelId, main, next, mapping } = await seed();
+    const idle = { id: channelId, branchId: main, branchMappingJson: null };
+    const active = { ...idle, branchMappingJson: mapping };
+    await setRouting({
+      current: idle,
+      branchId: main,
+      branchMappingJson: mapping,
+      newBranchId: next,
+    });
+    await setRouting({ current: active, branchId: main, branchMappingJson: null });
+
+    const late = await setRouting({
+      current: active,
+      branchId: main,
+      branchMappingJson: updateBranchMappingPercentage(mapping, 50),
+    });
+
+    expect(late).toMatchObject({ _tag: "Failure", failure: { _tag: "Conflict" } });
+    await expect(stored(channelId)).resolves.toStrictEqual({
+      branch_id: main,
+      branch_mapping_json: null,
+      cache_version: 2,
+    });
+  });
+
+  it("starts one rollout when two are requested at once", async () => {
+    const { channelId, main, next, mapping } = await seed();
+    const start = {
+      current: { id: channelId, branchId: main, branchMappingJson: null },
+      branchId: main,
+      branchMappingJson: mapping,
+      newBranchId: next,
+    };
+    await expect(setRouting(start)).resolves.toMatchObject({ _tag: "Success" });
+    await expect(setRouting(start)).resolves.toMatchObject({
+      _tag: "Failure",
+      failure: { _tag: "Conflict" },
+    });
+  });
+
+  it("refuses a branch that was deleted in the meantime", async () => {
+    const { channelId, main, next, mapping } = await seed();
+    await env.DB.prepare(`DELETE FROM "branches" WHERE "id" = ?`).bind(next).run();
+
+    const result = await setRouting({
+      current: { id: channelId, branchId: main, branchMappingJson: null },
+      branchId: main,
+      branchMappingJson: mapping,
+      newBranchId: next,
+    });
+
+    expect(result).toMatchObject({ _tag: "Failure", failure: { _tag: "Conflict" } });
   });
 });

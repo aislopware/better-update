@@ -1,7 +1,7 @@
 import { credentialEnvelope } from "../helpers/credential-envelope";
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
-const { del, get, parseCookies, post } = setupE2EWorker(".wrangler/state/e2e-credentials-apple");
+const { del, get, parseCookies, post } = setupE2EWorker();
 
 const TEAM_A = "ABCDE12345";
 

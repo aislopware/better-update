@@ -12,7 +12,7 @@ import type { Platform, UpdateAssetRefModel } from "../../../src/models";
 // unit test used to assert: findByProject (project-scope subquery filter + the
 // total_asset_size SUM correlated subselect + platform filter + pagination),
 // findByGroupId, listByProjectAndFingerprint, updateRollout + hasActiveRollout,
-// and deleteGroup (atomic d1Batch + returned-row count). The insert path itself
+// and deleteUpdateRows (atomic d1Batch + returned-row count). The insert path itself
 // is covered by update-git-metadata.test.ts / update-id-pinning.test.ts; here we
 // drive insert only to seed.
 
@@ -196,6 +196,24 @@ describe("UpdateRepo — Kysely read/aggregate/delete paths (real D1)", () => {
     expect(ios.items[0]?.platform).toBe("ios");
   });
 
+  it("findByProject filters by fingerprint, with a total to match", async () => {
+    const byFingerprint = await run(
+      UpdateRepo.use((repo) =>
+        repo.findByProject({
+          projectId,
+          fingerprintHash: fingerprint,
+          sort: "createdAt",
+          order: "desc",
+          limit: 50,
+          offset: 0,
+        }),
+      ),
+    );
+
+    expect(byFingerprint.total).toBe(1);
+    expect(byFingerprint.items.map((item) => item.message)).toStrictEqual(["ios-a"]);
+  });
+
   it("findByProject searches message and git commit case-insensitively, totals respecting it", async () => {
     await seedUpdate({
       branchId,
@@ -256,12 +274,150 @@ describe("UpdateRepo — Kysely read/aggregate/delete paths (real D1)", () => {
     const items = await run(
       Effect.gen(function* () {
         const repo = yield* UpdateRepo;
-        return yield* repo.listByProjectAndFingerprint({ projectId, fingerprintHash: fingerprint });
+        return yield* repo.listByProjectAndFingerprint({
+          projectId,
+          fingerprintHash: fingerprint,
+          limit: 100,
+        });
       }),
     );
 
     expect(items).toHaveLength(1);
     expect(items[0]?.message).toBe("ios-a");
+  });
+
+  it("listByProjectAndFingerprint returns the newest updates up to its limit", async () => {
+    const shared = {
+      branchId: otherBranchId,
+      platform: "ios",
+      runtimeVersion: "1.0.0",
+      fingerprintHash: `fp-limit-${suffix}`,
+      assets: [{ key: "bundle", hash: launchHash, isLaunch: true }],
+    } as const;
+    const older = await seedUpdate({ ...shared, groupId: `grp-older-${suffix}`, message: "older" });
+    await seedUpdate({ ...shared, groupId: `grp-newer-${suffix}`, message: "newer" });
+    await env.DB.prepare(
+      `UPDATE "updates" SET "created_at" = '2024-01-01T00:00:00.000Z' WHERE "id" = ?`,
+    )
+      .bind(older.id)
+      .run();
+
+    const items = await run(
+      UpdateRepo.use((repo) =>
+        repo.listByProjectAndFingerprint({
+          projectId: otherProjectId,
+          fingerprintHash: shared.fingerprintHash,
+          limit: 1,
+        }),
+      ),
+    );
+
+    expect(items.map((item) => item.message)).toStrictEqual(["newer"]);
+  });
+
+  describe("on a branch that a channel serves", () => {
+    const channelId = `channel-upd-${suffix}`;
+    const update = {
+      branchId,
+      groupId: `grp-bump-${suffix}`,
+      platform: "ios",
+      runtimeVersion: "8.8.8",
+      message: "bump",
+      assets: [{ key: "bundle", hash: launchHash, isLaunch: true }],
+    } as const;
+
+    beforeAll(async () => {
+      await env.DB.prepare(
+        `INSERT INTO "channels" ("id", "project_id", "name", "branch_id", "created_at") VALUES (?, ?, 'main', ?, '2024-01-01T00:00:00.000Z')`,
+      )
+        .bind(channelId, projectId, branchId)
+        .run();
+    });
+
+    const version = async () => {
+      const stored = await env.DB.prepare(`SELECT "cache_version" FROM "channels" WHERE "id" = ?`)
+        .bind(channelId)
+        .first<number>("cache_version");
+      return stored ?? 0;
+    };
+
+    const countRows = async (groupId: string) =>
+      env.DB.prepare(
+        `SELECT COUNT(DISTINCT "updates"."id") AS "updates", COUNT("update_assets"."update_id") AS "assets" FROM "updates" LEFT JOIN "update_assets" ON "update_assets"."update_id" = "updates"."id" WHERE "updates"."group_id" = ?`,
+      )
+        .bind(groupId)
+        .first();
+
+    const withFailingBump = async (check: () => Promise<void>) => {
+      await env.DB.prepare(
+        `CREATE TRIGGER "bump_fails" BEFORE UPDATE OF "cache_version" ON "channels" BEGIN SELECT RAISE(ABORT, 'bump unavailable'); END`,
+      ).run();
+      try {
+        await check();
+      } finally {
+        await env.DB.prepare(`DROP TRIGGER "bump_fails"`).run();
+      }
+    };
+
+    it("insert rotates the cached manifests", async () => {
+      const before = await version();
+      await seedUpdate(update);
+      await expect(version()).resolves.toBe(before + 1);
+    });
+
+    it("insertBatch rotates them once for all its updates", async () => {
+      const before = await version();
+      const inserted = await run(
+        UpdateRepo.use((repo) =>
+          repo.insertBatch({
+            branchId,
+            groupId: `grp-bump-batch-${suffix}`,
+            updates: (["ios", "android"] as const).map((platform) => ({
+              id: undefined,
+              createdAt: "2026-01-01T00:00:00.000Z",
+              runtimeVersion: "8.8.8",
+              platform,
+              message: "republished",
+              metadataJson: "{}",
+              extraJson: null,
+              rolloutPercentage: 100,
+              isRollback: false,
+              signature: null,
+              certificateChain: null,
+              manifestBody: null,
+              directiveBody: null,
+              fingerprintHash: null,
+              assets: update.assets,
+            })),
+          }),
+        ),
+      );
+      expect(inserted).toHaveLength(2);
+      await expect(version()).resolves.toBe(before + 1);
+    });
+
+    it("insert stores nothing when they cannot be rotated", async () => {
+      const groupId = `grp-bump-insert-fails-${suffix}`;
+      await withFailingBump(async () => {
+        await expect(seedUpdate({ ...update, groupId })).rejects.toThrow("bump unavailable");
+      });
+      await expect(countRows(groupId)).resolves.toStrictEqual({ updates: 0, assets: 0 });
+    });
+
+    it("deleteUpdateRows keeps the rows when they cannot be rotated", async () => {
+      const groupId = `grp-bump-delete-fails-${suffix}`;
+      const { id } = await seedUpdate({ ...update, groupId });
+      await withFailingBump(async () => {
+        await expect(
+          run(
+            UpdateRepo.use((repo) =>
+              repo.deleteUpdateRows({ updateIds: [id], servedBranchIds: [branchId] }),
+            ),
+          ),
+        ).rejects.toThrow("bump unavailable");
+      });
+      await expect(countRows(groupId)).resolves.toStrictEqual({ updates: 1, assets: 1 });
+    });
   });
 
   it("updateRollout flips hasActiveRollout for a partial percentage", async () => {
@@ -290,46 +446,58 @@ describe("UpdateRepo — Kysely read/aggregate/delete paths (real D1)", () => {
     const after = await run(
       Effect.gen(function* () {
         const repo = yield* UpdateRepo;
-        yield* repo.updateRollout({ id: inserted.id, percentage: 40 });
+        yield* repo.updateRollout({ id: inserted.id, branchId, percentage: 40 });
         return yield* repo.hasActiveRollout(tuple);
       }),
     );
     expect(after).toBe(true);
   });
 
-  it("deleteGroup removes the group's updates and returns the deleted count", async () => {
+  it("deleteUpdateRows removes the updates with their asset links, and nothing else", async () => {
     const delGroup = `grp-del-${suffix}`;
-    await seedUpdate({
-      branchId,
-      groupId: delGroup,
-      platform: "ios",
-      runtimeVersion: "2.0.0",
-      message: "del-a",
-      assets: [{ key: "bundle", hash: launchHash, isLaunch: true }],
-    });
-    await seedUpdate({
-      branchId,
-      groupId: delGroup,
-      platform: "android",
-      runtimeVersion: "2.0.0",
-      message: "del-b",
-      assets: [{ key: "bundle", hash: androidHash, isLaunch: true }],
-    });
-
-    const result = await run(
-      Effect.gen(function* () {
-        const repo = yield* UpdateRepo;
-        return yield* repo.deleteGroup({ groupId: delGroup });
+    const [first, second, kept] = await Promise.all([
+      seedUpdate({
+        branchId,
+        groupId: delGroup,
+        platform: "ios",
+        runtimeVersion: "2.0.0",
+        message: "del-a",
+        assets: [{ key: "bundle", hash: launchHash, isLaunch: true }],
       }),
-    );
-    expect(result.deleted).toBe(2);
-
-    const remaining = await run(
-      Effect.gen(function* () {
-        const repo = yield* UpdateRepo;
-        return yield* repo.findByGroupId({ groupId: delGroup });
+      seedUpdate({
+        branchId,
+        groupId: delGroup,
+        platform: "android",
+        runtimeVersion: "2.0.0",
+        message: "del-b",
+        assets: [{ key: "bundle", hash: androidHash, isLaunch: true }],
       }),
+      seedUpdate({
+        branchId,
+        groupId: `grp-kept-${suffix}`,
+        platform: "ios",
+        runtimeVersion: "2.0.0",
+        message: "kept",
+        assets: [{ key: "bundle", hash: launchHash, isLaunch: true }],
+      }),
+    ]);
+
+    const [result, remaining, ...assets] = await run(
+      UpdateRepo.use((repo) =>
+        Effect.gen(function* () {
+          return [
+            yield* repo.deleteUpdateRows({ updateIds: [first.id, second.id] }),
+            yield* repo.findByGroupId({ groupId: delGroup }),
+            yield* repo.findAssetsByUpdateId({ updateId: first.id }),
+            yield* repo.findAssetsByUpdateId({ updateId: second.id }),
+            yield* repo.findAssetsByUpdateId({ updateId: kept.id }),
+          ] as const;
+        }),
+      ),
     );
-    expect(remaining).toHaveLength(0);
+
+    expect(result.updatesDeleted).toBe(2);
+    expect(remaining).toStrictEqual([]);
+    expect(assets.map((links) => links.length)).toStrictEqual([0, 0, 1]);
   });
 });

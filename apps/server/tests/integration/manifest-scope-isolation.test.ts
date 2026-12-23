@@ -10,8 +10,7 @@ import { incomingRequest } from "../helpers/incoming-request";
 //
 // Two projects A and B share an identical channel / platform / runtimeVersion /
 // branch but carry DIFFERENT projects.scope_key origins. Because scopeKey is now
-// a cache-key dimension, A must never read B's cached manifest nor B's scoped
-// server-defined-headers state, and vice versa.
+// a cache-key dimension, A must never read B's cached manifest, and vice versa.
 
 const BASE = "http://localhost";
 
@@ -92,14 +91,7 @@ const seedTenant = async (params: SeedParams) => {
     .run();
 };
 
-const sdhRow = async (projectId: string, scopeKey: string) =>
-  env.DB.prepare(
-    `SELECT "server_defined_headers_json" FROM "project_protocol_metadata" WHERE "project_id" = ? AND "scope_key" = ?`,
-  )
-    .bind(projectId, scopeKey)
-    .first<{ server_defined_headers_json: string | null }>();
-
-describe("manifest serving — scopeKey cache + metadata isolation", () => {
+describe("manifest serving — scopeKey cache isolation", () => {
   const suffix = crypto.randomUUID().slice(0, 8);
   const projectA = `scope-a-${suffix}`;
   const projectB = `scope-b-${suffix}`;
@@ -123,8 +115,8 @@ describe("manifest serving — scopeKey cache + metadata isolation", () => {
     });
   });
 
-  it("never serves project A's cached manifest or sdh state to project B (and vice versa)", async () => {
-    // 1. Serve A — populates A's cache bucket + stores A's server-defined-headers.
+  it("never serves project A's cached manifest to project B (and vice versa)", async () => {
+    // 1. Serve A — populates A's cache bucket.
     const firstA = await fetchManifest(projectA, { "expo-extra-params": 'foo="a"' });
     expect(firstA.status).toBe(200);
     await expect(manifestIdOf(firstA)).resolves.toBe(updateA);
@@ -138,19 +130,19 @@ describe("manifest serving — scopeKey cache + metadata isolation", () => {
     // 3. Re-serve A — must HIT its OWN bucket (id still A's).
     const secondA = await fetchManifest(projectA, { "expo-extra-params": 'foo="a"' });
     await expect(manifestIdOf(secondA)).resolves.toBe(updateA);
+  });
 
-    // 4. Stored server-defined-headers are isolated per (project, scopeKey).
-    const storedA = await sdhRow(projectA, scopeKeyA);
-    const storedB = await sdhRow(projectB, scopeKeyB);
-    expect(storedA?.server_defined_headers_json).toBe(
-      JSON.stringify({ "expo-extra-params": 'foo="a"' }),
-    );
-    expect(storedB?.server_defined_headers_json).toBe(
-      JSON.stringify({ "expo-extra-params": 'foo="b"' }),
-    );
-    // A never has B's scopeKey row and vice versa.
-    await expect(sdhRow(projectA, scopeKeyB)).resolves.toBeNull();
-    await expect(sdhRow(projectB, scopeKeyA)).resolves.toBeNull();
+  // Every device sends its extra params on every poll. Storing them would be
+  // one write to the D1 primary per poll; Analytics Engine records them.
+  it("does not write a device's extra params to D1", async () => {
+    const response = await fetchManifest(projectA, { "expo-extra-params": 'foo="a"' });
+    expect(response.status).toBe(200);
+    const row = await env.DB.prepare(
+      `SELECT COUNT(*) AS "count" FROM "project_protocol_metadata" WHERE "project_id" = ?`,
+    )
+      .bind(projectA)
+      .first<{ count: number }>();
+    expect(row?.count).toBe(0);
   });
 
   it("does not emit a spec-malformed expo-server-defined-headers reflection", async () => {

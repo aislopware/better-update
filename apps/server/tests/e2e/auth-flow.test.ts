@@ -1,6 +1,6 @@
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
-const { get, post } = setupE2EWorker(".wrangler/state/e2e");
+const { get, parseCookies, post } = setupE2EWorker();
 
 describe("Health & docs", () => {
   it("GET /api/auth/ok returns 200", async () => {
@@ -41,7 +41,11 @@ describe("Auth flow (full happy path)", () => {
     expect(response.status).toBe(200);
     const body = await response.json();
     expect(body.user?.email).toBe("test@example.com");
-    expect(body.token ?? response.headers.getSetCookie().join("; ")).toBeDefined();
+
+    // The cookie is what signs the browser in; the token in the body is not used.
+    const session = await get("/api/auth/get-session", { cookie: parseCookies(response) });
+    expect(session.status).toBe(200);
+    await expect(session.json()).resolves.toMatchObject({ user: { email: "test@example.com" } });
   });
 
   it("rejects invalid credentials", async () => {
@@ -49,6 +53,7 @@ describe("Auth flow (full happy path)", () => {
       email: "test@example.com",
       password: "wrongpassword",
     });
-    expect(response.status).not.toBe(200);
+    expect(response.status).toBe(401);
+    expect(parseCookies(response)).not.toContain("session_token=");
   });
 });

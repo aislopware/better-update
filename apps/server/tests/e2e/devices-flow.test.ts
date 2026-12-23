@@ -1,8 +1,7 @@
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
+import { SIGNED_CALLBACK_UDID, signedDeviceCallback } from "../helpers/signed-device-callback";
 
-const { del, get, parseCookies, patch, post, postRaw } = setupE2EWorker(
-  ".wrangler/state/e2e-devices",
-);
+const { del, get, parseCookies, patch, post, postRaw } = setupE2EWorker();
 
 const UDID_A = "00008030-001c45663c90802e";
 const UDID_B = "abcdef0123456789abcdef0123456789abcdef01";
@@ -120,6 +119,11 @@ describe("Devices API flow", () => {
     const body = await response.json();
     expect(body.enabled).toBe(false);
     expect(body.name).toBe("Renamed iPhone");
+
+    const disabled = await get("/api/devices?enabled=false", { cookie: cookies });
+    await expect(disabled.json()).resolves.toMatchObject({ total: 1, items: [{ id: deviceId }] });
+    const enabled = await get("/api/devices?enabled=true", { cookie: cookies });
+    await expect(enabled.json()).resolves.toMatchObject({ total: 0, items: [] });
   });
 
   it("registers a second device and filters by class", async () => {
@@ -303,14 +307,44 @@ describe("Devices API flow", () => {
       expect(active.items.find((item: { id: string }) => item.id === inviteId)).toBeUndefined();
     });
 
-    it("rejects callback on already-consumed invite (410)", async () => {
-      const callbackBody = `<?xml version="1.0" encoding="UTF-8"?>
+    it("accepts a repeated callback, but refuses the used invite to another device", async () => {
+      const postFrom = async (udid: string) =>
+        postRaw(
+          `/register-device/${inviteId}/callback`,
+          `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-<key>UDID</key><string>${callbackUdid}</string>
-</dict></plist>`;
+<key>UDID</key><string>${udid}</string>
+</dict></plist>`,
+        );
 
-      const res = await postRaw(`/register-device/${inviteId}/callback`, callbackBody);
-      expect(res.status).toBe(410);
+      const repeated = await postFrom(callbackUdid);
+      expect(repeated.status).toBe(200);
+      const other = await postFrom("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+      expect(other.status).toBe(410);
+
+      const listRes = await get("/api/devices?query=aaaaaaaaaa", { cookie: cookies });
+      await expect(listRes.json()).resolves.toMatchObject({ total: 0 });
+    });
+
+    it("registers a device from the CMS-signed body a real device posts", async () => {
+      const createRes = await post(
+        "/api/devices/registration-requests",
+        { deviceClassHint: "IPHONE" },
+        { cookie: cookies },
+      );
+      const { id } = await createRes.json();
+
+      const res = await postRaw(`/register-device/${id}/callback`, signedDeviceCallback(), {
+        "content-type": "application/pkcs7-signature",
+      });
+      expect(res.status).toBe(200);
+
+      const listRes = await get(`/api/devices?query=${SIGNED_CALLBACK_UDID}`, { cookie: cookies });
+      const { items } = await listRes.json();
+      // The model decides the class, not the hint the invite was made with.
+      expect(items).toMatchObject([
+        { name: "iPad của Khách", model: "iPad13,4", deviceClass: "IPAD" },
+      ]);
     });
 
     it("returns 404 for unknown invite id", async () => {

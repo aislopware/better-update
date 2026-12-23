@@ -3,9 +3,7 @@ import { toBase64 } from "@better-update/encoding";
 import { credentialEnvelope } from "../helpers/credential-envelope";
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
-const { del, get, parseCookies, post, put } = setupE2EWorker(
-  ".wrangler/state/e2e-ios-bundle-config",
-);
+const { del, get, parseCookies, post, put } = setupE2EWorker();
 
 const TEAM = "ABCDE12345";
 const BUNDLE = "com.example.app";
@@ -131,6 +129,16 @@ describe("iOS Bundle Configuration flow", () => {
     const { items } = await res.json<{ items: { id: string }[] }>();
     expect(items).toHaveLength(1);
     expect(items[0]?.id).toBe(profileId);
+  });
+
+  it.each([
+    "bundleIdentifier=com.example.other",
+    "distributionType=AD_HOC",
+    "appleTeamId=00000000-0000-4000-8000-000000000000",
+  ])("lists no provisioning profile for %s", async (filter) => {
+    const res = await get(`/api/apple/provisioning-profiles?${filter}`, { cookie: cookies });
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({ items: [] });
   });
 
   it("rejects a malformed mobileprovision", async () => {

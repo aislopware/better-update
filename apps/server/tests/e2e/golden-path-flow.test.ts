@@ -1,10 +1,7 @@
-import { createHash } from "node:crypto";
-
 import { seedAssetObject, setupE2EWorker } from "../helpers/e2e-worker-pool";
+import { testAsset } from "../helpers/test-asset";
 
-const { del, get, parseCookies, post, postNoBody } = setupE2EWorker(
-  ".wrangler/state/e2e-golden-path",
-);
+const { del, get, parseCookies, post, postNoBody } = setupE2EWorker();
 
 const manifestGet = async (projectId: string, headers: Record<string, string>) =>
   get(`/manifest/${projectId}`, headers);
@@ -53,15 +50,15 @@ const seedAndFinalizeAsset = async (params: {
   readonly projectId: string;
   readonly cookies: string;
   readonly content: string;
-}): Promise<{ hash: string }> => {
-  const hash = createHash("sha256").update(params.content).digest("base64url");
-  const contentType = "application/javascript";
+}): Promise<{ hash: string; contentChecksum: string }> => {
+  const asset = testAsset(params.content);
+  const { hash, contentType, contentChecksum } = asset;
 
   const registerResponse = await post(
     "/api/assets/upload",
     {
       projectId: params.projectId,
-      assets: [{ hash, contentType, fileExt: "js" }],
+      assets: [asset],
     },
     { cookie: params.cookies },
   );
@@ -77,7 +74,7 @@ const seedAndFinalizeAsset = async (params: {
   });
   expect(finalizeResponse.status).toBe(200);
 
-  return { hash };
+  return { hash, contentChecksum };
 };
 
 // ── Golden path: complete OTA lifecycle ─────────────────────────
@@ -91,8 +88,10 @@ describe("Golden path cross-flow", () => {
   let rollbackBranchId: string;
 
   let v1AssetHash: string;
+  let v1AssetChecksum: string;
   let v2AssetHash: string;
   let v3AssetHash: string;
+  let v3AssetChecksum: string;
 
   let developmentV1UpdateId: string;
   let promotedV1UpdateId: string;
@@ -194,12 +193,13 @@ describe("Golden path cross-flow", () => {
   // ── Section 3: Staging publish (v1) ────────────────────────────
 
   it("uploads v1 asset end-to-end", async () => {
-    const { hash } = await seedAndFinalizeAsset({
+    const { hash, contentChecksum } = await seedAndFinalizeAsset({
       projectId,
       cookies,
       content: "console.log('golden v1 bundle');",
     });
     v1AssetHash = hash;
+    v1AssetChecksum = contentChecksum;
   });
 
   it("publishes v1 (ios) to development branch", async () => {
@@ -253,7 +253,7 @@ describe("Golden path cross-flow", () => {
     expect(manifestPart).toBeDefined();
     const manifest = JSON.parse(manifestPart!.body);
     expect(manifest.id).toBe(developmentV1UpdateId);
-    expect(manifest.launchAsset.hash).toBe(v1AssetHash);
+    expect(manifest.launchAsset.hash).toBe(v1AssetChecksum);
   });
 
   // ── Section 4: Promote development → production ───────────────────
@@ -297,7 +297,7 @@ describe("Golden path cross-flow", () => {
     expect(manifestPart).toBeDefined();
     const manifest = JSON.parse(manifestPart!.body);
     expect(manifest.id).toBe(promotedV1UpdateId);
-    expect(manifest.launchAsset.hash).toBe(v1AssetHash);
+    expect(manifest.launchAsset.hash).toBe(v1AssetChecksum);
   });
 
   // ── Section 5: Rollout lifecycle on production ────────────────
@@ -363,12 +363,13 @@ describe("Golden path cross-flow", () => {
   });
 
   it("uploads v3 asset end-to-end", async () => {
-    const { hash } = await seedAndFinalizeAsset({
+    const { hash, contentChecksum } = await seedAndFinalizeAsset({
       projectId,
       cookies,
       content: "console.log('golden v3 bundle');",
     });
     v3AssetHash = hash;
+    v3AssetChecksum = contentChecksum;
   });
 
   it("publishes v3 (ios) to production after the rollout completes", async () => {
@@ -401,7 +402,7 @@ describe("Golden path cross-flow", () => {
     );
     expect(manifestPart).toBeDefined();
     const manifest = JSON.parse(manifestPart!.body);
-    expect(manifest.launchAsset.hash).toBe(v3AssetHash);
+    expect(manifest.launchAsset.hash).toBe(v3AssetChecksum);
   });
 
   // ── Section 6: Rollback directive flow ────────────────────────

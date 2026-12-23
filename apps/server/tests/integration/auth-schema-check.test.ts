@@ -7,8 +7,7 @@ import { incomingRequest } from "../helpers/incoming-request";
 // better-auth validates the database schema at runtime unless told not to: each
 // auth instance introspects every table (`sqlite_master`, then
 // `pragma_table_info` and `PRAGMA index_list` per table), and auth requests
-// wait for it. The server builds an auth instance per request, so that ran on
-// every authenticated call. D1 migrations own the schema, so it is turned off.
+// wait for it. D1 migrations own the schema, so it is turned off.
 
 /** `env.DB` that records the SQL of every statement it prepares. */
 const recordingD1 = (db: D1Database, sql: string[]): D1Database =>
@@ -58,9 +57,14 @@ describe("authenticated requests skip schema introspection", () => {
       { ...json, body: JSON.stringify(credentials) },
       env,
     );
-    const token = response.headers.get("set-auth-token");
-    expect(token).not.toBeNull();
-    const headers = { authorization: `Bearer ${token}` };
+    const headers = {
+      origin: "http://localhost",
+      cookie: response.headers
+        .getSetCookie()
+        .filter((cookie) => cookie.startsWith("__Secure-better-auth.session_token="))
+        .map((cookie) => cookie.split(";")[0])
+        .join("; "),
+    };
     // The management API needs an active organization; creating one sets it.
     const org = await send(
       "/api/auth/organization/create",

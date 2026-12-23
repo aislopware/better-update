@@ -1,23 +1,26 @@
 /* eslint-disable no-await-in-loop -- fixture rows are seeded serially: foreign keys (branch → channel → update → asset link) and the keep-set ordering the assertions rely on both depend on insert order. */
-import { patchR2Key } from "@better-update/expo-protocol";
+import { DEFAULT_PATCH_BASE_WINDOW, patchR2Key } from "@better-update/expo-protocol";
 import { env } from "cloudflare:workers";
 import { Effect, Layer } from "effect";
 
-import { reapPatches, reapUpdates } from "../../src/application/ota-reaper";
-import { computeCutoff } from "../../src/domain/gc-utils";
+import { reapProjects } from "../../src/application/ota-reaper";
+import { sweepUnlinkedAssets } from "../../src/application/update-storage";
+import { computeCutoff, GC_BATCH_SIZE } from "../../src/domain/gc-utils";
 import { BuildStorageRepoLive } from "../../src/repositories/build-storage";
 import { BundleRepoLive } from "../../src/repositories/bundle";
 import { ChannelRepoLive } from "../../src/repositories/channels";
 import { DebugArtifactRepoLive } from "../../src/repositories/debug-artifacts";
 import { ProjectRepoLive } from "../../src/repositories/projects";
-import { UpdateRepoLive } from "../../src/repositories/updates";
+import { UpdateRepo, UpdateRepoLive } from "../../src/repositories/updates";
 import { runWithLayerAndEnv } from "../helpers/runtime";
+
+import type { UpdateRepository } from "../../src/repositories/updates";
 
 // Integration tests for the OTA retention reaper against the real local D1 + R2
 // bindings (@cloudflare/vitest-plugin — no wrangler, no startWorker).
 //
-// Drives the application/ota-reaper programs directly with explicit cutoffs (the
-// handler only wraps these with env-var parsing + ServerInfrastructureLayer). It
+// Drives the application/ota-reaper program directly with explicit cutoffs (the
+// handler only wraps it with env-var parsing + ServerInfrastructureLayer). It
 // verifies the HARD safety invariant end to end: reap an old, unreferenced
 // update group + its now-unshared asset + an orphaned patch blob, while keeping
 // every channel-current / embedded / in-flight-rollout update, every shared
@@ -32,12 +35,71 @@ const ReaperLayer = Layer.mergeAll(
   BuildStorageRepoLive,
 );
 
-const run = async <Ret, Err>(effect: Effect.Effect<Ret, Err, Layer.Success<typeof ReaperLayer>>) =>
-  runWithLayerAndEnv(effect.pipe(Effect.provide(ReaperLayer)), Layer.empty, env);
+const run = async <Ret, Err>(
+  effect: Effect.Effect<Ret, Err, Layer.Success<typeof ReaperLayer>>,
+  testEnv: Env = env,
+) => runWithLayerAndEnv(effect.pipe(Effect.provide(ReaperLayer)), Layer.empty, testEnv);
+
+// The real update repo with some of its methods replaced.
+const overrideUpdateRepo = (
+  override: (repo: UpdateRepository) => Partial<UpdateRepository>,
+): Layer.Layer<UpdateRepo> =>
+  Layer.effect(
+    UpdateRepo,
+    UpdateRepo.pipe(Effect.map((repo) => ({ ...repo, ...override(repo) }))),
+  ).pipe(Layer.provide(UpdateRepoLive));
+
+// `env` whose D1 session counts its round trips: one per statement, one per batch.
+const countingEnv = () => {
+  const queries = { total: 0 };
+  const DB = new Proxy(env.DB, {
+    get: (database, databaseKey) =>
+      databaseKey === "withSession"
+        ? (constraint?: D1SessionBookmark) => {
+            const session = database.withSession(constraint);
+            // A batch prepares its statements too, so take those back off.
+            return {
+              prepare: (sql: string) => {
+                queries.total += 1;
+                return session.prepare(sql);
+              },
+              batch: async (statements: D1PreparedStatement[]) => {
+                queries.total += 1 - statements.length;
+                return session.batch(statements);
+              },
+              getBookmark: () => session.getBookmark(),
+            };
+          }
+        : Reflect.get(database, databaseKey),
+  });
+  return { queries, testEnv: { ...env, DB } };
+};
+
+const survivingIds = async (branchId: string) => {
+  const { results } = await env.DB.prepare(`SELECT "id" FROM "updates" WHERE "branch_id" = ?`)
+    .bind(branchId)
+    .all<{ id: string }>();
+  return new Set(results.map((row) => row.id));
+};
+
+// One of the two reaps alone: nothing is older than the other one's cutoff.
+const reapUpdates = (params: { readonly cutoff: string }) =>
+  reapProjects({ ...params, patchCutoff: NOTHING_CUTOFF });
+const reapPatches = (params: { readonly patchCutoff: string }) =>
+  reapProjects({ ...params, cutoff: NOTHING_CUTOFF });
+
+// The daily run up to the patch sweep: assets are collected after the updates.
+const reapUpdatesAndAssets = () =>
+  reapUpdates({ cutoff: UPDATE_CUTOFF }).pipe(
+    Effect.flatMap((updates) =>
+      sweepUnlinkedAssets.pipe(Effect.map((assetsDeleted) => ({ ...updates, assetsDeleted }))),
+    ),
+  );
 
 // Far past / future so the retention windows are unambiguous.
 const OLD = "2020-01-01T00:00:00.000Z";
 const RECENT = "2099-01-01T00:00:00.000Z";
+const NOTHING_CUTOFF = "1970-01-01T00:00:00.000Z";
 const UPDATE_CUTOFF = computeCutoff(90);
 const PATCH_CUTOFF = computeCutoff(30);
 // Mirrors IN_CHUNK in repositories/update-reaper-sql.ts: a reap of MORE than
@@ -62,9 +124,10 @@ const insertUpdate = async (params: {
   readonly rolloutPercentage?: number;
   // "retired": a baseline a newer binary's baseline replaced (is_embedded = 2).
   readonly isEmbedded?: boolean | "retired";
+  readonly isRollback?: boolean;
 }) =>
   env.DB.prepare(
-    `INSERT INTO "updates" ("id", "branch_id", "runtime_version", "platform", "message", "metadata_json", "group_id", "rollout_percentage", "is_rollback", "is_embedded", "created_at") VALUES (?, ?, ?, ?, ?, '{}', ?, ?, 0, ?, ?)`,
+    `INSERT INTO "updates" ("id", "branch_id", "runtime_version", "platform", "message", "metadata_json", "group_id", "rollout_percentage", "is_rollback", "is_embedded", "created_at") VALUES (?, ?, ?, ?, ?, '{}', ?, ?, ?, ?, ?)`,
   )
     .bind(
       params.id,
@@ -74,6 +137,7 @@ const insertUpdate = async (params: {
       `update ${params.id}`,
       params.groupId,
       params.rolloutPercentage ?? 100,
+      params.isRollback ? 1 : 0,
       embeddedColumn(params.isEmbedded),
       params.createdAt,
     )
@@ -303,9 +367,10 @@ describe("OTA reaper (real D1 + R2)", () => {
   it("reaps the old unreferenced group + its now-unshared asset + orphaned patch", async () => {
     const result = await run(
       Effect.gen(function* () {
-        const updates = yield* reapUpdates({ cutoff: UPDATE_CUTOFF });
-        const patches = yield* reapPatches({ patchCutoff: RECENT });
-        return { updates, patches };
+        // In one run: the patch sweep has to see what the update reap deleted.
+        const updates = yield* reapProjects({ cutoff: UPDATE_CUTOFF, patchCutoff: RECENT });
+        yield* sweepUnlinkedAssets;
+        return { updates };
       }),
     );
 
@@ -381,7 +446,7 @@ describe("OTA reaper (real D1 + R2)", () => {
   it("is idempotent: a second run deletes nothing new", async () => {
     const second = await run(
       Effect.gen(function* () {
-        const updates = yield* reapUpdates({ cutoff: UPDATE_CUTOFF });
+        const updates = yield* reapUpdatesAndAssets();
         const patches = yield* reapPatches({ patchCutoff: PATCH_CUTOFF });
         return { updates, patches };
       }),
@@ -491,8 +556,8 @@ describe("OTA reaper: double-partial rollout fallback survives (P0)", () => {
 
 // P3 regression: a content-addressed asset shared by two reapable updates that
 // are both deleted this run must be collected (its last referrer is gone), while
-// an asset also referenced by a surviving update must be kept. The fix computes
-// orphans against the GLOBAL post-reap state, not one batch.
+// an asset also referenced by a surviving update must be kept. The sweep decides
+// from the rows left after the reap.
 describe("OTA reaper: global shared-asset reconciliation (P3)", () => {
   const suffix = crypto.randomUUID().slice(0, 8);
   const projectId = `proj-sa-${suffix}`;
@@ -541,7 +606,7 @@ describe("OTA reaper: global shared-asset reconciliation (P3)", () => {
     await linkAsset(uOldB, sharedReaped, true);
 
     // Filler launch-asset updates (newer than uOldA/uOldB) so the two fall
-    // OUTSIDE the recent patch-base window (PATCH_BASE_PROTECT_LIMIT=10) and are
+    // OUTSIDE the recent patch-base window (PATCH_BASE_PROTECT_LIMIT) and are
     // therefore reapable; without these every launch-asset update ranks in the
     // top-N base set per tuple and is protected as a current base (clause 5).
     for (let index = 0; index < 12; index += 1) {
@@ -574,7 +639,7 @@ describe("OTA reaper: global shared-asset reconciliation (P3)", () => {
   });
 
   it("collects an asset whose every referrer is reaped, keeps one still referenced", async () => {
-    const result = await run(reapUpdates({ cutoff: computeCutoff(90) }));
+    const result = await run(reapUpdatesAndAssets());
     expect(result.updatesDeleted).toBeGreaterThanOrEqual(2);
 
     // sharedReaped: both referrers (uOldA, uOldB) reaped => collected.
@@ -668,8 +733,11 @@ describe("OTA reaper: D1 parameter ceilings (P1)", () => {
   it("reaps a >IN_CHUNK batch under a >100-id keep set without a D1 variable overflow", async () => {
     // The OLD code threw `too many SQL variables` here; the fix must reap the
     // 85 oldest reapable updates (95 minus the 10 protected by the base window).
-    const result = await run(reapUpdates({ cutoff: computeCutoff(90) }));
+    const { queries, testEnv } = countingEnv();
+    const result = await run(reapUpdates({ cutoff: computeCutoff(90) }), testEnv);
     expect(result.updatesDeleted).toBeGreaterThan(IN_CHUNK_THRESHOLD);
+    // Each update is its own group: a query per group would exceed this.
+    expect(queries.total).toBeLessThan(IN_CHUNK_THRESHOLD);
 
     // Every current/servable update on the 60 keep branches survives.
     const survivorCount = await env.DB.prepare(
@@ -678,5 +746,317 @@ describe("OTA reaper: D1 parameter ceilings (P1)", () => {
       .bind(projectId)
       .first<{ total: number }>();
     expect(survivorCount?.total).toBe(branchCount + 1);
+  });
+
+  it("asks D1 nothing about patches while none is past the TTL", async () => {
+    const { queries, testEnv } = countingEnv();
+    await run(reapPatches({ patchCutoff: PATCH_CUTOFF }), testEnv);
+    // The project list, and the update candidates of each project.
+    const projects = await env.DB.prepare(`SELECT COUNT(*) AS total FROM "projects"`).first<{
+      total: number;
+    }>();
+    expect(queries.total).toBe(1 + (projects?.total ?? 0));
+  });
+});
+
+// The manifest route never serves an embedded baseline, so baselines registered
+// after an update or a rollback directive must not make it look superseded.
+describe("OTA reaper: embedded baselines do not shield served rows", () => {
+  const suffix = crypto.randomUUID().slice(0, 8);
+  const projectId = `proj-eb-${suffix}`;
+  const reachable = `branch-eb-reachable-${suffix}`;
+  const unlinked = `branch-eb-unlinked-${suffix}`;
+  const manyBaselines = `branch-eb-many-${suffix}`;
+  const fallback = `branch-eb-fallback-${suffix}`;
+  const branches = [reachable, unlinked, manyBaselines, fallback];
+
+  const seed = async (
+    branchId: string,
+    name: string,
+    day: number,
+    options: Pick<
+      Parameters<typeof insertUpdate>[0],
+      "isEmbedded" | "isRollback" | "rolloutPercentage"
+    > = {},
+  ) => {
+    const id = `${name}-${branchId}`;
+    await insertUpdate({
+      id,
+      branchId,
+      groupId: `grp-${id}`,
+      runtimeVersion: "70.0.0",
+      platform: "ios",
+      createdAt: `2020-03-${String(day).padStart(2, "0")}T00:00:00.000Z`,
+      ...options,
+    });
+    if (!options.isRollback) {
+      await insertAsset(`hash-${id}`);
+      await linkAsset(id, `hash-${id}`, true);
+    }
+    return id;
+  };
+
+  beforeAll(async () => {
+    await insertOrg(`org-eb-${suffix}`, `eb-org-${suffix}`);
+    await insertProject(projectId, `org-eb-${suffix}`, `eb-app-${suffix}`);
+    for (const branchId of branches) {
+      await insertBranch(branchId, projectId, branchId);
+    }
+    for (const branchId of [reachable, fallback]) {
+      await insertChannel(`chan-${branchId}`, projectId, branchId, `chan-${branchId}`);
+    }
+
+    for (const branchId of [reachable, unlinked]) {
+      await seed(branchId, "bad", 1);
+      await seed(branchId, "directive", 2, { isRollback: true });
+      await seed(branchId, "baseline-old", 3, { isEmbedded: "retired" });
+      await seed(branchId, "baseline-new", 4, { isEmbedded: true });
+    }
+
+    // Enough baselines to push the live update out of the patch-base window. On
+    // the fallback branch the fully rolled out directive below two partial
+    // rollouts is what devices outside both get.
+    await seed(manyBaselines, "live", 1);
+    await seed(fallback, "live", 1, { isRollback: true });
+    await seed(fallback, "partial-1", 2, { rolloutPercentage: 20 });
+    await seed(fallback, "partial-2", 3, { rolloutPercentage: 10 });
+    for (const branchId of [manyBaselines, fallback]) {
+      for (let index = 0; index < 12; index += 1) {
+        await seed(branchId, `retired-${index}`, 4 + index, { isEmbedded: "retired" });
+      }
+      await seed(branchId, "current", 20, { isEmbedded: true });
+    }
+
+    await run(reapUpdates({ cutoff: UPDATE_CUTOFF }));
+  });
+
+  it("keeps the rollback directive devices are being served", async () => {
+    await expect(survivingIds(reachable)).resolves.toContain(`directive-${reachable}`);
+  });
+
+  it("keeps it on a branch no channel reaches either", async () => {
+    await expect(survivingIds(unlinked)).resolves.toContain(`directive-${unlinked}`);
+  });
+
+  it("keeps a live update followed by more baselines than the patch-base window", async () => {
+    await expect(survivingIds(manyBaselines)).resolves.toContain(`live-${manyBaselines}`);
+  });
+
+  it("keeps the full rollout below two partial ones", async () => {
+    const survivors = await survivingIds(fallback);
+    expect(survivors).toContain(`live-${fallback}`);
+    expect(survivors).toContain(`partial-1-${fallback}`);
+    expect(survivors).toContain(`partial-2-${fallback}`);
+  });
+
+  it("still reaps retired baselines outside the patch-base window", async () => {
+    const survivors = await survivingIds(manyBaselines);
+    // The current baseline and the ten newest retired ones fill the window.
+    expect(survivors).not.toContain(`retired-0-${manyBaselines}`);
+    expect(survivors).not.toContain(`retired-1-${manyBaselines}`);
+    expect(survivors).toContain(`retired-2-${manyBaselines}`);
+    expect(survivors).toContain(`current-${manyBaselines}`);
+  });
+});
+
+describe("OTA reaper: the patch bases of the newest update", () => {
+  const suffix = crypto.randomUUID().slice(0, 8);
+  const projectId = `proj-pw-${suffix}`;
+  const branchId = `branch-pw-${suffix}`;
+  // Newest first. The newest one is what the others are patched to.
+  const published = Array.from(
+    { length: DEFAULT_PATCH_BASE_WINDOW + 2 },
+    (_, index) => `pw-${String(index)}-${suffix}`,
+  );
+
+  beforeAll(async () => {
+    await insertOrg(`org-pw-${suffix}`, `pw-org-${suffix}`);
+    await insertProject(projectId, `org-pw-${suffix}`, `pw-app-${suffix}`);
+    await insertBranch(branchId, projectId, "main");
+    for (const [index, id] of published.entries()) {
+      await insertAsset(`hash-${id}`);
+      await insertUpdate({
+        id,
+        branchId,
+        groupId: `grp-${id}`,
+        runtimeVersion: "90.0.0",
+        platform: "ios",
+        createdAt: `2020-01-${String(28 - index)}T00:00:00.000Z`,
+      });
+      await linkAsset(id, `hash-${id}`, true);
+    }
+  });
+
+  it("keeps a full default window of them besides that update", async () => {
+    await run(reapUpdates({ cutoff: UPDATE_CUTOFF }));
+    await expect(survivingIds(branchId)).resolves.toStrictEqual(
+      new Set(published.slice(0, DEFAULT_PATCH_BASE_WINDOW + 1)),
+    );
+  });
+});
+
+// Every finished runtime version leaves patch bases that stay candidates forever
+// and are never deleted; they are the oldest rows, so they come first.
+describe("OTA reaper: protected rows do not block the ones behind them", () => {
+  const suffix = crypto.randomUUID().slice(0, 8);
+  const projectId = `proj-st-${suffix}`;
+  const branchId = `branch-st-${suffix}`;
+  const failingProjectId = `proj-st-failing-${suffix}`;
+  const rv = "80.0.0";
+  const retiredRuntimes = 12;
+  const publishes = 13;
+
+  beforeAll(async () => {
+    await insertOrg(`org-st-${suffix}`, `st-org-${suffix}`);
+    await insertProject(projectId, `org-st-${suffix}`, `st-app-${suffix}`);
+    await insertProject(failingProjectId, `org-st-${suffix}`, `st-failing-${suffix}`);
+    await insertBranch(branchId, projectId, "main");
+    await insertChannel(`chan-st-${suffix}`, projectId, branchId);
+
+    const hash = `hash-st-${suffix}`;
+    await insertAsset(hash);
+    const publish = async (id: string, options: Partial<Parameters<typeof insertUpdate>[0]>) => {
+      await insertUpdate({
+        id,
+        branchId,
+        groupId: `grp-${id}`,
+        runtimeVersion: rv,
+        platform: "ios",
+        createdAt: OLD,
+        ...options,
+      });
+      await linkAsset(id, hash, true);
+    };
+
+    for (let runtime = 0; runtime < retiredRuntimes; runtime += 1) {
+      for (let index = 0; index < 10; index += 1) {
+        await publish(`st-kept-${runtime}-${index}-${suffix}`, {
+          runtimeVersion: `${runtime}.0.0`,
+          createdAt: `2020-01-01T00:00:${String(index).padStart(2, "0")}.000Z`,
+        });
+      }
+    }
+    // Co-published iOS + Android groups; the two oldest leave the patch-base
+    // window. In group 0 a third member, the only update of its runtime, stays.
+    for (let index = 0; index < publishes; index += 1) {
+      for (const platform of ["ios", "android"]) {
+        await publish(`st-${platform}-${index}-${suffix}`, {
+          platform,
+          groupId: `grp-st-${index}-${suffix}`,
+          createdAt: `2021-01-${String(index + 1).padStart(2, "0")}T00:00:00.000Z`,
+        });
+      }
+    }
+    await publish(`st-sibling-${suffix}`, {
+      groupId: `grp-st-0-${suffix}`,
+      runtimeVersion: "only.0.0",
+    });
+  });
+
+  it("reaps whole groups behind more than a batch of protected rows, past a failing project", async () => {
+    const FailingUpdateRepo = overrideUpdateRepo((repo) => ({
+      findReapableUpdates: (params) =>
+        params.projectId === failingProjectId
+          ? Effect.die(new Error("D1 unavailable"))
+          : repo.findReapableUpdates(params),
+    }));
+
+    const result = await run(
+      reapUpdates({ cutoff: UPDATE_CUTOFF }).pipe(Effect.provide(FailingUpdateRepo)),
+    );
+
+    expect(result.updateProjectsFailed).toBe(1);
+    const survivors = await survivingIds(branchId);
+    expect(survivors).not.toContain(`st-ios-1-${suffix}`);
+    expect(survivors).not.toContain(`st-android-1-${suffix}`);
+    // Group 0 is past the window too, but one of its members is still served.
+    expect(survivors).toContain(`st-ios-0-${suffix}`);
+    expect(survivors).toContain(`st-android-0-${suffix}`);
+    expect(survivors.size).toBe(retiredRuntimes * 10 + publishes * 2 + 1 - 2);
+  });
+});
+
+// A run can die between two batches, after the rows that linked the first batch's
+// assets are gone.
+describe("OTA reaper: a run that dies between batches leaves no orphan assets", () => {
+  const suffix = crypto.randomUUID().slice(0, 8);
+  const projectId = `proj-ib-${suffix}`;
+  const branchId = `branch-ib-${suffix}`;
+  const survivorId = `ib-survivor-${suffix}`;
+  // Used by the oldest and the newest reapable update, so by both batches.
+  const sharedHash = `hash-ib-shared-${suffix}`;
+  // Oldest first, which is the order they are reaped in.
+  const reapable = Array.from({ length: GC_BATCH_SIZE + 5 }, (_unused, index) => ({
+    id: `ib-${index}-${suffix}`,
+    hash: `hash-ib-${index}-${suffix}`,
+    createdAt: new Date(Date.parse(OLD) + index * 1000).toISOString(),
+  }));
+  const oldest = `ib-0-${suffix}`;
+  const newest = `ib-${reapable.length - 1}-${suffix}`;
+  const secondBatch = reapable.slice(GC_BATCH_SIZE);
+
+  const storedAssets = async () => {
+    const { results } = await env.DB.prepare(`SELECT "hash" FROM "assets" WHERE "hash" LIKE ?`)
+      .bind(`hash-ib-%-${suffix}`)
+      .all<{ hash: string }>();
+    const { objects } = await env.ASSETS_BUCKET.list({ prefix: "assets/hash-ib-" });
+    return {
+      rows: results.map((row) => row.hash).toSorted(),
+      objects: objects.map((object) => object.key.replace("assets/", "")).toSorted(),
+    };
+  };
+
+  beforeAll(async () => {
+    await insertOrg(`org-ib-${suffix}`, `ib-org-${suffix}`);
+    await insertProject(projectId, `org-ib-${suffix}`, `ib-app-${suffix}`);
+    await insertBranch(branchId, projectId, "main");
+
+    await insertAsset(sharedHash);
+    await env.ASSETS_BUCKET.put(`assets/${sharedHash}`, new Uint8Array([1]));
+    for (const { id, hash, createdAt } of [
+      ...reapable,
+      { id: survivorId, hash: undefined, createdAt: RECENT },
+    ]) {
+      await insertUpdate({
+        id,
+        branchId,
+        groupId: `grp-${id}`,
+        runtimeVersion: "90.0.0",
+        platform: "ios",
+        createdAt,
+      });
+      // Not launch assets: those would make the newest ones protected patch bases.
+      if (hash !== undefined) {
+        await insertAsset(hash);
+        await env.ASSETS_BUCKET.put(`assets/${hash}`, new Uint8Array([1]));
+        await linkAsset(id, hash, false);
+      }
+    }
+    await linkAsset(oldest, sharedHash, false);
+    await linkAsset(newest, sharedHash, false);
+  });
+
+  it("collects the finished batch's assets, and the rest on the next run", async () => {
+    const FailingUpdateRepo = overrideUpdateRepo((repo) => ({
+      deleteUpdateRows: (params) =>
+        params.updateIds.includes(newest)
+          ? Effect.die(new Error("D1 unavailable"))
+          : repo.deleteUpdateRows(params),
+    }));
+    const interrupted = await run(reapUpdatesAndAssets().pipe(Effect.provide(FailingUpdateRepo)));
+
+    expect(interrupted.updateProjectsFailed).toBe(1);
+    await expect(survivingIds(branchId)).resolves.toStrictEqual(
+      new Set([...secondBatch.map((update) => update.id), survivorId]),
+    );
+    // The shared asset lost one referrer, but the second batch still has the other.
+    const leftHashes = [...secondBatch.map((update) => update.hash), sharedHash].toSorted();
+    await expect(storedAssets()).resolves.toStrictEqual({ rows: leftHashes, objects: leftHashes });
+
+    const retried = await run(reapUpdatesAndAssets());
+
+    expect(retried.updateProjectsFailed).toBe(0);
+    await expect(survivingIds(branchId)).resolves.toStrictEqual(new Set([survivorId]));
+    await expect(storedAssets()).resolves.toStrictEqual({ rows: [], objects: [] });
   });
 });

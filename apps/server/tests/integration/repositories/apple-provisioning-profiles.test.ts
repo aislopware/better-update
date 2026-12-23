@@ -107,6 +107,24 @@ describe("AppleProvisioningProfileRepo — D1 integration", () => {
     expect(rows.every((row) => row.organizationId === "pp-org-1")).toBe(true);
   });
 
+  it("findByKey finds the row an upsert would replace, or null", async () => {
+    const find = async (distributionType: "AD_HOC" | "APP_STORE") =>
+      run(
+        Effect.gen(function* () {
+          const repo = yield* AppleProvisioningProfileRepo;
+          return yield* repo.findByKey({
+            organizationId: "pp-org-1",
+            appleTeamId: "pp-team-1",
+            bundleIdentifier: "com.example.app",
+            distributionType,
+          });
+        }),
+      );
+
+    await expect(find("AD_HOC")).resolves.toMatchObject({ id: "pp-profile-1" });
+    await expect(find("APP_STORE")).resolves.toBeNull();
+  });
+
   it("findById returns the profile", async () => {
     const profile = await run(
       Effect.gen(function* () {

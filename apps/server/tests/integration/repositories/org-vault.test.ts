@@ -351,6 +351,11 @@ describe("OrgVaultRepo — D1 integration", () => {
           });
         }),
       );
+      // A vault from before the env vault existed: a rotation re-keys env values
+      // only until the cutover, and bootstrap creates vaults already cut over.
+      await env.DB.prepare(
+        `UPDATE "org_vaults" SET "env_vault_cutover_at" = NULL WHERE "organization_id" = 'ov-rot'`,
+      ).run();
       // One encrypted credential at v1 — org-scoped, so no apple_teams FK to seed.
       await env.DB.prepare(
         `INSERT INTO "android_upload_keystores" ("id", "organization_id", "key_alias", "r2_key", "wrapped_dek", "vault_version", "valid_until", "created_at", "updated_at") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -592,6 +597,24 @@ describe("OrgVaultRepo — D1 integration", () => {
       await expect(countWraps("ov-drop", "dk-c")).resolves.toBe(0);
       // No wrap left in any org → revoked globally.
       await expect(keyRevokedAt("dk-c")).resolves.toBe("2026-04-03T00:00:00Z");
+    });
+
+    it("reports an account key as dropped when it is the user's only recipient", async () => {
+      await insertUser("u-web");
+      await env.DB.prepare(
+        `INSERT INTO "account_keys" ("id", "user_id", "age_public_key", "ed25519_public_key", "escrow_ct", "salt", "kdf_params", "fingerprint") VALUES ('ak-web', 'u-web', 'age1ak-web', 'ed', 'escrow', 'salt', '{}', 'SHA256:ak-web')`,
+      ).run();
+      await env.DB.prepare(
+        `INSERT INTO "org_env_vault_key_wraps" ("organization_id", "env_vault_version", "recipient_kind", "recipient_id", "wrapped_key") VALUES ('ov-drop2', 1, 'account', 'ak-web', 'env-web')`,
+      ).run();
+
+      await expect(drop("ov-drop2", "u-web", "2026-04-03T00:00:00Z")).resolves.toStrictEqual([
+        "ak-web",
+      ]);
+      await expect(countEnvWraps("ov-drop2", "ak-web")).resolves.toBe(0);
+      const vault = await getVault("ov-drop2");
+      expect(vault?.envRotationPending).toBe(true);
+      expect(vault?.rotationPending).toBe(false);
     });
 
     it("preserves the first rotation reason/since on a subsequent drop", async () => {

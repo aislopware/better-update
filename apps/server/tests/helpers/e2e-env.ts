@@ -10,7 +10,8 @@ const FALLBACKS = {
   betterAuthSecret: "e2e-test-secret-that-is-at-least-32-chars",
   betterAuthUrl: "http://localhost:6781",
   buildBucketName: "better-update",
-  cloudflareAccountId: "<account-id>",
+  // Part of a hostname: a value that is no valid one makes signing an upload URL throw.
+  cloudflareAccountId: "e2e-account",
   webUrl: "http://localhost:6780",
   githubClientId: "e2e-github-id",
   githubClientSecret: "e2e-github-secret",

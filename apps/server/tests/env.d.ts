@@ -13,3 +13,9 @@ declare namespace Cloudflare {
     readonly TEST_MIGRATIONS: import("cloudflare:test").D1Migration[];
   }
 }
+
+/** A text file as a string, inlined by Vite. */
+declare module "*.md?raw" {
+  const text: string;
+  export default text;
+}

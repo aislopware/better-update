@@ -3,9 +3,7 @@ import { env } from "cloudflare:workers";
 
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
-const { del, get, parseCookies, patch, post } = setupE2EWorker(
-  ".wrangler/state/e2e-vault-participation",
-);
+const { del, get, parseCookies, patch, post } = setupE2EWorker();
 
 // ── Vault participation (non-admin self-service) ─────────────────
 // Regression coverage for the GITLAB-RBAC v2 cutover: `vaultAccess:*` became
@@ -39,6 +37,35 @@ describe("Vault participation cross-flow", () => {
   let recovery: string;
   let machineKeyId: string;
   let robotBearer: string;
+
+  const credentialRecipients = async () => {
+    const res = await get("/api/vault/wraps", { cookie: cookiesA });
+    const { recipients } = await res.json<{ recipients: { userEncryptionKeyId: string }[] }>();
+    return recipients.map((recipient) => recipient.userEncryptionKeyId);
+  };
+
+  const pendingRotations = async () => {
+    const res = await get("/api/vault", { cookie: cookiesA });
+    const vault = await res.json();
+    return { credentials: vault.rotationPending, env: vault.envRotationPending };
+  };
+
+  /** Stands in for the rotation an admin runs, so the next flag is a new one. */
+  const clearRotationPending = async () =>
+    env.DB.prepare(
+      `UPDATE "org_vaults" SET "rotation_pending" = 0, "env_rotation_pending" = 0 WHERE "organization_id" = ?`,
+    )
+      .bind(organizationId)
+      .run();
+
+  const droppedMachineKeys = async (reason: string) => {
+    const row = await env.DB.prepare(
+      `SELECT "metadata" FROM "audit_logs" WHERE "action" = 'vault.recipient.dropped' AND json_extract("metadata", '$.reason') = ?`,
+    )
+      .bind(reason)
+      .first<{ metadata: string }>();
+    return row === null ? null : JSON.parse(row.metadata).droppedMachineKeyIds;
+  };
 
   // ── Section 1: owner org + project, member B joins ──────────────
 
@@ -79,24 +106,12 @@ describe("Vault participation cross-flow", () => {
 
   it("member B is invited and joins as a plain org member", async () => {
     const invite = await post(
-      "/api/auth/organization/invite-member",
-      { email: "vp-bob@example.com", role: "member", organizationId },
+      "/api/invitations",
+      { email: "vp-bob@example.com", role: "member" },
       { cookie: cookiesA },
     );
-    expect(invite.status).toBe(200);
-
-    const invitations = await get(
-      `/api/auth/organization/list-invitations?organizationId=${organizationId}`,
-      { cookie: cookiesA },
-    );
-    const invitationsBody = await invitations.json();
-    const pendingList = Array.isArray(invitationsBody)
-      ? invitationsBody
-      : (invitationsBody.invitations ?? invitationsBody);
-    const invitationId = pendingList.find(
-      (invitation: { email: string; status: string }) =>
-        invitation.email === "vp-bob@example.com" && invitation.status === "pending",
-    ).id;
+    expect(invite.status).toBe(201);
+    const { id: invitationId } = await invite.json();
 
     const signup = await post("/api/auth/sign-up/email", {
       name: "Member Bob",
@@ -310,5 +325,110 @@ describe("Vault participation cross-flow", () => {
       cookie: cookiesB,
     });
     expect(res.status).toBe(403);
+  });
+
+  it("re-adding a developer as reporter drops their wraps too", async () => {
+    const addAs = async (role: "developer" | "reporter") =>
+      post(
+        `/api/projects/${projectId}/members`,
+        { principalType: "member", principalId: memberBId, role },
+        { cookie: cookiesA },
+      );
+    const grant = await addAs("developer");
+    expect(grant.status).toBe(201);
+    const enrolled = await post("/api/encryption-keys", recipientBody("device", "Bob again"), {
+      cookie: cookiesB,
+    });
+    const { id: deviceB3 } = await enrolled.json();
+    const wrapped = await post(
+      "/api/vault/wraps",
+      { vaultVersion: 1, wrap: wrapFor(deviceB3) },
+      { cookie: cookiesA },
+    );
+    expect(wrapped.status).toBe(201);
+    await clearRotationPending();
+
+    const downgrade = await addAs("reporter");
+    expect(downgrade.status).toBe(201);
+
+    await expect(credentialRecipients()).resolves.not.toContain(deviceB3);
+    await expect(pendingRotations()).resolves.toStrictEqual({ credentials: true, env: false });
+  });
+
+  it("a member who leaves takes no vault access along", async () => {
+    const grant = await patch(
+      `/api/projects/${projectId}/members/${memberBId}`,
+      { principalType: "member", role: "developer" },
+      { cookie: cookiesA },
+    );
+    expect(grant.status).toBe(200);
+    const enrolled = await post("/api/encryption-keys", recipientBody("device", "Bob last"), {
+      cookie: cookiesB,
+    });
+    const { id: deviceB4 } = await enrolled.json();
+    const wrapped = await post(
+      "/api/vault/wraps",
+      { vaultVersion: 1, wrap: wrapFor(deviceB4) },
+      { cookie: cookiesA },
+    );
+    expect(wrapped.status).toBe(201);
+    await clearRotationPending();
+
+    const left = await del(`/api/members/${memberBId}`, { cookie: cookiesB });
+    expect(left.status).toBe(200);
+
+    await expect(credentialRecipients()).resolves.not.toContain(deviceB4);
+    await expect(pendingRotations()).resolves.toStrictEqual({ credentials: true, env: false });
+  });
+
+  // ── Section 6: a deleted robot loses its vault access ───────────
+
+  it("revoking a robot drops its wraps, flags both vaults and audits it", async () => {
+    await clearRotationPending();
+    const { items } = await get("/api/robot-accounts", { cookie: cookiesA }).then(async (res) =>
+      res.json<{ items: { id: string; userEncryptionKeyId: string }[] }>(),
+    );
+    const robotId = items.find((robot) => robot.userEncryptionKeyId === machineKeyId)?.id;
+
+    const revoked = await del(`/api/robot-accounts/${robotId}`, { cookie: cookiesA });
+    expect(revoked.status).toBe(200);
+
+    await expect(credentialRecipients()).resolves.not.toContain(machineKeyId);
+    await expect(pendingRotations()).resolves.toStrictEqual({ credentials: true, env: true });
+    await expect(droppedMachineKeys(`robot-revoke:${robotId}`)).resolves.toStrictEqual([
+      machineKeyId,
+    ]);
+  });
+
+  it("deleting a project does the same for its robots", async () => {
+    const robotRes = await post(
+      "/api/robot-accounts",
+      {
+        name: "vp-ci-2",
+        projectId,
+        role: "developer",
+        publicKey: `age1${rand()}${rand()}`,
+        fingerprint: `SHA256:${rand()}`,
+      },
+      { cookie: cookiesA },
+    );
+    const { userEncryptionKeyId } = await robotRes.json();
+    const wrapped = await post(
+      "/api/vault/wraps",
+      { vaultVersion: 1, wrap: wrapFor(userEncryptionKeyId) },
+      { cookie: cookiesA },
+    );
+    expect(wrapped.status).toBe(201);
+    await clearRotationPending();
+
+    const deleted = await del(`/api/projects/${projectId}`, { cookie: cookiesA });
+    expect(deleted.status).toBe(200);
+
+    await expect(credentialRecipients()).resolves.not.toContain(userEncryptionKeyId);
+    // This robot was never granted the env vault, so only the other one waits.
+    await expect(pendingRotations()).resolves.toStrictEqual({ credentials: true, env: false });
+    await expect(droppedMachineKeys(`project-delete:${projectId}`)).resolves.toStrictEqual([
+      userEncryptionKeyId,
+    ]);
   });
 });

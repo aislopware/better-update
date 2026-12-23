@@ -47,7 +47,10 @@ describe("Auth flow (Better Auth + D1)", () => {
     expect(response.status).toBe(200);
     const body = await response.json();
     expect(body.user?.email).toBe("test@example.com");
-    expect(body.token ?? response.headers.get("set-cookie")).toBeDefined();
+    // The cookie is what the browser signs in with; the token alone is not enough.
+    expect(response.headers.getSetCookie()).toStrictEqual(
+      expect.arrayContaining([expect.stringMatching(/session_token=[^;]+/)]),
+    );
   });
 
   it("rejects invalid credentials", async () => {
@@ -55,6 +58,7 @@ describe("Auth flow (Better Auth + D1)", () => {
       email: "test@example.com",
       password: "wrongpassword",
     });
-    expect(response.status).not.toBe(200);
+    expect(response.status).toBe(401);
+    await expect(response.json()).resolves.toMatchObject({ code: "INVALID_EMAIL_OR_PASSWORD" });
   });
 });

@@ -79,6 +79,29 @@ describe("AppleTeamRepo — D1 integration (Kysely + session)", () => {
     expect(updated.name).toBe("Original Name");
   });
 
+  it("keeps the stored type when an upsert does not name one", async () => {
+    const upsert = async (appleTeamId: string, appleTeamType?: "INDIVIDUAL") =>
+      run(
+        Effect.gen(function* () {
+          const repo = yield* AppleTeamRepo;
+          return yield* repo.upsertByAppleTeamId({
+            organizationId: "org-at-1",
+            appleTeamId,
+            appleTeamType,
+            name: null,
+          });
+        }),
+      );
+    const typed = await upsert("TEAM0000004", "INDIVIDUAL");
+    expect(typed.appleTeamType).toBe("INDIVIDUAL");
+
+    const untyped = await upsert("TEAM0000004");
+    expect(untyped).toMatchObject({ id: typed.id, appleTeamType: "INDIVIDUAL" });
+
+    const created = await upsert("TEAM0000005");
+    expect(created.appleTeamType).toBe("COMPANY_ORGANIZATION");
+  });
+
   it("findById returns the team when it exists", async () => {
     const inserted = await run(
       Effect.gen(function* () {

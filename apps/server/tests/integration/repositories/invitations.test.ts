@@ -7,7 +7,7 @@ import { InvitationRepo, InvitationRepoLive } from "../../../src/repositories/in
 import { incomingRequest } from "../../helpers/incoming-request";
 import { runWithLayerAndEnv } from "../../helpers/runtime";
 
-import type { InvitationModel } from "../../../src/repositories/invitations";
+import type { CreateInvitationInput } from "../../../src/repositories/invitations";
 
 // ── The linchpin ──────────────────────────────────────────────────
 // PROVE that an `invitation` row written by `InvitationRepo.create` (the
@@ -128,18 +128,21 @@ const findInvitationRow = async (id: string) =>
     .bind(id)
     .first<InvitationRow>();
 
-const createInvitation = async (params: {
-  readonly organizationId: string;
-  readonly email: string;
-  readonly role: string;
-  readonly inviterUserId: string;
-}): Promise<InvitationModel> =>
+type InvitationParams = Omit<CreateInvitationInput, "grants" | "allProjectsRole"> &
+  Partial<Pick<CreateInvitationInput, "grants" | "allProjectsRole">>;
+
+const invite = async (params: InvitationParams) =>
   run(
     Effect.gen(function* () {
       const repo = yield* InvitationRepo;
-      return yield* repo.create(params);
+      return yield* repo.create({ grants: [], allProjectsRole: null, ...params });
     }),
   );
+
+const createInvitation = async (params: InvitationParams) => {
+  const { invitation } = await invite(params);
+  return invitation;
+};
 
 // ── Tests ─────────────────────────────────────────────────────────
 
@@ -183,7 +186,7 @@ describe("InvitationRepo.create → better-auth accept-invitation (THE LINCHPIN)
     expect(acceptedRow?.status).toBe("accepted");
   });
 
-  it("the invitation role is honored verbatim by accept (member → member.role = member)", async () => {
+  it("an admin invitation makes an admin", async () => {
     const org = "org-invite-accept-2";
     await insertOrg(org);
     await insertUser("user-invite-inviter-2", "inviter-2@example.com");
@@ -194,14 +197,12 @@ describe("InvitationRepo.create → better-auth accept-invitation (THE LINCHPIN)
       password: "SecureP@ss123",
     });
 
-    // Under the IAM collapse the only invitable role is "member" (admin/developer/
-    // viewer come from policy attachments, never the invite role). This guards that
-    // better-auth's accept-invitation still stamps the invitation's role onto the
-    // new member row verbatim — for the one role our clients ever mint.
+    // The other role an invitation may carry, so an accept that ignored the
+    // invitation's role would show.
     const created = await createInvitation({
       organizationId: org,
       email: "invitee-accept-2@example.com",
-      role: "member",
+      role: "admin",
       inviterUserId: "user-invite-inviter-2",
     });
 
@@ -213,7 +214,7 @@ describe("InvitationRepo.create → better-auth accept-invitation (THE LINCHPIN)
     expect(accept.status).toBe(200);
 
     const member = await findMember(org, invited.userId);
-    expect(member?.role).toBe("member");
+    expect(member?.role).toBe("admin");
   });
 
   it("a CANCELED invitation can no longer be accepted (status guard)", async () => {
@@ -265,7 +266,7 @@ describe("InvitationRepo.create — accept-precondition columns (field-by-field 
     const before = Date.now();
     const created = await createInvitation({
       organizationId: org,
-      email: "invitee-cols@example.com",
+      email: "Invitee-Cols@Example.com",
       role: "member",
       inviterUserId: "user-invite-inviter-cols",
     });
@@ -283,7 +284,7 @@ describe("InvitationRepo.create — accept-precondition columns (field-by-field 
     const fortyEightHours = 48 * 60 * 60 * 1000;
     expect(expiresAtMs).toBeGreaterThanOrEqual(before + fortyEightHours - 5000);
     expect(expiresAtMs).toBeLessThanOrEqual(after + fortyEightHours + 5000);
-    // accept L249: email is stored verbatim (case preserved; accept lowercases both sides).
+    // Stored in lower case, as better-auth's own invite path does.
     expect(row?.email).toBe("invitee-cols@example.com");
     // accept L247/L290: org + role drive findOrganizationById + createMember.
     expect(row?.organization_id).toBe(org);
@@ -293,6 +294,34 @@ describe("InvitationRepo.create — accept-precondition columns (field-by-field 
     expect(row?.inviter_id).toBe("user-invite-inviter-cols");
     // ISO-8601 string format (better-auth sqlite adapter supportsDates:false).
     expect(row?.expires_at).toBe(new Date(expiresAtMs).toISOString());
+  });
+});
+
+describe("InvitationRepo.create for the address of a member", () => {
+  it("changes nothing in the member's org, in any case, and invites them to another", async () => {
+    await insertOrg("org-invite-member-A");
+    await insertOrg("org-invite-member-B");
+    await insertUser("user-invite-member", "Member@Example.com");
+    await env.DB.prepare(
+      `INSERT INTO "member" ("id", "organization_id", "user_id", "role", "created_at") VALUES ('invite-member', 'org-invite-member-A', 'user-invite-member', 'member', '2026-01-01T00:00:00Z')`,
+    ).run();
+    await env.DB.prepare(
+      `INSERT INTO "invitation" ("id", "organization_id", "email", "role", "status", "expires_at", "inviter_id", "created_at") VALUES ('invite-member-open', 'org-invite-member-A', 'member@example.com', 'member', 'pending', '2099-01-01T00:00:00Z', 'user-invite-member', '2026-01-01T00:00:00Z')`,
+    ).run();
+    const inviteTo = async (organizationId: string) =>
+      invite({
+        organizationId,
+        email: "member@EXAMPLE.com",
+        role: "member",
+        inviterUserId: "user-invite-member",
+      });
+
+    await expect(inviteTo("org-invite-member-A")).rejects.toThrow("is already a member");
+    const { results } = await env.DB.prepare(
+      `SELECT "id", "status" FROM "invitation" WHERE "organization_id" = 'org-invite-member-A'`,
+    ).all();
+    expect(results).toStrictEqual([{ id: "invite-member-open", status: "pending" }]);
+    await expect(inviteTo("org-invite-member-B")).resolves.toMatchObject({ replaced: [] });
   });
 });
 
@@ -316,6 +345,25 @@ describe("InvitationRepo.list / cancel — org-scoped", () => {
       role: "member",
       inviterUserId: "user-invite-inviter-scope",
     });
+    const inA3 = await createInvitation({
+      organizationId: orgA,
+      email: "a3@example.com",
+      role: "member",
+      inviterUserId: "user-invite-inviter-scope",
+    });
+    // Neither the insertion order nor its reverse, so only a sort can pass.
+    await env.DB.batch(
+      [
+        [inA1.id, "2026-01-02T00:00:00.000Z"],
+        [inA2.id, "2026-01-03T00:00:00.000Z"],
+        [inA3.id, "2026-01-01T00:00:00.000Z"],
+      ].map(([id, createdAt]) =>
+        env.DB.prepare(`UPDATE "invitation" SET "created_at" = ? WHERE "id" = ?`).bind(
+          createdAt,
+          id,
+        ),
+      ),
+    );
     const inB1 = await createInvitation({
       organizationId: orgB,
       email: "b1@example.com",
@@ -329,11 +377,8 @@ describe("InvitationRepo.list / cancel — org-scoped", () => {
         return yield* repo.list({ organizationId: orgA });
       }),
     );
-    const emailsA = listedA.map((model) => model.email);
-    expect(emailsA).toContain("a1@example.com");
-    expect(emailsA).toContain("a2@example.com");
     // orgB's invite never leaks into orgA's list.
-    expect(emailsA).not.toContain("b1@example.com");
+    expect(listedA.map((model) => model.id)).toStrictEqual([inA2.id, inA1.id, inA3.id]);
 
     // Cross-org cancel is a no-op (the org clause excludes it).
     const crossOrg = await run(
@@ -376,5 +421,150 @@ describe("InvitationRepo.list / cancel — org-scoped", () => {
     expect(canceledEntry?.status).toBe("canceled");
     // Still-pending sibling untouched.
     expect(listedAfter.find((model) => model.id === inA2.id)?.status).toBe("pending");
+  });
+});
+
+describe("InvitationRepo.create — grants and replaced invitations", () => {
+  const org = "org-invite-replace";
+  const inviterUserId = "user-invite-inviter-replace";
+  const projectIds = Array.from({ length: 100 }, (_unused, index) => `invite-project-${index}`);
+
+  const projectGrants = async (invitationId: string) => {
+    const { results } = await env.DB.prepare(
+      `SELECT "project_id" AS "projectId", "role" FROM "invitation_project_grant" WHERE "invitation_id" = ? ORDER BY rowid`,
+    )
+      .bind(invitationId)
+      .all();
+    return results;
+  };
+
+  const allProjectsGrant = async (invitationId: string) =>
+    env.DB.prepare(`SELECT "role" FROM "invitation_org_project_grant" WHERE "invitation_id" = ?`)
+      .bind(invitationId)
+      .first("role");
+
+  beforeAll(async () => {
+    await insertOrg(org);
+    await insertOrg(`${org}-other`);
+    await insertUser(inviterUserId, "inviter-replace@example.com");
+    await env.DB.batch(
+      projectIds.map((id) =>
+        env.DB.prepare(
+          `INSERT INTO "projects" ("id", "organization_id", "name", "slug", "created_at") VALUES (?1, ?2, ?1, ?1, '2026-01-01T00:00:00Z')`,
+        ).bind(id, org),
+      ),
+    );
+  });
+
+  // The API accepts this many, far more than one statement can bind.
+  it("stores 100 project grants and the org-wide one", async () => {
+    const grants = projectIds.map((projectId) => ({ projectId, role: "developer" as const }));
+    const { id } = await createInvitation({
+      organizationId: org,
+      email: "many-grants@example.com",
+      role: "member",
+      inviterUserId,
+      grants,
+      allProjectsRole: "reporter",
+    });
+    await expect(projectGrants(id)).resolves.toStrictEqual(grants);
+    await expect(allProjectsGrant(id)).resolves.toBe("reporter");
+  });
+
+  it("replaces a pending invitation to the same address, grants included", async () => {
+    const email = "again@example.com";
+    const first = await createInvitation({
+      organizationId: org,
+      email,
+      role: "admin",
+      inviterUserId,
+      grants: [{ projectId: "invite-project-1", role: "maintainer" }],
+      allProjectsRole: "maintainer",
+    });
+    const elsewhere = await createInvitation({
+      organizationId: `${org}-other`,
+      email,
+      role: "member",
+      inviterUserId,
+    });
+
+    const second = await invite({
+      organizationId: org,
+      email: "Again@Example.com",
+      role: "member",
+      inviterUserId,
+      grants: [{ projectId: "invite-project-2", role: "reporter" }],
+    });
+
+    expect(second.replaced).toStrictEqual([{ id: first.id, role: "admin" }]);
+    await expect(findInvitationRow(first.id)).resolves.toMatchObject({ status: "canceled" });
+    await expect(projectGrants(first.id)).resolves.toStrictEqual([]);
+    await expect(allProjectsGrant(first.id)).resolves.toBeNull();
+    // Only what the new request named.
+    await expect(projectGrants(second.invitation.id)).resolves.toStrictEqual([
+      { projectId: "invite-project-2", role: "reporter" },
+    ]);
+    await expect(allProjectsGrant(second.invitation.id)).resolves.toBeNull();
+    await expect(findInvitationRow(elsewhere.id)).resolves.toMatchObject({ status: "pending" });
+  });
+
+  it("changes nothing when a grant cannot be written", async () => {
+    const email = "atomic@example.com";
+    const first = await createInvitation({
+      organizationId: org,
+      email,
+      role: "member",
+      inviterUserId,
+      grants: [{ projectId: "invite-project-1", role: "developer" }],
+    });
+    await expect(
+      invite({
+        organizationId: org,
+        email,
+        role: "member",
+        inviterUserId,
+        grants: [{ projectId: "deleted-meanwhile", role: "developer" }],
+      }),
+    ).rejects.toThrow(/FOREIGN KEY constraint failed/u);
+
+    const { results } = await env.DB.prepare(
+      `SELECT "id", "status" FROM "invitation" WHERE "email" = ?`,
+    )
+      .bind(email)
+      .all();
+    expect(results).toStrictEqual([{ id: first.id, status: "pending" }]);
+    await expect(projectGrants(first.id)).resolves.toHaveLength(1);
+  });
+
+  it("cancel deletes the grants of a pending invitation, not of an accepted one", async () => {
+    const withGrant = async (email: string) =>
+      createInvitation({
+        organizationId: org,
+        email,
+        role: "member",
+        inviterUserId,
+        grants: [{ projectId: "invite-project-1", role: "developer" }],
+        allProjectsRole: "reporter",
+      });
+    const pending = await withGrant("cancel-pending@example.com");
+    const accepted = await withGrant("cancel-accepted@example.com");
+    await env.DB.prepare(`UPDATE "invitation" SET "status" = 'accepted' WHERE "id" = ?`)
+      .bind(accepted.id)
+      .run();
+    const cancel = async (id: string) =>
+      run(
+        Effect.gen(function* () {
+          const repo = yield* InvitationRepo;
+          return yield* repo.cancel({ id, organizationId: org });
+        }),
+      );
+
+    await expect(cancel(pending.id)).resolves.toBe(true);
+    await expect(projectGrants(pending.id)).resolves.toStrictEqual([]);
+    await expect(allProjectsGrant(pending.id)).resolves.toBeNull();
+
+    await expect(cancel(accepted.id)).resolves.toBe(false);
+    await expect(projectGrants(accepted.id)).resolves.toHaveLength(1);
+    await expect(allProjectsGrant(accepted.id)).resolves.toBe("reporter");
   });
 });

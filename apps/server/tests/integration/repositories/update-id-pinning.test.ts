@@ -2,12 +2,14 @@ import { env } from "cloudflare:workers";
 import { Effect, Layer } from "effect";
 
 import { publishUpdate } from "../../../src/application/publish-coordination";
+import { BranchRepoLive } from "../../../src/repositories/branches";
 import { ChannelRepoLive } from "../../../src/repositories/channels";
 import { ManifestRepo, ManifestRepoLive } from "../../../src/repositories/manifest";
 import { ProjectRepoLive } from "../../../src/repositories/projects";
 import { UpdateRepo, UpdateRepoLive } from "../../../src/repositories/updates";
 import { runResultWithLayerAndEnv, runWithLayerAndEnv } from "../../helpers/runtime";
 
+import type { BranchRepo } from "../../../src/repositories/branches";
 import type { ChannelRepo } from "../../../src/repositories/channels";
 import type { ProjectRepo } from "../../../src/repositories/projects";
 
@@ -24,7 +26,7 @@ import type { ProjectRepo } from "../../../src/repositories/projects";
 //   • insert() surfaces a typed Conflict (NOT a 500/defect) on a duplicate PK,
 //     and the colliding write is aborted — the original row is never overwritten.
 //   • publishUpdate re-registers the SAME embedded id for the SAME tuple
-//     idempotently (delete-then-insert under the DO single-writer lock).
+//     idempotently (delete and insert in one batch).
 //   • publishUpdate rejects an embedded id already bound to a DIFFERENT
 //     tuple/project with a clean Conflict (override impossible).
 
@@ -36,13 +38,18 @@ const run = async <Ret, Err>(effect: Effect.Effect<Ret, Err, UpdateRepo>) =>
 const runResult = async <Ret, Err>(effect: Effect.Effect<Ret, Err, UpdateRepo>) =>
   runResultWithLayerAndEnv(effect, UpdateRepoLive, env);
 
-// publishUpdate needs UpdateRepo + ChannelRepo + ProjectRepo; the cache/activity
+// publishUpdate needs the update, branch, channel and project repos; the cache/activity
 // bumps it performs are plain UPDATEs that no-op when no channel/project row
 // matches, so the org/project/branch fixtures below are sufficient.
-const PublishLayer = Layer.mergeAll(UpdateRepoLive, ChannelRepoLive, ProjectRepoLive);
+const PublishLayer = Layer.mergeAll(
+  UpdateRepoLive,
+  BranchRepoLive,
+  ChannelRepoLive,
+  ProjectRepoLive,
+);
 
 const runPublish = async <Ret, Err>(
-  effect: Effect.Effect<Ret, Err, ChannelRepo | ProjectRepo | UpdateRepo>,
+  effect: Effect.Effect<Ret, Err, BranchRepo | ChannelRepo | ProjectRepo | UpdateRepo>,
 ) => runWithLayerAndEnv(effect, PublishLayer, env);
 
 const publishEmbedded = async (params: {
@@ -116,13 +123,6 @@ const baseInsert = async (overrides: {
   run(
     Effect.gen(function* () {
       const repo = yield* UpdateRepo;
-      if (overrides.isEmbedded) {
-        yield* repo.retireEmbeddedBaseline({
-          branchId: overrides.branchId,
-          platform: "ios",
-          runtimeVersion: overrides.runtimeVersion,
-        });
-      }
       return yield* repo.insert({
         ...(overrides.id === undefined ? {} : { id: overrides.id }),
         branchId: overrides.branchId,
@@ -406,6 +406,102 @@ describe("UpdateRepo.insert — embedded-baseline id pinning", () => {
       .bind(pinnedId)
       .first<{ hash: string }>();
     expect(launch?.hash).toBe(secondHash);
+  });
+
+  // Its id is shown in the dashboard, so it can be passed by mistake. Replacing
+  // the row would take a live update away from every device.
+  it("publishUpdate rejects an embedded id that belongs to an OTA update of the SAME tuple", async () => {
+    const rtv = "25.2.0";
+    const otaId = `12121212-1111-2222-3333-${suffix}00000000`;
+    const otaHash = `launch-pin-${suffix}-o1`;
+    const baselineHash = `launch-pin-${suffix}-o2`;
+    await insertAsset(otaHash);
+    await insertAsset(baselineHash);
+    await baseInsert({ branchId, runtimeVersion: rtv, launchHash: otaHash, id: otaId });
+
+    const result = await publishEmbedded({
+      id: otaId,
+      branchId,
+      runtimeVersion: rtv,
+      launchHash: baselineHash,
+      message: "embedded-over-ota",
+    });
+    expect(result).toMatchObject({
+      ok: false,
+      message: expect.stringContaining("already in use"),
+    });
+
+    const row = await env.DB.prepare(
+      `SELECT u."is_embedded" AS isEmbedded, ua."asset_hash" AS hash FROM "updates" u JOIN "update_assets" ua ON ua."update_id" = u."id" WHERE u."id" = ?`,
+    )
+      .bind(otaId)
+      .first<{ isEmbedded: number; hash: string }>();
+    expect(row).toStrictEqual({ isEmbedded: 0, hash: otaHash });
+  });
+
+  it("re-registers the id of a baseline that a newer one had retired", async () => {
+    const rtv = "25.3.0";
+    const oldId = `13131313-1111-2222-3333-${suffix}00000000`;
+    const newId = `14141414-1111-2222-3333-${suffix}00000000`;
+    const launchHash = `launch-pin-${suffix}-t1`;
+    await insertAsset(launchHash);
+    const register = async (id: string, message: string) =>
+      publishEmbedded({ id, branchId, runtimeVersion: rtv, launchHash, message });
+
+    await register(oldId, "retired-1");
+    await register(newId, "retired-2");
+    const again = await register(oldId, "retired-3");
+    expect(again.ok).toBe(true);
+
+    const { results } = await env.DB.prepare(
+      `SELECT "id", "is_embedded" AS isEmbedded FROM "updates" WHERE "branch_id" = ? AND "runtime_version" = ? ORDER BY "id"`,
+    )
+      .bind(branchId, rtv)
+      .all();
+    expect(results).toStrictEqual([
+      { id: oldId, isEmbedded: 1 },
+      { id: newId, isEmbedded: 2 },
+    ]);
+  });
+
+  // First launches patch against the baseline: a failed replacement must not
+  // leave the runtime version without one.
+  it("keeps the current baseline when the insert of its replacement fails", async () => {
+    const rtv = "25.4.0";
+    const currentId = `15151515-1111-2222-3333-${suffix}00000000`;
+    const launchHash = `launch-pin-${suffix}-k1`;
+    await insertAsset(launchHash);
+    await publishEmbedded({
+      id: currentId,
+      branchId,
+      runtimeVersion: rtv,
+      launchHash,
+      message: "embedded-kept",
+    });
+
+    const replace = async (id: string) =>
+      publishEmbedded({
+        id,
+        branchId,
+        runtimeVersion: rtv,
+        // No such asset row: the foreign key fails the insert.
+        launchHash: `missing-${suffix}`,
+        message: "embedded-failed",
+      });
+    const refused = { ok: false, message: expect.stringContaining("Publish again") };
+    await expect(replace(`16161616-1111-2222-3333-${suffix}00000000`)).resolves.toStrictEqual(
+      refused,
+    );
+    await expect(replace(currentId)).resolves.toStrictEqual(refused);
+
+    const { results } = await env.DB.prepare(
+      `SELECT u."id", u."message", u."is_embedded" AS isEmbedded, ua."asset_hash" AS hash FROM "updates" u JOIN "update_assets" ua ON ua."update_id" = u."id" WHERE u."branch_id" = ? AND u."runtime_version" = ?`,
+    )
+      .bind(branchId, rtv)
+      .all();
+    expect(results).toStrictEqual([
+      { id: currentId, message: "embedded-kept", isEmbedded: 1, hash: launchHash },
+    ]);
   });
 
   // A new binary on the same runtime replaces the baseline. The old binary's

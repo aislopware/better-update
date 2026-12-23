@@ -369,12 +369,19 @@ describe("ManifestRepo — D1 integration (Kysely + session)", () => {
       assets.map((asset) => asset.hash).toSorted((left, right) => left.localeCompare(right)),
     ).toStrictEqual(["hash-extra", "hash-launch"]);
 
-    const launch = await run(
-      Effect.gen(function* () {
-        const repo = yield* ManifestRepo;
-        return yield* repo.findLaunchAssetForUpdate({ updateId: "upd-2" });
-      }),
-    );
+    const findLaunch = async (ofProjectId: string) =>
+      run(
+        Effect.gen(function* () {
+          const repo = yield* ManifestRepo;
+          return yield* repo.findLaunchAssetForUpdate({
+            projectId: ofProjectId,
+            updateId: "upd-2",
+          });
+        }),
+      );
+    // A bundle URL that names another project must not serve this one's bundle.
+    await expect(findLaunch("another-project")).resolves.toBeNull();
+    const launch = await findLaunch(PROJECT_ID);
     expect(launch).toStrictEqual({
       hash: "hash-launch",
       r2_key: "assets/hash-launch",

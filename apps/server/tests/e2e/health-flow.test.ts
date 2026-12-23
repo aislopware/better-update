@@ -1,6 +1,6 @@
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
-const { get } = setupE2EWorker(".wrangler/state/e2e-health");
+const { get } = setupE2EWorker();
 
 describe("Public health endpoint", () => {
   it("returns 200 with status=ok and an ISO timestamp", async () => {

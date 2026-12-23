@@ -1,6 +1,6 @@
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
-const { del, get, parseCookies, post } = setupE2EWorker(".wrangler/state/e2e-mgmt");
+const { del, get, parseCookies, post } = setupE2EWorker();
 
 // ── Management API happy path ─────────────────────────────────────
 

@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto";
-
 import { buildManifest } from "@better-update/expo-protocol";
 
 import {
@@ -7,19 +5,20 @@ import {
   TEST_CODE_SIGNING_CERTIFICATE_PEM,
 } from "../helpers/code-signing-fixture";
 import { seedAssetObject, setupE2EWorker } from "../helpers/e2e-worker-pool";
+import { testAsset } from "../helpers/test-asset";
 
 // E2E coverage for the publish-time code-signing verification gate + Gap-D
 // render. Authored per repo policy; do NOT auto-run (slow). Mirrors the
 // vitest-plugin harness used by manifest-serving.test.ts / updates-flow.
-const { get, parseCookies, post, postNoBody } = setupE2EWorker(".wrangler/state/e2e-code-signing");
+const { get, parseCookies, post, postNoBody } = setupE2EWorker();
 
 // PUBLIC_API_URL the worker serves + negotiates from (a `vars` entry in cloudflare.config.ts).
 const PUBLIC_API_URL = "https://updates.example.com";
 const ASSET_CDN_URL = "https://assets.updates.example.com";
 
 const launchContent = "console.log('signed bundle')";
-const launchHash = createHash("sha256").update(launchContent).digest("base64url");
-const launchContentChecksum = createHash("sha256").update(launchContent).digest("base64url");
+const launchAsset = testAsset(launchContent);
+const { hash: launchHash, contentChecksum: launchContentChecksum } = launchAsset;
 
 interface MultipartPart {
   readonly headers: Record<string, string>;
@@ -123,14 +122,7 @@ describe("Code-signing publish verification (E2E)", () => {
       "/api/assets/upload",
       {
         projectId,
-        assets: [
-          {
-            hash: launchHash,
-            contentType: "application/javascript",
-            fileExt: "js",
-            contentChecksum: launchContentChecksum,
-          },
-        ],
+        assets: [launchAsset],
       },
       { cookie: cookies },
     );

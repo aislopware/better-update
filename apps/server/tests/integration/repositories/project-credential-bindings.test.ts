@@ -102,6 +102,18 @@ describe(ProjectCredentialBindingRepo, () => {
     expect(byResource["ks-1"]).toStrictEqual(["proj-bind-a"]);
     // Other types never bleed in.
     expect(byResource["team-1"]).toBeUndefined();
+
+    const bindings = await withRepo((repo) =>
+      repo.bindingsByResource({
+        organizationId: "org-bind-1",
+        resourceType: "androidUploadKeystore",
+      }),
+    );
+    expect(bindings.get("ks-1")).toStrictEqual({
+      projectIds: ["proj-bind-a"],
+      projects: [{ id: "proj-bind-a", name: "Bind A" }],
+      allProjects: false,
+    });
   });
 
   it("unbind removes exactly one binding and reports a missing one as false", async () => {
@@ -217,10 +229,11 @@ describe(ProjectCredentialBindingRepo, () => {
       [...(byResource["key-all"] ?? [])].toSorted((left, right) => left.localeCompare(right)),
     ).toStrictEqual(["proj-bind-a", "proj-bind-b", "proj-bind-late"]);
 
-    const allIds = await withRepo((repo) =>
-      repo.allProjectsResourceIds({ organizationId: "org-bind-1", resourceType: "ascApiKey" }),
+    // Names are for explicit bindings only: org-wide needs no per-project list.
+    const bindings = await withRepo((repo) =>
+      repo.bindingsByResource({ organizationId: "org-bind-1", resourceType: "ascApiKey" }),
     );
-    expect(allIds).toStrictEqual(["key-all"]);
+    expect(bindings.get("key-all")).toMatchObject({ allProjects: true, projects: [] });
   });
 
   it("listByProject surfaces the org-wide entry once, shadowing an explicit row", async () => {

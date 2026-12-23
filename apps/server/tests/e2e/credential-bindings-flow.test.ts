@@ -2,7 +2,7 @@
 import { credentialEnvelope } from "../helpers/credential-envelope";
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
-const { del, get, parseCookies, post, put } = setupE2EWorker(".wrangler/state/e2e-cred-bindings");
+const { del, get, parseCookies, post, put } = setupE2EWorker();
 
 const TEAM = "BINDT12345";
 

@@ -7,6 +7,8 @@ import {
 } from "../../../src/repositories/project-members";
 import { runWithLayerAndEnv } from "../../helpers/runtime";
 
+import type { ProjectMemberRepository } from "../../../src/repositories/project-members";
+
 const run = async <Ret, Err>(effect: Effect.Effect<Ret, Err, ProjectMemberRepo>) =>
   runWithLayerAndEnv(effect, ProjectMemberRepoLive, env);
 
@@ -107,7 +109,7 @@ describe("ProjectMemberRepo — D1 integration", () => {
     });
   });
 
-  it("remove reports whether a row matched; removeAllForPrincipal sweeps the org", async () => {
+  it("remove reports whether a row matched", async () => {
     const removed = await run(
       Effect.gen(function* () {
         const repo = yield* ProjectMemberRepo;
@@ -133,25 +135,15 @@ describe("ProjectMemberRepo — D1 integration", () => {
       }),
     );
     expect(removedAgain).toBe(false);
-
-    await run(
-      Effect.gen(function* () {
-        const repo = yield* ProjectMemberRepo;
-        yield* repo.removeAllForPrincipal({
-          organizationId: ORG,
-          principalType: "member",
-          principalId: "pm-member",
-        });
-        const roles = yield* repo.rolesForPrincipal({
-          organizationId: ORG,
-          principalType: "member",
-          principalId: "pm-member",
-        });
-        expect(roles).toStrictEqual({});
-      }),
-    );
   });
 });
+
+const findSummary = (repo: ProjectMemberRepository, principalId: string) =>
+  repo
+    .membershipSummariesByOrg({ organizationId: ORG })
+    .pipe(
+      Effect.map((summaries) => summaries.find((summary) => summary.principalId === principalId)),
+    );
 
 describe("org-wide (all projects) membership — D1 integration", () => {
   it("expands to every project, merging max with explicit rows", async () => {
@@ -182,12 +174,6 @@ describe("org-wide (all projects) membership — D1 integration", () => {
         });
         // proj-1 keeps the HIGHER explicit role; proj-2 gets the org-wide one.
         expect(roles).toStrictEqual({ "pm-proj-1": "maintainer", "pm-proj-2": "developer" });
-        const orgWideRole = yield* repo.findAllProjects({
-          organizationId: ORG,
-          principalType: "member",
-          principalId: "pm-member-2",
-        });
-        expect(orgWideRole).toBe("developer");
       }),
     );
   });
@@ -246,12 +232,8 @@ describe("org-wide (all projects) membership — D1 integration", () => {
           role: "reporter",
           now: NOW,
         });
-        const updated = yield* repo.findAllProjects({
-          organizationId: ORG,
-          principalType: "member",
-          principalId: "pm-member-2",
-        });
-        expect(updated).toBe("reporter");
+        const updated = yield* findSummary(repo, "pm-member-2");
+        expect(updated?.allProjectsRole).toBe("reporter");
 
         const removed = yield* repo.removeAllProjects({
           organizationId: ORG,
@@ -277,36 +259,36 @@ describe("org-wide (all projects) membership — D1 integration", () => {
     );
   });
 
-  it("removeAllForPrincipal sweeps the org-wide row too", async () => {
-    await run(
+  it("stores no role for someone who is not a member of the organization", async () => {
+    const upserts = (principalId: string, organizationId: string) =>
       Effect.gen(function* () {
         const repo = yield* ProjectMemberRepo;
-        yield* repo.upsertAllProjects({
-          id: "pm2-org-c",
-          organizationId: ORG,
-          principalType: "member",
-          principalId: "pm-member-2",
-          role: "developer",
-          now: NOW,
-        });
-        yield* repo.removeAllForPrincipal({
-          organizationId: ORG,
-          principalType: "member",
-          principalId: "pm-member-2",
-        });
-        const orgWideRole = yield* repo.findAllProjects({
-          organizationId: ORG,
-          principalType: "member",
-          principalId: "pm-member-2",
-        });
-        expect(orgWideRole).toBeNull();
-        const roles = yield* repo.rolesForPrincipal({
-          organizationId: ORG,
-          principalType: "member",
-          principalId: "pm-member-2",
-        });
-        expect(roles).toStrictEqual({});
-      }),
-    );
+        const target = { organizationId, principalType: "member", principalId, now: NOW } as const;
+        return [
+          yield* repo.upsert({
+            ...target,
+            id: `pm-late-${principalId}`,
+            projectId: "pm-proj-1",
+            role: "developer",
+          }),
+          yield* repo.upsertAllProjects({
+            ...target,
+            id: `opm-late-${principalId}`,
+            role: "developer",
+          }),
+        ];
+      });
+    // Removed between the caller's check and this write.
+    await env.DB.prepare(`DELETE FROM "member" WHERE "id" = 'pm-member'`).run();
+
+    await expect(run(upserts("pm-member", ORG))).resolves.toStrictEqual([false, false]);
+    await expect(run(upserts("pm-member-2", "pm-org-other"))).resolves.toStrictEqual([
+      false,
+      false,
+    ]);
+    const { results } = await env.DB.prepare(
+      `SELECT "id" FROM "project_member" WHERE "id" LIKE 'pm-late-%' UNION ALL SELECT "id" FROM "org_project_member" WHERE "id" LIKE 'opm-late-%'`,
+    ).all();
+    expect(results).toStrictEqual([]);
   });
 });

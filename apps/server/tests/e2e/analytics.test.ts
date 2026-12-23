@@ -1,6 +1,9 @@
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
-const { get, parseCookies, post } = setupE2EWorker(".wrangler/state/e2e-analytics");
+// Well-formed, so that it is looked up: a malformed id is answered without a query.
+const UPDATE_ID = "11111111-2222-4333-8444-555555555555";
+
+const { get, parseCookies, post } = setupE2EWorker();
 
 // ── Analytics endpoints ──────────────────────────────────────────
 
@@ -59,7 +62,7 @@ describe("Analytics endpoints", () => {
 
   it("GET /api/analytics/updates rejects unauthenticated requests", async () => {
     const response = await get(
-      `/api/analytics/updates?projectId=${projectId}&updateId=test-update`,
+      `/api/analytics/updates?projectId=${projectId}&updateId=${UPDATE_ID}`,
     );
     expect(response.status).toBe(401);
   });
@@ -81,8 +84,8 @@ describe("Analytics endpoints", () => {
 
   // ── Authenticated responses ───────────────────────────────────
   //
-  // The e2e worker has no Analytics Engine read credential, so every query
-  // fails and each endpoint answers 200 with zeros and `unavailable: true`.
+  // The test pool answers the Analytics Engine API itself, with a 403, so every
+  // query fails and each endpoint answers 200 with zeros and `unavailable: true`.
   // That degradation is the contract these assert: analytics never fails the
   // request, and it never claims the dataset was empty when it was never read.
 
@@ -94,11 +97,12 @@ describe("Analytics endpoints", () => {
     const body = await response.json();
     expect(body).toHaveProperty("updates");
     expect(Array.isArray(body.updates)).toBe(true);
+    expect(body.unavailable).toBe(true);
   });
 
   it("GET /api/analytics/updates returns valid shape", async () => {
     const response = await get(
-      `/api/analytics/updates?projectId=${projectId}&updateId=test-update`,
+      `/api/analytics/updates?projectId=${projectId}&updateId=${UPDATE_ID}`,
       { cookie: cookies },
     );
     expect(response.status).toBe(200);
@@ -107,6 +111,7 @@ describe("Analytics endpoints", () => {
     expect(body).toHaveProperty("totalRequests");
     expect(body).toHaveProperty("byResponseType");
     expect(body).toHaveProperty("timeSeries");
+    expect(body.unavailable).toBe(true);
   });
 
   it("GET /api/analytics/channels returns valid shape", async () => {
@@ -119,6 +124,7 @@ describe("Analytics endpoints", () => {
     expect(body).toHaveProperty("channel");
     expect(body).toHaveProperty("totalRequests");
     expect(body).toHaveProperty("responseTypeDistribution");
+    expect(body.unavailable).toBe(true);
   });
 
   it("GET /api/analytics/platforms returns valid shape", async () => {
@@ -129,6 +135,7 @@ describe("Analytics endpoints", () => {
     const body = await response.json();
     expect(body).toHaveProperty("platforms");
     expect(Array.isArray(body.platforms)).toBe(true);
+    expect(body.unavailable).toBe(true);
   });
 
   it("GET /api/analytics/downloads returns valid shape", async () => {
@@ -142,6 +149,7 @@ describe("Analytics endpoints", () => {
     expect(body).toHaveProperty("fullDownloads");
     expect(body).toHaveProperty("bytesServed");
     expect(body).toHaveProperty("patchEligibleRequests");
+    expect(body.unavailable).toBe(true);
   });
 
   it("reports an unreadable Analytics Engine as unavailable rather than empty", async () => {

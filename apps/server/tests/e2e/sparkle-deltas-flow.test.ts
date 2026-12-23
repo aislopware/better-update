@@ -2,9 +2,10 @@ import { createHash } from "node:crypto";
 
 import { env } from "cloudflare:workers";
 
+import { callWith, interleave, withLostReply } from "../helpers/binding-faults";
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
-const { del, get, parseCookies, post } = setupE2EWorker(".wrangler/state/e2e-sparkle-deltas");
+const { del, get, parseCookies, post } = setupE2EWorker();
 
 /**
  * Sparkle binary deltas through the real Worker + D1: reserving and
@@ -192,7 +193,8 @@ describe("Sparkle deltas flow", () => {
     const again = await post(`/api/builds/${buildId}/sparkle-deltas/complete`, body, {
       cookie: cookies,
     });
-    expect(again.status).toBe(404);
+    expect(again.status).toBe(200);
+    await expect(again.json()).resolves.toStrictEqual(delta);
 
     const list = await get(`/api/builds/${buildId}/sparkle-deltas`, { cookie: cookies });
     expect(list.status).toBe(200);
@@ -257,6 +259,58 @@ describe("Sparkle deltas flow", () => {
 
     const after = await get(`/api/builds/${buildId}/sparkle-deltas`, { cookie: cookies });
     await expect(after.json()).resolves.toMatchObject({ items: [{ id: second.id }] });
+  });
+
+  it("deletes the old object when a replacement is completed again after a lost answer", async () => {
+    const before = await get(`/api/builds/${buildId}/sparkle-deltas`, { cookie: cookies });
+    const {
+      items: [replaced],
+    } = await before.json<{ items: { id: string }[] }>();
+    const replacedKey = await storedKey(replaced?.id ?? "");
+    await env.BUILD_BUCKET.put(replacedKey, "old patch");
+
+    const body = deltaBody("130", "the smallest patch from 130");
+    const reserved = await post(
+      `/api/builds/${buildId}/sparkle-deltas`,
+      { ...body, edSignature: deltaSignature },
+      { cookie: cookies },
+    );
+    expect(reserved.status).toBe(201);
+    const complete = async () =>
+      post(`/api/builds/${buildId}/sparkle-deltas/complete`, body, { cookie: cookies });
+    const lost = await withLostReply(callWith('insert into "desktop_build_deltas"'), complete);
+    expect(lost.status).toBe(500);
+
+    const completed = await complete();
+    expect(completed.status).toBe(200);
+    const { id } = await completed.json<{ id: string }>();
+    expect(id).not.toBe(replaced?.id);
+    await expect(env.BUILD_BUCKET.head(replacedKey)).resolves.toBeNull();
+  });
+
+  it("answers 404 when the build is deleted before its delta is stored", async () => {
+    const build = await completedBuild({
+      platform: "macos",
+      distribution: "developer-id",
+      artifactFormat: "zip",
+      appVersion: "1.3.0",
+      buildNumber: "130",
+    });
+    const body = deltaBody("120", "patch from 120");
+    const reserved = await post(
+      `/api/builds/${build.id}/sparkle-deltas`,
+      { ...body, edSignature: deltaSignature },
+      { cookie: cookies },
+    );
+    expect(reserved.status).toBe(201);
+    const [completed, deleted] = await interleave(
+      callWith('insert into "desktop_build_deltas"'),
+      async () =>
+        post(`/api/builds/${build.id}/sparkle-deltas/complete`, body, { cookie: cookies }),
+      async () => del(`/api/builds/${build.id}`, { cookie: cookies }),
+    );
+    expect(deleted.status).toBe(200);
+    expect(completed.status).toBe(404);
   });
 
   it("deletes a build's deltas with the build", async () => {

@@ -1,6 +1,6 @@
-/* eslint-disable no-await-in-loop -- fixture rows are seeded serially so the build → artifact → blob chain exists before the next iteration writes. */
 import { env } from "cloudflare:workers";
 
+import { GC_BATCH_SIZE } from "../../src/domain/gc-utils";
 import { handleBuildGc } from "../../src/handlers/build-gc";
 
 // Integration tests for the BUILD-artifact retention reaper against the real
@@ -34,38 +34,26 @@ const insertOrg = async (id: string, slug: string) =>
     .bind(id, slug)
     .run();
 
-const insertBuild = async (params: {
+const buildStatement = (params: {
   readonly id: string;
   readonly projectId: string;
   readonly profile: string;
   readonly createdAt: string;
-  readonly platform?: string;
-  readonly distribution?: string;
 }) =>
   env.DB.prepare(
-    `INSERT INTO "builds" ("id", "project_id", "platform", "profile", "distribution", "metadata_json", "created_at") VALUES (?, ?, ?, ?, ?, '{}', ?)`,
-  )
-    .bind(
-      params.id,
-      params.projectId,
-      params.platform ?? "ios",
-      params.profile,
-      params.distribution ?? "development",
-      params.createdAt,
-    )
-    .run();
+    `INSERT INTO "builds" ("id", "project_id", "platform", "profile", "distribution", "metadata_json", "created_at") VALUES (?, ?, 'ios', ?, 'development', '{}', ?)`,
+  ).bind(params.id, params.projectId, params.profile, params.createdAt);
 
-const insertArtifact = async (
-  buildId: string,
-  r2Key: string,
-  createdAt: string,
-  format = "tar.gz",
-) =>
+const insertBuild = async (params: Parameters<typeof buildStatement>[0]) =>
+  buildStatement(params).run();
+
+const artifactStatement = (buildId: string, r2Key: string, createdAt: string) =>
   env.DB.prepare(
-    `INSERT INTO "build_artifacts" ("build_id", "r2_key", "format", "content_type", "byte_size", "sha256", "created_at") VALUES (?, ?, ?, 'application/octet-stream', 1024, ?, ?)`,
-  )
-    .bind(buildId, r2Key, format, `sha-${buildId}`, createdAt)
-    .run();
+    `INSERT INTO "build_artifacts" ("build_id", "r2_key", "format", "content_type", "byte_size", "sha256", "created_at") VALUES (?, ?, 'tar.gz', 'application/octet-stream', 1024, ?, ?)`,
+  ).bind(buildId, r2Key, `sha-${buildId}`, createdAt);
+
+const insertArtifact = async (...args: Parameters<typeof artifactStatement>) =>
+  artifactStatement(...args).run();
 
 const putBlob = async (r2Key: string) => env.BUILD_BUCKET.put(r2Key, new Uint8Array([1]));
 
@@ -93,14 +81,18 @@ describe("build-gc reaper (real D1 + R2)", () => {
   const bPrev14 = `bgc-prev-14-${suffix}`;
   const bDev14 = `bgc-dev-14-${suffix}`;
   const bOther = `bgc-other-${suffix}`;
-  const bDevBatch = Array.from({ length: 5 }, (_, index) => `bgc-dev-batch-${index}-${suffix}`);
+  // One more than a batch, so a reaper that stops after the first leaves some.
+  const bDevBatch = Array.from(
+    { length: GC_BATCH_SIZE + 1 },
+    (_, index) => `bgc-dev-batch-${index}-${suffix}`,
+  );
 
   const keyProdOld = `builds/${projectId}/${bProdOld}.tar.gz`;
   const keyProdRecent = `builds/${projectId}/${bProdRecent}.tar.gz`;
   const keyPrev14 = `builds/${projectId}/${bPrev14}.tar.gz`;
   const keyDev14 = `builds/${projectId}/${bDev14}.tar.gz`;
   const keyOther = `builds/${projectId}/${bOther}.tar.gz`;
-  const keyDevBatch = bDevBatch.map((id) => `builds/${projectId}/${id}.tar.gz`);
+  const devBatchPrefix = `builds/${projectId}/bgc-dev-batch-`;
 
   beforeAll(async () => {
     await insertOrg(orgId, `bgc-org-${suffix}`);
@@ -131,17 +123,13 @@ describe("build-gc reaper (real D1 + R2)", () => {
     await insertArtifact(bOther, keyOther, OLD);
     await putBlob(keyOther);
 
-    // Five old development builds — exercises the iterate/while-hasMore batch loop.
-    for (let index = 0; index < bDevBatch.length; index += 1) {
-      await insertBuild({
-        id: bDevBatch[index]!,
-        projectId,
-        profile: "development",
-        createdAt: OLD,
-      });
-      await insertArtifact(bDevBatch[index]!, keyDevBatch[index]!, OLD);
-      await putBlob(keyDevBatch[index]!);
-    }
+    await env.DB.batch(
+      bDevBatch.flatMap((id) => [
+        buildStatement({ id, projectId, profile: "development", createdAt: OLD }),
+        artifactStatement(id, `builds/${projectId}/${id}.tar.gz`, OLD),
+      ]),
+    );
+    await Promise.all(bDevBatch.map(async (id) => putBlob(`builds/${projectId}/${id}.tar.gz`)));
   });
 
   it("reaps an old production build artifact (>90d): R2 blob + artifact row gone, builds row kept", async () => {
@@ -177,12 +165,15 @@ describe("build-gc reaper (real D1 + R2)", () => {
     await expect(artifactRow(bOther)).resolves.not.toBeNull();
   });
 
-  it("batch-reaps many old builds in one profile (covers the iterate batch loop)", async () => {
-    // All five old development builds reaped: artifact rows + R2 blobs gone.
-    for (let index = 0; index < bDevBatch.length; index += 1) {
-      await expect(env.BUILD_BUCKET.get(keyDevBatch[index]!)).resolves.toBeNull();
-      await expect(artifactRow(bDevBatch[index]!)).resolves.toBeNull();
-    }
+  it("reaps more old builds of one profile than fit in a batch", async () => {
+    const remaining = await env.DB.prepare(
+      `SELECT count(*) AS "count" FROM "build_artifacts" WHERE "r2_key" LIKE ?`,
+    )
+      .bind(`${devBatchPrefix}%`)
+      .first("count");
+    expect(remaining).toBe(0);
+    const { objects } = await env.BUILD_BUCKET.list({ prefix: devBatchPrefix });
+    expect(objects).toStrictEqual([]);
   });
 
   it("is idempotent: a second run deletes nothing new and does not throw", async () => {

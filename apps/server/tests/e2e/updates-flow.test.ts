@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto";
-
 import { Effect } from "effect";
 
 import {
@@ -7,10 +5,9 @@ import {
   TEST_CODE_SIGNING_CERTIFICATE_PEM,
 } from "../helpers/code-signing-fixture";
 import { seedAssetObject, setupE2EWorker } from "../helpers/e2e-worker-pool";
+import { testAsset } from "../helpers/test-asset";
 
-const { del, get, parseCookies, patch, post, postNoBody } = setupE2EWorker(
-  ".wrangler/state/e2e-updates",
-);
+const { del, get, parseCookies, patch, post, postNoBody } = setupE2EWorker();
 
 // ── Helpers ───────────────────────────────────────────────────────
 
@@ -77,9 +74,12 @@ describe("Updates & Assets API flow", () => {
   const firstAssetContent = "console.log('hello')";
   const secondAssetContent = "console.log('world')";
   const apiKeyAssetContent = "hello";
-  const firstAssetHash = createHash("sha256").update(firstAssetContent).digest("base64url");
-  const secondAssetHash = createHash("sha256").update(secondAssetContent).digest("base64url");
-  const apiKeyAssetHash = createHash("sha256").update(apiKeyAssetContent).digest("base64url");
+  const firstAsset = testAsset(firstAssetContent);
+  const secondAsset = testAsset(secondAssetContent);
+  const apiKeyAsset = testAsset(apiKeyAssetContent, { contentType: "text/plain", fileExt: "txt" });
+  const { hash: firstAssetHash } = firstAsset;
+  const { hash: secondAssetHash } = secondAsset;
+  const { hash: apiKeyAssetHash } = apiKeyAsset;
 
   // ── Section 1: Auth bootstrap ──────────────────────────────────
 
@@ -214,10 +214,7 @@ describe("Updates & Assets API flow", () => {
       "/api/assets/upload",
       {
         projectId,
-        assets: [
-          { hash: firstAssetHash, contentType: "application/javascript", fileExt: "js" },
-          { hash: secondAssetHash, contentType: "application/javascript", fileExt: "js" },
-        ],
+        assets: [firstAsset, secondAsset],
       },
       { cookie: cookies },
     );
@@ -243,14 +240,13 @@ describe("Updates & Assets API flow", () => {
   });
 
   it("rejects update creation while an asset is only registered but not uploaded", async () => {
-    const pendingAssetContent = "console.log('pending')";
-    const pendingAssetHash = createHash("sha256").update(pendingAssetContent).digest("base64url");
+    const pendingAsset = testAsset("console.log('pending')");
 
     const registerResponse = await post(
       "/api/assets/upload",
       {
         projectId,
-        assets: [{ hash: pendingAssetHash, contentType: "application/javascript", fileExt: "js" }],
+        assets: [pendingAsset],
       },
       { cookie: cookies },
     );
@@ -266,7 +262,7 @@ describe("Updates & Assets API flow", () => {
         message: "Pending asset publish",
         groupId: "group-pending-asset",
         metadata: {},
-        assets: [{ hash: pendingAssetHash, key: "bundles/pending.js", isLaunch: true }],
+        assets: [{ hash: pendingAsset.hash, key: "bundles/pending.js", isLaunch: true }],
       },
       { cookie: cookies },
     );
@@ -307,10 +303,7 @@ describe("Updates & Assets API flow", () => {
       "/api/assets/upload",
       {
         projectId,
-        assets: [
-          { hash: firstAssetHash, contentType: "application/javascript", fileExt: "js" },
-          { hash: secondAssetHash, contentType: "application/javascript", fileExt: "js" },
-        ],
+        assets: [firstAsset, secondAsset],
       },
       { cookie: cookies },
     );
@@ -557,6 +550,11 @@ describe("Updates & Assets API flow", () => {
     expect(response.status).toBe(200);
     const body = await response.json();
     expect(body.items).toHaveLength(2);
+
+    const empty = await get(`/api/updates?projectId=${projectId}&branchId=${rollbackBranchId}`, {
+      cookie: cookies,
+    });
+    await expect(empty.json()).resolves.toMatchObject({ items: [], total: 0 });
   });
 
   it("lists updates filtered by platform", async () => {
@@ -753,7 +751,7 @@ describe("Updates & Assets API flow", () => {
       runtimeVersion: "1.0.0",
       launchAsset: {
         key: "bundles/ios.js",
-        hash: firstAssetHash,
+        hash: firstAsset.contentChecksum,
         url: `https://assets.example.com/assets/${firstAssetHash}`,
       },
       assets: [],
@@ -769,7 +767,14 @@ describe("Updates & Assets API flow", () => {
         message: "Signed source",
         groupId: "group-signed-source",
         metadata: {},
-        assets: [{ hash: firstAssetHash, key: "bundles/ios.js", isLaunch: true }],
+        assets: [
+          {
+            hash: firstAssetHash,
+            key: "bundles/ios.js",
+            isLaunch: true,
+            contentChecksum: firstAsset.contentChecksum,
+          },
+        ],
         manifestBody,
         // Publish-time verification now rejects unverifiable signatures, so sign
         // the exact manifest body with the test fixture key + cert.
@@ -806,21 +811,23 @@ describe("Updates & Assets API flow", () => {
   // live on the destination (production → main) tuple: the server stamps DB
   // created_at = this served commitTime (publishCreatedAt invariant) and the
   // clock-skew guard rejects a republish that is not the newest, so a real CLI
-  // re-stamps it to publish time. A far-future sentinel stands in for "now" here
-  // (the prior main/ios/1.0.0 updates are stamped at the test's wall clock).
-  const replacementManifestBody = JSON.stringify({
-    id: "6b1d4d69-2e3f-4a9b-8c7d-8e9f0a1b2c3d",
-    createdAt: "2999-01-01T00:00:00.000Z",
-    runtimeVersion: "1.0.0",
-    launchAsset: {
-      key: "bundles/ios.js",
-      hash: firstAssetHash,
-      url: `https://assets.example.com/assets/${firstAssetHash}`,
-    },
-    assets: [],
-  });
+  // re-stamps it to publish time. An hour from now stands in for that here (the
+  // prior main/ios/1.0.0 updates are stamped at the test's wall clock).
+  const replacementId = "6b1d4d69-2e3f-4a9b-8c7d-8e9f0a1b2c3d";
+  let replacementManifestBody = "";
 
   it("rejects a republish whose replacement signature does not verify (400, no row written)", async () => {
+    replacementManifestBody = JSON.stringify({
+      id: replacementId,
+      createdAt: new Date(Date.now() + 3_600_000).toISOString(),
+      runtimeVersion: "1.0.0",
+      launchAsset: {
+        key: "bundles/ios.js",
+        hash: firstAsset.contentChecksum,
+        url: `https://updates.example.com/manifest/${projectId}/bundle/${replacementId}/${firstAssetHash}`,
+      },
+      assets: [],
+    });
     // Sign DIFFERENT bytes than we send → the stored body would not verify.
     const response = await post(
       "/api/updates/republish",
@@ -904,6 +911,7 @@ describe("Updates & Assets API flow", () => {
       }[];
     }>();
     expect(body.updates).toHaveLength(1);
+    expect(body.updates[0]?.id).toBe(replacementId);
     expect(body.updates[0]?.branchId).toBe(mainBranchId);
     expect(body.updates[0]?.signature).toBe(replacementSignature);
     expect(body.updates[0]?.certificateChain).toBe(TEST_CODE_SIGNING_CERTIFICATE_PEM);
@@ -1009,7 +1017,7 @@ describe("Updates & Assets API flow", () => {
       "/api/assets/upload",
       {
         projectId,
-        assets: [{ hash: apiKeyAssetHash, contentType: "text/plain", fileExt: "txt" }],
+        assets: [apiKeyAsset],
       },
       { authorization: `Bearer ${apiKeyValue}` },
     );

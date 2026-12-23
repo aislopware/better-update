@@ -36,51 +36,54 @@ const insertWebhook = async (
 // ── Setup ─────────────────────────────────────────────────────────
 
 beforeAll(async () => {
-  await env.DB.prepare(
+  const insertOrg = env.DB.prepare(
     `INSERT INTO "organization" ("id", "name", "slug", "created_at") VALUES (?, ?, ?, ?)`,
-  )
-    .bind("wh-org", "Webhook Org", "wh-org", "2026-01-01T00:00:00Z")
-    .run();
+  );
+  await env.DB.batch(
+    ["wh-org", "wh-other-org", "wh-list-org"].map((id) =>
+      insertOrg.bind(id, `Org ${id}`, id, "2026-01-01T00:00:00Z"),
+    ),
+  );
   await insertWebhook("wh-1", "wh-org");
-  await insertWebhook("wh-2", "wh-org", { enabled: 0 });
+  await insertWebhook("wh-other", "wh-other-org");
 });
 
 // ── Tests ─────────────────────────────────────────────────────────
 
 describe("WebhookRepo — D1 integration (Kysely + session)", () => {
-  it("inserts a webhook and the row is persisted", async () => {
-    await run(
+  it("inserts a webhook and reads every column back", async () => {
+    const webhook = {
+      id: "wh-inserted",
+      organizationId: "wh-org",
+      projectId: null,
+      name: "Inserted Hook",
+      url: "https://example.com/inserted",
+      secret: "inserted-secret",
+      events: ["build.completed"],
+      enabled: false,
+      createdAt: "2026-02-01T00:00:00Z",
+      updatedAt: "2026-02-02T00:00:00Z",
+    };
+    const stored = await run(
       Effect.gen(function* () {
         const repo = yield* WebhookRepo;
-        yield* repo.insert({
-          id: "wh-inserted",
-          organizationId: "wh-org",
-          projectId: null,
-          name: "Inserted Hook",
-          url: "https://example.com/inserted",
-          secret: "s",
-          events: ["build.finished"],
-          enabled: true,
-          createdAt: "2026-02-01T00:00:00Z",
-          updatedAt: "2026-02-01T00:00:00Z",
-        });
+        yield* repo.insert(webhook);
+        return yield* repo.findById({ id: webhook.id });
       }),
     );
-    const row = await env.DB.prepare(`SELECT "id" FROM "webhooks" WHERE "id" = ?`)
-      .bind("wh-inserted")
-      .first<{ id: string }>();
-    expect(row).toMatchObject({ id: "wh-inserted" });
+    expect(stored).toStrictEqual(webhook);
   });
 
-  it("listByOrg returns all webhooks for the org", async () => {
+  it("listByOrg returns only the org's own webhooks", async () => {
+    await insertWebhook("wh-list-1", "wh-list-org");
+    await insertWebhook("wh-list-2", "wh-list-org", { enabled: 0 });
     const list = await run(
       Effect.gen(function* () {
         const repo = yield* WebhookRepo;
-        return yield* repo.listByOrg({ organizationId: "wh-org" });
+        return yield* repo.listByOrg({ organizationId: "wh-list-org" });
       }),
     );
-    expect(list.length).toBeGreaterThanOrEqual(2);
-    expect(list.every((webhook) => webhook.organizationId === "wh-org")).toBe(true);
+    expect(list.map((webhook) => webhook.id).toSorted()).toStrictEqual(["wh-list-1", "wh-list-2"]);
   });
 
   it("findById returns the mapped model", async () => {
@@ -127,16 +130,29 @@ describe("WebhookRepo — D1 integration (Kysely + session)", () => {
   });
 
   it("delete removes the row and returns the deleted count", async () => {
+    await insertWebhook("wh-deleted", "wh-org");
     const result = await run(
       Effect.gen(function* () {
         const repo = yield* WebhookRepo;
-        return yield* repo.delete({ id: "wh-2", organizationId: "wh-org" });
+        return yield* repo.delete({ id: "wh-deleted", organizationId: "wh-org" });
       }),
     );
     expect(result).toStrictEqual({ deleted: 1 });
     const row = await env.DB.prepare(`SELECT "id" FROM "webhooks" WHERE "id" = ?`)
-      .bind("wh-2")
+      .bind("wh-deleted")
       .first();
     expect(row).toBeNull();
+  });
+
+  it("delete leaves another org's webhook alone", async () => {
+    const { result, kept } = await run(
+      Effect.gen(function* () {
+        const repo = yield* WebhookRepo;
+        const deletion = yield* repo.delete({ id: "wh-other", organizationId: "wh-org" });
+        return { result: deletion, kept: yield* repo.findById({ id: "wh-other" }) };
+      }),
+    );
+    expect(result).toStrictEqual({ deleted: 0 });
+    expect(kept.organizationId).toBe("wh-other-org");
   });
 });

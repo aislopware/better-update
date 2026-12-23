@@ -14,9 +14,7 @@ import { incomingRequest } from "./incoming-request";
  * promises before returning, so background writes (audit logs, etc.) are
  * observable by the next request — these e2e files chain state across requests.
  *
- * The interface mirrors `./e2e-worker` so a test file ports across by swapping
- * only the import. `persistDir` is accepted and ignored for that source
- * compatibility. `putAbsolute` targets an external presigned R2 URL, so it uses
+ * `putAbsolute` targets an external presigned R2 URL, so it uses
  * the runtime's outbound `fetch` (workerd allows subrequests) rather than routing
  * through the worker — used only by `direct-upload-flow.test.ts` on the
  * `e2e-pool-r2` project (R2 binding `remote: true` → real `*-e2e` bucket). Local
@@ -61,6 +59,18 @@ const parseCookies = (response: Response): string =>
     .filter(Boolean)
     .join("; ");
 
+/** The status of a request still under way. */
+export const statusOf = async (request: Promise<Response>): Promise<number> => {
+  const { status } = await request;
+  return status;
+};
+
+/** The parsed body of a request still under way. */
+export const jsonOf = async (request: Promise<JsonResponse>): Promise<JsonBody> => {
+  const response = await request;
+  return response.json();
+};
+
 const jsonRequest = async (
   method: "POST" | "PATCH" | "PUT",
   path: string,
@@ -73,9 +83,8 @@ const jsonRequest = async (
     body: JSON.stringify(body),
   });
 
-export const setupE2EWorker = (_persistDir?: string) => ({
+export const setupE2EWorker = () => ({
   getBaseUrl: () => BASE,
-  getPersistDir: () => "",
   parseCookies,
   get: async (path: string, headers?: Record<string, string>) =>
     dispatch(`${BASE}${path}`, headers ? { headers } : {}),

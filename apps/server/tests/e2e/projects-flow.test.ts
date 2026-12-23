@@ -1,6 +1,8 @@
+import { env } from "cloudflare:workers";
+
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
-const { del, get, parseCookies, patch, post } = setupE2EWorker(".wrangler/state/e2e-projects");
+const { del, get, parseCookies, patch, post } = setupE2EWorker();
 
 // ── Projects API E2E ─────────────────────────────────────────────
 
@@ -406,12 +408,24 @@ describe("Projects API flow", () => {
     cookies = parseCookies(response) || cookies;
   });
 
-  it("deletes the project", async () => {
+  it("deletes the project with its stored objects", async () => {
+    // Patches have no row: once the project is gone nothing could find them.
+    const ownPatch = `patches/${projectId}/1.0.0/ios/a__b.bsdiff`;
+    const sourcemap = `sourcemaps/${organizationId}/${projectId}/update.map`;
+    const otherPatch = "patches/another-project/1.0.0/ios/a__b.bsdiff";
+    await env.ASSETS_BUCKET.put(ownPatch, "x");
+    await env.ASSETS_BUCKET.put(otherPatch, "x");
+    await env.BUILD_BUCKET.put(sourcemap, "x");
+
     const response = await del(`/api/projects/${projectId}`, { cookie: cookies });
     expect(response.status).toBe(200);
     const body = await response.json();
     expect(body).toHaveProperty("deleted");
     expect(body.deleted).toBe(1);
+
+    await expect(env.ASSETS_BUCKET.head(ownPatch)).resolves.toBeNull();
+    await expect(env.BUILD_BUCKET.head(sourcemap)).resolves.toBeNull();
+    await expect(env.ASSETS_BUCKET.head(otherPatch)).resolves.not.toBeNull();
   });
 
   it("confirms deleted project returns 404", async () => {

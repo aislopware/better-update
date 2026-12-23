@@ -4,9 +4,7 @@ import { env } from "cloudflare:workers";
 
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
-const { del, get, parseCookies, patch, post } = setupE2EWorker(
-  ".wrangler/state/e2e-desktop-releases",
-);
+const { del, get, parseCookies, patch, post } = setupE2EWorker();
 
 /**
  * macOS Developer ID releases through the real Worker + D1: the release API
@@ -181,6 +179,22 @@ describe("desktop releases + update feeds flow", () => {
       { cookie: cookies },
     );
     expect(badChannel.status).toBe(400);
+
+    const other = await post(
+      "/api/projects",
+      { name: "Other Desktop Project", slug: "desktop-other" },
+      { cookie: cookies },
+    );
+    const { id: otherProjectId } = await other.json<{ id: string }>();
+    const elsewhere = await post(
+      `/api/projects/${otherProjectId}/desktop-releases`,
+      { buildId: dmgBuildId, channel: "latest", sha512 },
+      { cookie: cookies },
+    );
+    expect(elsewhere.status).toBe(400);
+    await expect(elsewhere.json()).resolves.toMatchObject({
+      message: "The build belongs to another project",
+    });
   });
 
   it("releases a DMG to latest and a staged zip to beta", async () => {
@@ -252,7 +266,7 @@ describe("desktop releases + update feeds flow", () => {
     const bare = await feed("appcast.xml");
     expect(bare.status).toBe(200);
     expect(bare.headers.get("content-type")).toContain("application/rss+xml");
-    expect(bare.headers.get("cache-control")).toBe("public, max-age=60");
+    expect(bare.headers.get("cache-control")).toBe("private, max-age=60");
     const xml = await bare.text();
     expect(xml).toContain("<sparkle:shortVersionString>1.4.0</sparkle:shortVersionString>");
     expect(xml).toContain("<sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>");
@@ -285,12 +299,14 @@ describe("desktop releases + update feeds flow", () => {
     const beta = await feed("beta-mac.yml");
     expect(beta.status).toBe(200);
     expect(beta.headers.get("content-type")).toContain("text/yaml");
+    expect(beta.headers.get("cache-control")).toBe("private, max-age=60");
     const yml = await beta.text();
     expect(yml).toContain('version: "1.5.0"');
     expect(yml).toContain(`path: "download/${zipReleaseId}/Example-Desktop-1.5.0-arm64.zip"`);
     expect(yml).toContain(`sha512: "${sha512}"`);
     expect(yml).toContain("stagingPercentage: 30");
-    expect(yml).toContain('minimumSupportedVersion: "1.5.0"');
+    // Critical, but 70 % of the installs cannot get it yet.
+    expect(yml).not.toContain("minimumSupportedVersion");
     // Nothing for Intel Macs yet: electron-updater gives them non-arm64 files only.
     expect(yml).not.toContain("-x64.zip");
 
@@ -536,6 +552,7 @@ describe("desktop releases + update feeds flow", () => {
     const blockmapOf = async (path: string) => {
       const response = await feed(path);
       expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("private, max-age=300");
       const gunzipped = new Response(
         response.body?.pipeThrough(new DecompressionStream("gzip")) ?? null,
       );

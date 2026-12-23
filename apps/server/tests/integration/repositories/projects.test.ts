@@ -1,8 +1,12 @@
 import { env } from "cloudflare:workers";
 import { Effect, Result } from "effect";
 
+import { BranchRepo, BranchRepoLive } from "../../../src/repositories/branches";
+import { ChannelRepo, ChannelRepoLive } from "../../../src/repositories/channels";
 import { ProjectRepo, ProjectRepoLive } from "../../../src/repositories/projects";
 import { runResultWithLayerAndEnv, runWithLayerAndEnv } from "../../helpers/runtime";
+
+import type { ProjectRepository } from "../../../src/repositories/projects";
 
 // ── Helpers ───────────────────────────────────────────────────────
 
@@ -18,6 +22,14 @@ const insertOrg = async (id: string, slug: string) =>
   )
     .bind(id, `Org ${slug}`, slug, "2026-01-01T00:00:00Z")
     .run();
+
+const insertProject = (
+  repo: ProjectRepository,
+  project: Omit<
+    Parameters<ProjectRepository["insertWithDefaults"]>[0],
+    "maintainerMemberId" | "environments"
+  >,
+) => repo.insertWithDefaults({ ...project, maintainerMemberId: null, environments: [] });
 
 const insertBranch = async (id: string, projectId: string) =>
   env.DB.prepare(
@@ -36,12 +48,12 @@ beforeAll(async () => {
 // ── Tests ─────────────────────────────────────────────────────────
 
 describe("ProjectRepo — D1 integration", () => {
-  describe("insert", () => {
+  describe("insertWithDefaults", () => {
     it("persists a project to D1", async () => {
       await run(
         Effect.gen(function* () {
           const repo = yield* ProjectRepo;
-          yield* repo.insert({
+          yield* insertProject(repo, {
             id: "proj-insert-1",
             organizationId: "org-1",
             name: "My App",
@@ -62,11 +74,132 @@ describe("ProjectRepo — D1 integration", () => {
       expect(row!["last_activity_at"]).toBe("2026-01-01T00:00:00Z");
     });
 
+    it("creates the maintainer row and one branch and channel per environment", async () => {
+      await run(
+        Effect.gen(function* () {
+          const repo = yield* ProjectRepo;
+          yield* repo.insertWithDefaults({
+            id: "proj-defaults",
+            organizationId: "org-1",
+            name: "With Defaults",
+            slug: "with-defaults",
+            createdAt: "2026-01-01T00:00:00Z",
+            maintainerMemberId: "member-creator",
+            environments: [
+              { name: "preview", branchId: "def-b-1", channelId: "def-c-1" },
+              { name: "production", branchId: "def-b-2", channelId: "def-c-2" },
+            ],
+          });
+        }),
+      );
+
+      const members = await env.DB.prepare(
+        `SELECT "principal_id", "role" FROM "project_member" WHERE "project_id" = 'proj-defaults'`,
+      ).all();
+      expect(members.results).toStrictEqual([
+        { principal_id: "member-creator", role: "maintainer" },
+      ]);
+      const channels = await env.DB.prepare(
+        `SELECT c."id", c."name", c."branch_id", b."name" AS "branch", c."is_builtin" AS "channel_builtin",
+                b."is_builtin" AS "branch_builtin"
+         FROM "channels" c JOIN "branches" b ON b."id" = c."branch_id"
+         WHERE c."project_id" = 'proj-defaults' ORDER BY c."name"`,
+      ).all();
+      expect(channels.results).toStrictEqual([
+        {
+          id: "def-c-1",
+          name: "preview",
+          branch_id: "def-b-1",
+          branch: "preview",
+          channel_builtin: 1,
+          branch_builtin: 1,
+        },
+        {
+          id: "def-c-2",
+          name: "production",
+          branch_id: "def-b-2",
+          branch: "production",
+          channel_builtin: 1,
+          branch_builtin: 1,
+        },
+      ]);
+    });
+
+    it("lists the default channels and branches with the last environment first", async () => {
+      await run(
+        Effect.gen(function* () {
+          const repo = yield* ProjectRepo;
+          yield* repo.insertWithDefaults({
+            id: "proj-order",
+            organizationId: "org-1",
+            name: "Ordered",
+            slug: "ordered",
+            createdAt: "2026-01-01T00:00:00Z",
+            maintainerMemberId: null,
+            // Ids that a tie on the creation time would put in another order.
+            environments: [
+              { name: "development", branchId: "order-b-3", channelId: "order-c-2" },
+              { name: "preview", branchId: "order-b-2", channelId: "order-c-3" },
+              { name: "production", branchId: "order-b-1", channelId: "order-c-1" },
+            ],
+          });
+        }),
+      );
+
+      const newestFirst = {
+        projectId: "proj-order",
+        sort: "createdAt",
+        order: "desc",
+        limit: 20,
+        offset: 0,
+      } as const;
+      const channels = await runWithLayerAndEnv(
+        ChannelRepo.pipe(Effect.flatMap((repo) => repo.findByProject(newestFirst))),
+        ChannelRepoLive,
+        env,
+      );
+      const branches = await runWithLayerAndEnv(
+        BranchRepo.pipe(Effect.flatMap((repo) => repo.findByProject(newestFirst))),
+        BranchRepoLive,
+        env,
+      );
+
+      const expected = ["production", "preview", "development"];
+      expect(channels.items.map((channel) => channel.name)).toStrictEqual(expected);
+      expect(branches.items.map((branch) => branch.name)).toStrictEqual(expected);
+    });
+
+    it("writes nothing when a default cannot be created", async () => {
+      const result = await runResult(
+        Effect.gen(function* () {
+          const repo = yield* ProjectRepo;
+          yield* repo.insertWithDefaults({
+            id: "proj-partial",
+            organizationId: "org-1",
+            name: "Partial",
+            slug: "partial",
+            createdAt: "2026-01-01T00:00:00Z",
+            maintainerMemberId: "member-creator",
+            environments: [
+              { name: "preview", branchId: "part-b-1", channelId: "part-c-1" },
+              { name: "production", branchId: "part-b-1", channelId: "part-c-2" },
+            ],
+          });
+        }),
+      );
+
+      expect(Result.isFailure(result)).toBe(true);
+      const project = await env.DB.prepare(`SELECT "id" FROM "projects" WHERE "id" = ?`)
+        .bind("proj-partial")
+        .first();
+      expect(project).toBeNull();
+    });
+
     it("returns Conflict on duplicate slug in same org", async () => {
       await run(
         Effect.gen(function* () {
           const repo = yield* ProjectRepo;
-          yield* repo.insert({
+          yield* insertProject(repo, {
             id: "proj-dup-1",
             organizationId: "org-1",
             name: "First",
@@ -79,7 +212,7 @@ describe("ProjectRepo — D1 integration", () => {
       const result = await runResult(
         Effect.gen(function* () {
           const repo = yield* ProjectRepo;
-          yield* repo.insert({
+          yield* insertProject(repo, {
             id: "proj-dup-2",
             organizationId: "org-1",
             name: "Second",
@@ -99,7 +232,7 @@ describe("ProjectRepo — D1 integration", () => {
       await run(
         Effect.gen(function* () {
           const repo = yield* ProjectRepo;
-          yield* repo.insert({
+          yield* insertProject(repo, {
             id: "proj-fts-trigger",
             organizationId: "org-1",
             name: "Searchable Trigger Project",
@@ -121,6 +254,36 @@ describe("ProjectRepo — D1 integration", () => {
     });
   });
 
+  describe("findByIds", () => {
+    it("reads more projects than one statement can bind", async () => {
+      await insertOrg("org-many", "org-many");
+      const ids = Array.from({ length: 101 }, (_unused, index) => `many-${index}`);
+      await env.DB.batch(
+        ids.map((id) =>
+          env.DB.prepare(
+            `INSERT INTO "projects" ("id", "organization_id", "name", "slug", "created_at")
+             VALUES (?, 'org-many', ?, ?, '2026-01-01T00:00:00Z')`,
+          ).bind(id, `Name ${id}`, id),
+        ),
+      );
+
+      const found = await run(ProjectRepo.use((repo) => repo.findByIds({ ids: [...ids, "gone"] })));
+
+      expect(found.size).toBe(101);
+      expect(found.get("many-100")).toStrictEqual({
+        id: "many-100",
+        organizationId: "org-many",
+        name: "Name many-100",
+      });
+      expect(found.has("gone")).toBe(false);
+    });
+
+    it("returns an empty map for no ids", async () => {
+      const found = await run(ProjectRepo.use((repo) => repo.findByIds({ ids: [] })));
+      expect(found.size).toBe(0);
+    });
+  });
+
   describe("findByOrg", () => {
     beforeAll(async () => {
       // Seed projects for both orgs
@@ -128,21 +291,21 @@ describe("ProjectRepo — D1 integration", () => {
         Effect.gen(function* () {
           const repo = yield* ProjectRepo;
 
-          yield* repo.insert({
+          yield* insertProject(repo, {
             id: "proj-find-1",
             organizationId: "org-1",
             name: "Org1 App A",
             slug: "org1-app-a",
             createdAt: "2026-01-01T00:00:00Z",
           });
-          yield* repo.insert({
+          yield* insertProject(repo, {
             id: "proj-find-2",
             organizationId: "org-1",
             name: "Org1 App B",
             slug: "org1-app-b",
             createdAt: "2026-01-02T00:00:00Z",
           });
-          yield* repo.insert({
+          yield* insertProject(repo, {
             id: "proj-find-3",
             organizationId: "org-1",
             name: "Org1 App C",
@@ -150,7 +313,7 @@ describe("ProjectRepo — D1 integration", () => {
             createdAt: "2026-01-03T00:00:00Z",
           });
 
-          yield* repo.insert({
+          yield* insertProject(repo, {
             id: "proj-find-4",
             organizationId: "org-2",
             name: "Org2 App",
@@ -245,21 +408,21 @@ describe("ProjectRepo — D1 integration", () => {
       await run(
         Effect.gen(function* () {
           const repo = yield* ProjectRepo;
-          yield* repo.insert({
+          yield* insertProject(repo, {
             id: "sort-c",
             organizationId: "org-sort",
             name: "charlie",
             slug: "sort-charlie",
             createdAt: "2026-01-03T00:00:00Z",
           });
-          yield* repo.insert({
+          yield* insertProject(repo, {
             id: "sort-a",
             organizationId: "org-sort",
             name: "Alpha",
             slug: "sort-alpha",
             createdAt: "2026-01-01T00:00:00Z",
           });
-          yield* repo.insert({
+          yield* insertProject(repo, {
             id: "sort-b",
             organizationId: "org-sort",
             name: "bravo",
@@ -292,21 +455,21 @@ describe("ProjectRepo — D1 integration", () => {
       await run(
         Effect.gen(function* () {
           const repo = yield* ProjectRepo;
-          yield* repo.insert({
+          yield* insertProject(repo, {
             id: "fts-mobile",
             organizationId: "org-fts",
             name: "Mobile Banking",
             slug: "mobile-banking",
             createdAt: "2026-01-01T00:00:00Z",
           });
-          yield* repo.insert({
+          yield* insertProject(repo, {
             id: "fts-web",
             organizationId: "org-fts",
             name: "Web Dashboard",
             slug: "web-dashboard",
             createdAt: "2026-01-02T00:00:00Z",
           });
-          yield* repo.insert({
+          yield* insertProject(repo, {
             id: "fts-api",
             organizationId: "org-fts",
             name: "Public API",
@@ -355,7 +518,7 @@ describe("ProjectRepo — D1 integration", () => {
       expect(result.items[0]?.id).toBe("fts-web");
     });
 
-    it("falls back to LIKE for short queries (<3 chars)", async () => {
+    it("falls back to a substring scan for short queries (<3 chars)", async () => {
       const result = await run(
         Effect.gen(function* () {
           const repo = yield* ProjectRepo;
@@ -420,7 +583,7 @@ describe("ProjectRepo — D1 integration", () => {
       await run(
         Effect.gen(function* () {
           const repo = yield* ProjectRepo;
-          yield* repo.insert({
+          yield* insertProject(repo, {
             id: "bump-proj",
             organizationId: "org-bump",
             name: "Bump Project",
@@ -498,14 +661,14 @@ describe("ProjectRepo — D1 integration", () => {
       await run(
         Effect.gen(function* () {
           const repo = yield* ProjectRepo;
-          yield* repo.insert({
+          yield* insertProject(repo, {
             id: "delete-fts-proj",
             organizationId: "org-1",
             name: "Doomed Project",
             slug: "doomed-project",
             createdAt: "2026-01-01T00:00:00Z",
           });
-          yield* repo.delete({ id: "delete-fts-proj" });
+          yield* repo.delete({ id: "delete-fts-proj", organizationId: "org-1" });
         }),
       );
 
@@ -521,7 +684,7 @@ describe("ProjectRepo — D1 integration", () => {
       await run(
         Effect.gen(function* () {
           const repo = yield* ProjectRepo;
-          yield* repo.insert({
+          yield* insertProject(repo, {
             id: "rename-fts-proj",
             organizationId: "org-1",
             name: "Original Name",
@@ -547,14 +710,14 @@ describe("ProjectRepo — D1 integration", () => {
       await run(
         Effect.gen(function* () {
           const repo = yield* ProjectRepo;
-          yield* repo.insert({
+          yield* insertProject(repo, {
             id: "arch-active",
             organizationId: "org-arch",
             name: "Active App",
             slug: "arch-active",
             createdAt: "2026-01-01T00:00:00Z",
           });
-          yield* repo.insert({
+          yield* insertProject(repo, {
             id: "arch-archived",
             organizationId: "org-arch",
             name: "Archived App",

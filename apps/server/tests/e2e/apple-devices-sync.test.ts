@@ -1,7 +1,7 @@
 import { credentialEnvelope } from "../helpers/credential-envelope";
 import { setupE2EWorker } from "../helpers/e2e-worker-pool";
 
-const { get, parseCookies, post } = setupE2EWorker(".wrangler/state/e2e-apple-devices-sync");
+const { get, parseCookies, post } = setupE2EWorker();
 
 const TEAM_IDENTIFIER = "SYNCTEAM01";
 const EXISTING_UDID = "00008030-001c45663c90802e";

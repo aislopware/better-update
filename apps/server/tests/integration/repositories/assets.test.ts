@@ -130,4 +130,69 @@ describe("AssetRepo — D1 integration (Kysely + session)", () => {
       .first<{ byte_size: number }>();
     expect(row?.byte_size).toBe(2048);
   });
+
+  it("replaceMismatched rewrites a row only while it holds the values it replaces", async () => {
+    await seedAsset("hash-bad");
+    const verified = {
+      hash: "hash-bad",
+      contentType: "text/css",
+      fileExt: "css",
+      contentChecksum: "verified-checksum",
+      replaced: { contentType: "application/javascript", contentChecksum: "hash-bad" },
+    };
+    const replaceThenUpload = Effect.gen(function* () {
+      const repo = yield* AssetRepo;
+      yield* repo.replaceMismatched(verified);
+      const replaced = yield* repo.findByHash({ hash: "hash-bad" });
+      yield* repo.updateByteSize({ hash: "hash-bad", byteSize: 77 });
+      // A second publisher that read the bad row before the first one fixed it.
+      yield* repo.replaceMismatched(verified);
+      return { replaced, final: yield* repo.findByHash({ hash: "hash-bad" }) };
+    });
+
+    const { replaced, final } = await run(replaceThenUpload);
+
+    expect(replaced).toMatchObject({
+      contentType: "text/css",
+      fileExt: "css",
+      contentChecksum: "verified-checksum",
+      byteSize: 0,
+    });
+    expect(final?.byteSize).toBe(77);
+  });
+
+  it("findUpdateIdsByHash returns the updates that use an asset, newest first", async () => {
+    await seedAsset("hash-used");
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO "organization" ("id", "name", "slug", "created_at") VALUES ('org-used', 'Used Org', 'used-org', '2026-01-01T00:00:00Z')`,
+      ),
+      env.DB.prepare(
+        `INSERT INTO "projects" ("id", "organization_id", "name", "slug", "created_at") VALUES ('proj-used', 'org-used', 'Used', 'used', '2026-01-01T00:00:00Z')`,
+      ),
+      env.DB.prepare(
+        `INSERT INTO "branches" ("id", "project_id", "name", "created_at") VALUES ('branch-used', 'proj-used', 'main', '2026-01-01T00:00:00Z')`,
+      ),
+      ...["1", "2", "3"].map((day) =>
+        env.DB.prepare(
+          `INSERT INTO "updates" ("id", "branch_id", "runtime_version", "platform", "message", "metadata_json", "group_id", "is_rollback", "created_at") VALUES (?, 'branch-used', '1.0.0', 'ios', 'm', '{}', ?, 0, ?)`,
+        ).bind(`update-${day}`, `group-${day}`, `2026-01-0${day}T00:00:00.000Z`),
+      ),
+      // Two keys of one update may share an asset.
+      ...["a", "b"].map((key) =>
+        env.DB.prepare(
+          `INSERT INTO "update_assets" ("update_id", "asset_key", "asset_hash", "is_launch") SELECT "id", ?, 'hash-used', 0 FROM "updates" WHERE "branch_id" = 'branch-used'`,
+        ).bind(key),
+      ),
+    ]);
+
+    const ids = await run(
+      Effect.gen(function* () {
+        const repo = yield* AssetRepo;
+        return yield* repo.findUpdateIdsByHash({ hash: "hash-used", limit: 2 });
+      }),
+    );
+
+    expect(ids).toStrictEqual(["update-3", "update-2"]);
+  });
 });

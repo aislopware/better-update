@@ -6,7 +6,10 @@ import {
   InstallArtifactRepo,
   InstallArtifactRepoLive,
 } from "../../../src/repositories/install-artifacts";
+import { auditEntryFor } from "../../helpers/audit-entry";
 import { runResultWithLayerAndEnv, runWithLayerAndEnv } from "../../helpers/runtime";
+
+import type { BuildRepository } from "../../../src/repositories/builds";
 
 // ── Helpers ───────────────────────────────────────────────────────
 
@@ -99,6 +102,16 @@ const insertParams = (id: string, projectId: string) => ({
     sha256: "deadbeef",
   },
 });
+
+const deleteBuild = (repo: BuildRepository, id: string) =>
+  repo.deleteById({
+    id,
+    audit: auditEntryFor("org-build", {
+      action: "build.delete",
+      resourceType: "build",
+      resourceId: id,
+    }),
+  });
 
 // ── Setup ─────────────────────────────────────────────────────────
 
@@ -255,7 +268,7 @@ describe("BuildRepo — D1 integration (Kysely + LEFT JOIN)", () => {
     expect(reread.gitDirty).toBe(true);
   });
 
-  it("deleteById returns the artifact key, removes the build, and is NotFound thereafter", async () => {
+  it("deleteById removes the build and is NotFound thereafter", async () => {
     await run(
       Effect.gen(function* () {
         const repo = yield* BuildRepo;
@@ -263,18 +276,20 @@ describe("BuildRepo — D1 integration (Kysely + LEFT JOIN)", () => {
       }),
     );
 
-    const deleted = await run(
+    const keys = await run(
       Effect.gen(function* () {
         const repo = yield* BuildRepo;
-        return yield* repo.deleteById({ id: "b-del" });
+        const owned = yield* repo.findOwnedR2Keys({ id: "b-del" });
+        yield* deleteBuild(repo, "b-del");
+        return owned;
       }),
     );
-    expect(deleted).toStrictEqual({ r2Keys: ["builds/b-del.ipa"] });
+    expect(keys).toStrictEqual(["builds/b-del.ipa"]);
 
     const afterDelete = await runResult(
       Effect.gen(function* () {
         const repo = yield* BuildRepo;
-        return yield* repo.deleteById({ id: "b-del" });
+        return yield* deleteBuild(repo, "b-del");
       }),
     );
     expect(Result.isFailure(afterDelete)).toBe(true);
@@ -283,7 +298,7 @@ describe("BuildRepo — D1 integration (Kysely + LEFT JOIN)", () => {
     }
   });
 
-  it("surfaces an attached universal APK on reads and returns its key on delete", async () => {
+  it("surfaces an attached universal APK on reads and names its key among the owned ones", async () => {
     await run(
       Effect.gen(function* () {
         const repo = yield* BuildRepo;
@@ -311,15 +326,15 @@ describe("BuildRepo — D1 integration (Kysely + LEFT JOIN)", () => {
       sha256: "cafebabe",
     });
 
-    const deleted = await run(
+    const keys = await run(
       Effect.gen(function* () {
         const repo = yield* BuildRepo;
-        return yield* repo.deleteById({ id: "b-apk" });
+        const owned = yield* repo.findOwnedR2Keys({ id: "b-apk" });
+        yield* deleteBuild(repo, "b-apk");
+        return owned;
       }),
     );
-    expect(deleted).toStrictEqual({
-      r2Keys: ["builds/b-apk.ipa", "builds/b-apk.universal.apk"],
-    });
+    expect(keys).toStrictEqual(["builds/b-apk.ipa", "builds/b-apk.universal.apk"]);
 
     // The install row cascaded away with the build.
     const key = await run(

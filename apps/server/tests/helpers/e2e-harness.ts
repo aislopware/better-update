@@ -82,14 +82,11 @@ export interface StartServerE2EStackOptions {
  * names the `*-e2e` R2 buckets — and convert the result.
  */
 const readWorkerConfig = async (): Promise<Record<string, unknown>> => {
-  const { result } = await loadAndParseConfig(CLOUDFLARE_CONFIG, {
+  const { config: parsed } = await loadAndParseConfig(CLOUDFLARE_CONFIG, {
     mode: "test",
     isPreview: false,
   });
-  if (!result.success) {
-    throw new Error(`Invalid ${CLOUDFLARE_CONFIG}: ${result.error.message}`);
-  }
-  const config = convertToWranglerConfig(result.data);
+  const config = convertToWranglerConfig(parsed);
   return { ...config, main: entryFile(config.main) };
 };
 
@@ -196,6 +193,10 @@ const startSeedControlPlane = async (database: () => Promise<D1Like>) => {
           .end(error instanceof Error ? error.message : String(error));
       });
   });
+
+  // The CLI suites block their event loop in `spawnSync`, so they never see an
+  // idle socket being closed and their next request on it dies with ECONNRESET.
+  server.keepAliveTimeout = 0;
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);

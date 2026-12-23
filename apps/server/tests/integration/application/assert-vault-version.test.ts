@@ -58,8 +58,11 @@ describe(assertVaultVersionCurrent, () => {
   });
 
   it("rejects a stale version with Conflict (the rotation race)", async () => {
+    await env.DB.prepare(`UPDATE "org_vaults" SET "vault_version" = 2 WHERE "organization_id" = ?`)
+      .bind("avc-vault")
+      .run();
     const result = await runResult(
-      assertVaultVersionCurrent({ organizationId: "avc-vault", vaultVersion: 2 }),
+      assertVaultVersionCurrent({ organizationId: "avc-vault", vaultVersion: 1 }),
     );
     expect(Result.isFailure(result)).toBe(true);
     if (Result.isFailure(result)) {

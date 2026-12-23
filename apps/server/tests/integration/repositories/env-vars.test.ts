@@ -47,6 +47,11 @@ const deleteById = (id: string) =>
     return yield* repo.deleteById({ id });
   });
 
+const upsertMany = (entries: readonly InsertParams[], projectId: string | null = null) =>
+  EnvVarRepo.use((repo) =>
+    repo.upsertMany({ organizationId: ORG_ID, projectId, createdByUserId: null, entries }),
+  );
+
 const revision = (id: string): InsertParams["revision"] => ({
   id,
   valueCiphertext: `cipher-${id}`,
@@ -69,6 +74,32 @@ const countRevisions = async (envVarId: string) =>
   env.DB.prepare(`SELECT COUNT(*) AS total FROM "env_var_revisions" WHERE "env_var_id" = ?`)
     .bind(envVarId)
     .first<{ total: number }>();
+
+const revisionsOf = async (envVarId: string) => {
+  const { results } = await env.DB.prepare(
+    `SELECT "id", "revision_number" AS "number" FROM "env_var_revisions" WHERE "env_var_id" = ? ORDER BY "revision_number"`,
+  )
+    .bind(envVarId)
+    .all<{ id: string; number: number }>();
+  return results;
+};
+
+const variablesNamed = async (key: string) => {
+  const { items } = await run(
+    list({
+      organizationId: ORG_ID,
+      projectId: PROJECT_ID,
+      scope: "all",
+      search: key,
+      limit: 1000,
+      offset: 0,
+    }),
+  );
+  return items;
+};
+
+const repeat = <Item>(count: number, item: (index: number) => Item) =>
+  Array.from({ length: count }, (_, index) => item(index));
 
 // ── Setup ─────────────────────────────────────────────────────────
 
@@ -290,5 +321,176 @@ describe("EnvVarRepo — D1 integration (Kysely + session)", () => {
     if (Result.isFailure(result)) {
       expect(result.failure).toMatchObject({ _tag: "NotFound" });
     }
+  });
+
+  it("numbers concurrent updates of one variable one after another", async () => {
+    const { id } = await run(insertWithRevision(globalInsert("CONTENDED", "contended-0")));
+
+    await Promise.all(
+      repeat(5, async (index) =>
+        run(
+          addRevision({
+            id,
+            createdByUserId: null,
+            revision: revision(`contended-${index + 1}`),
+          }),
+        ),
+      ),
+    );
+
+    const revisions = await revisionsOf(id);
+    expect(revisions.map(({ number }) => number)).toStrictEqual([1, 2, 3, 4, 5, 6]);
+  });
+
+  it("keeps the newest 10 revisions", async () => {
+    const { id } = await run(insertWithRevision(globalInsert("PRUNED", "pruned-1")));
+    const other = await run(insertWithRevision(globalInsert("PRUNED_OTHER", "pruned-other")));
+
+    for (const number of repeat(11, (index) => index + 2)) {
+      // eslint-disable-next-line no-await-in-loop -- the order of the revisions is what the test reads back
+      await run(addRevision({ id, createdByUserId: null, revision: revision(`pruned-${number}`) }));
+    }
+
+    const revisions = await revisionsOf(id);
+    expect(revisions.map(({ number }) => number)).toStrictEqual(repeat(10, (index) => index + 3));
+    await expect(revisionsOf(other.id)).resolves.toHaveLength(1);
+  });
+
+  it("fails with Conflict when the same sealed value is stored twice", async () => {
+    const { id } = await run(insertWithRevision(globalInsert("RESENT", "resent-1")));
+    const resend = addRevision({ id, createdByUserId: null, revision: revision("resent-2") });
+    await run(resend);
+
+    const update = await runResult(resend);
+    expect(Result.isFailure(update) ? update.failure : update).toMatchObject({ _tag: "Conflict" });
+    const imported = await runResult(upsertMany([globalInsert("RESENT", "resent-2")]));
+    expect(Result.isFailure(imported) ? imported.failure : imported).toMatchObject({
+      _tag: "Conflict",
+    });
+    await expect(revisionsOf(id)).resolves.toHaveLength(2);
+  });
+
+  it("finds a term longer than a LIKE pattern may be, and takes _ literally", async () => {
+    const long = `LONG_${"SEGMENT_".repeat(8)}KEY`;
+    await run(insertWithRevision(globalInsert(`${long}_SUFFIX`, "long-1")));
+    await run(insertWithRevision(globalInsert("WILDXCARD", "wild-1")));
+
+    await expect(variablesNamed(long.toLowerCase())).resolves.toHaveLength(1);
+    await expect(variablesNamed("wild_card")).resolves.toHaveLength(0);
+  });
+});
+
+describe("EnvVarRepo.upsertMany", () => {
+  const entry = (
+    key: string,
+    revisionId: string,
+    visibility: InsertParams["visibility"] = "plaintext",
+  ): InsertParams => ({ ...globalInsert(key, revisionId), visibility });
+
+  it("creates and updates a full import in one batch", async () => {
+    const keys = repeat(300, (index) => `FULL_${index}`);
+    await run(upsertMany(keys.map((key) => entry(key, `${key}-1`))));
+    await run(upsertMany(keys.map((key) => entry(key, `${key}-2`, "sensitive"))));
+
+    const items = await variablesNamed("FULL_");
+    expect(items).toHaveLength(300);
+    for (const item of items) {
+      expect(item).toMatchObject({
+        currentRevisionId: `${item.key}-2`,
+        revisionNumber: 2,
+        revisionCount: 2,
+        visibility: "sensitive",
+      });
+    }
+  });
+
+  it("stores nothing when one entry fails", async () => {
+    await run(insertWithRevision(entry("TAKEN", "atomic-taken")));
+
+    const result = await runResult(
+      upsertMany([entry("ATOMIC_NEW", "atomic-new"), entry("ATOMIC_BAD", "atomic-taken")]),
+    );
+
+    expect(Result.isFailure(result) ? result.failure : result).toMatchObject({ _tag: "Conflict" });
+    await expect(variablesNamed("ATOMIC_")).resolves.toHaveLength(0);
+  });
+
+  it("lets two imports of the same new variable both succeed", async () => {
+    await Promise.all(
+      repeat(2, async (index) => run(upsertMany([entry("RACED", `raced-${index}`)]))),
+    );
+
+    const [variable, ...rest] = await variablesNamed("RACED");
+    expect(rest).toHaveLength(0);
+    expect(variable).toMatchObject({ revisionNumber: 2, revisionCount: 2 });
+  });
+
+  it("writes a project's variable, not the global one with the same key", async () => {
+    await run(upsertMany([entry("SCOPED", "scoped-global")]));
+    await run(upsertMany([entry("SCOPED", "scoped-project-1")], PROJECT_ID));
+    await run(upsertMany([entry("SCOPED", "scoped-project-2")], PROJECT_ID));
+
+    const items = await variablesNamed("SCOPED");
+    expect(
+      items.map(({ scope, currentRevisionId, revisionNumber }) => ({
+        scope,
+        currentRevisionId,
+        revisionNumber,
+      })),
+    ).toStrictEqual([
+      { scope: "project", currentRevisionId: "scoped-project-2", revisionNumber: 2 },
+      { scope: "global", currentRevisionId: "scoped-global", revisionNumber: 1 },
+    ]);
+  });
+
+  it("keeps the newest 10 revisions of every entry", async () => {
+    for (const number of repeat(12, (index) => index + 1)) {
+      // eslint-disable-next-line no-await-in-loop -- the order of the revisions is what the test reads back
+      await run(
+        upsertMany([entry("KEPT_A", `kept-a-${number}`), entry("KEPT_B", `kept-b-${number}`)]),
+      );
+    }
+
+    const items = await variablesNamed("KEPT_");
+    expect(
+      items.map(({ revisionNumber, revisionCount }) => [revisionNumber, revisionCount]),
+    ).toStrictEqual([
+      [12, 10],
+      [12, 10],
+    ]);
+  });
+
+  // The handler checks the environment first, so this is what a rename or delete
+  // that lands between that check and the write runs into.
+  it("stores nothing in an environment that is gone", async () => {
+    const intoStaging = (key: string): InsertParams => ({
+      ...globalInsert(key, `gone-${key}`),
+      environment: "staging",
+    });
+    const kept = globalInsert("GONE_KEPT", "gone-kept");
+    const conflict = { _tag: "Conflict", message: expect.stringContaining("renamed or deleted") };
+
+    const created = await runResult(insertWithRevision(intoStaging("GONE_ONE")));
+    expect(Result.isFailure(created) && created.failure).toMatchObject(conflict);
+    const imported = await runResult(upsertMany([kept, intoStaging("GONE_TWO")]));
+    expect(Result.isFailure(imported) && imported.failure).toMatchObject(conflict);
+
+    await expect(variablesNamed("GONE_")).resolves.toStrictEqual([]);
+    await expect(
+      env.DB.prepare(
+        `SELECT count(*) AS total FROM "env_var_revisions" WHERE "id" LIKE 'gone-%'`,
+      ).first(),
+    ).resolves.toStrictEqual({ total: 0 });
+
+    await env.DB.prepare(
+      `INSERT INTO "environments" ("id", "organization_id", "name", "created_at") VALUES ('ev-staging', ?, 'staging', '2026-01-01T00:00:00Z')`,
+    )
+      .bind(ORG_ID)
+      .run();
+    await run(upsertMany([kept, intoStaging("GONE_TWO")]));
+    await expect(variablesNamed("GONE_")).resolves.toMatchObject([
+      { key: "GONE_KEPT", environment: "production" },
+      { key: "GONE_TWO", environment: "staging" },
+    ]);
   });
 });
