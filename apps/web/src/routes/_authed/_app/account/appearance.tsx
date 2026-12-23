@@ -75,6 +75,7 @@ const AppearancePage = () => {
       <PageHeader title="Appearance" description="Choose how the dashboard should appear to you." />
       <SettingCard title="Theme">
         <AppearanceRadioGroup
+          label="Theme"
           name="appearance-theme"
           value={theme}
           onValueChange={updateTheme}

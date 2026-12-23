@@ -52,15 +52,18 @@ export const RolloutSplitDiagram = ({
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="text-kumo-subtle flex items-center gap-1.5">
-          <span className="bg-kumo-badge-neutral/70 size-2 rounded-full" aria-hidden="true" />
-          <GitBranchIcon weight="bold" className="size-3" />
-          <span className="font-medium">{oldBranchName}</span>
+          <span
+            className="bg-kumo-badge-neutral/70 size-2 shrink-0 rounded-full"
+            aria-hidden="true"
+          />
+          <GitBranchIcon weight="bold" className="size-3 shrink-0" />
+          <span className="font-medium wrap-anywhere">{oldBranchName}</span>
           <span className="tabular-nums">{oldPercent}%</span>
         </div>
         <div className="text-kumo-default flex items-center gap-1.5">
-          <span className="bg-kumo-contrast size-2 rounded-full" aria-hidden="true" />
-          <GitBranchIcon weight="bold" className="size-3" />
-          <span className="font-medium">{newBranchName}</span>
+          <span className="bg-kumo-contrast size-2 shrink-0 rounded-full" aria-hidden="true" />
+          <GitBranchIcon weight="bold" className="size-3 shrink-0" />
+          <span className="font-medium wrap-anywhere">{newBranchName}</span>
           <span className="tabular-nums">{newPercent}%</span>
           {newPercent === 100 ? (
             <CheckCircleIcon

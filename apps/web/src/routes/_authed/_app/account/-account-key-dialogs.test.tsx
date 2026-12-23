@@ -1,3 +1,4 @@
+import { toast } from "@better-update/ui/components/toast";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -108,6 +109,28 @@ describe(EnrollAccountKeyDialog, () => {
     await waitFor(() => {
       expect(screen.getByText("Passphrase must be at least 8 characters")).toBeInTheDocument();
     });
+    expect(apiMocks.registerAccountKey).not.toHaveBeenCalled();
+  });
+
+  it("asks for a newer browser before generating a key when base64 is not native", async () => {
+    const nativeFromBase64 = Object.getOwnPropertyDescriptor(Uint8Array, "fromBase64");
+    Reflect.deleteProperty(Uint8Array, "fromBase64");
+    onTestFinished(() => {
+      Object.defineProperty(Uint8Array, "fromBase64", nativeFromBase64 ?? {});
+    });
+    const toastError = vi.spyOn(toast, "error");
+    const user = userEvent.setup();
+    renderDialog();
+    await openDialog(user);
+
+    await user.type(screen.getByLabelText("Passphrase"), "correct-horse-battery");
+    await user.type(screen.getByLabelText("Confirm passphrase"), "correct-horse-battery");
+    await user.click(screen.getByRole("button", { name: "Enroll account key" }));
+
+    await waitFor(() => {
+      expect(toastError).toHaveBeenCalledWith(expect.stringMatching(/browser is too old/i));
+    });
+    expect(cryptoMocks.generateAccountKey).not.toHaveBeenCalled();
     expect(apiMocks.registerAccountKey).not.toHaveBeenCalled();
   });
 

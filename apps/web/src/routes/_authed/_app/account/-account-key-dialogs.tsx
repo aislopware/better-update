@@ -21,8 +21,10 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { sealAccountKeyOffMainThread } from "../../../../lib/env-vault/account-key";
+import { assertBrowserSupport } from "../../../../lib/env-vault/browser-support";
 import { getFieldError, passwordSchema } from "../../../../lib/form-utils";
 import { safeSubmit, useApiMutation } from "../../../../lib/use-api-mutation";
+import { useFormDialog } from "../../../../lib/use-form-dialog";
 
 /** A passphrase input wrapped in a Field — extracted to keep the form tree shallow. */
 const PassphraseField = ({
@@ -64,6 +66,7 @@ const EnrollAccountKeyForm = ({ orgId, onSuccess }: { orgId: string; onSuccess: 
     // server never sees the passphrase or the private key. Mirrors the CLI
     // `credentials account create` field mapping.
     mutationFn: async (input: { passphrase: string }) => {
+      assertBrowserSupport();
       const material = await generateAccountKey();
       const envelope = await sealAccountKeyOffMainThread({
         material,
@@ -184,18 +187,10 @@ const EnrollAccountKeyForm = ({ orgId, onSuccess }: { orgId: string; onSuccess: 
  */
 export const EnrollAccountKeyDialog = ({ orgId }: { orgId: string }) => {
   const [open, setOpen] = useState(false);
-  const [resetKey, setResetKey] = useState(0);
+  const { formKey, closeAfterSubmit, handleOpenChangeComplete } = useFormDialog(setOpen);
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={setOpen}
-      onOpenChangeComplete={(next) => {
-        if (!next) {
-          setResetKey((prev) => prev + 1);
-        }
-      }}
-    >
+    <Dialog open={open} onOpenChange={setOpen} onOpenChangeComplete={handleOpenChangeComplete}>
       <DialogTrigger render={<Button variant="secondary" icon={<KeyIcon weight="bold" />} />}>
         Set up vault access
       </DialogTrigger>
@@ -207,13 +202,7 @@ export const EnrollAccountKeyDialog = ({ orgId }: { orgId: string }) => {
             browser.
           </DialogDescription>
         </DialogHeader>
-        <EnrollAccountKeyForm
-          key={resetKey}
-          orgId={orgId}
-          onSuccess={() => {
-            setOpen(false);
-          }}
-        />
+        <EnrollAccountKeyForm key={formKey} orgId={orgId} onSuccess={closeAfterSubmit} />
       </DialogContent>
     </Dialog>
   );

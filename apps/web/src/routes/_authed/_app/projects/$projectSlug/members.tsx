@@ -3,7 +3,6 @@ import { Empty } from "@better-update/ui/components/empty";
 import { UsersIcon } from "@phosphor-icons/react";
 import { useSuspenseQuery } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
-import { zodValidator } from "@tanstack/zod-adapter";
 import { Suspense } from "react";
 import { z } from "zod";
 
@@ -85,7 +84,7 @@ const ProjectMembersContent = () => {
   });
 
   const { data: items } = useSuspenseQuery(projectMembersQueryOptions(project.id));
-  const { data: me } = useSuspenseQuery(meQueryOptions());
+  const { data: me } = useSuspenseQuery(meQueryOptions(activeOrg.id));
   const canManage = canManageProjectMembers(me, project.id);
 
   const {
@@ -95,7 +94,7 @@ const ProjectMembersContent = () => {
     handleRemove,
     pendingPrincipalId,
     isRemoving,
-  } = useProjectMembersHandlers(project.id);
+  } = useProjectMembersHandlers(activeOrg.id, project.id);
 
   const headerActions = canManage ? (
     <AddProjectMemberDialog orgId={activeOrg.id} projectId={project.id} existingMembers={items} />
@@ -153,6 +152,6 @@ const ProjectMembersPage = () => (
 );
 
 export const Route = createFileRoute("/_authed/_app/projects/$projectSlug/members")({
-  validateSearch: zodValidator(projectMembersSearchSchema),
+  validateSearch: projectMembersSearchSchema,
   component: ProjectMembersPage,
 });

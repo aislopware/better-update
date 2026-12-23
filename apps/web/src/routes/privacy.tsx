@@ -28,7 +28,7 @@ const SECTIONS: readonly LegalSectionData[] = [
     blocks: [
       {
         kind: "p",
-        text: "Account information. When you sign in with GitHub, we receive your name, email address, GitHub username, avatar, and GitHub user ID.",
+        text: "Account information. When you sign in with GitHub or Google, we receive your name, email address, avatar, and user ID from the provider you choose, and from GitHub also your username.",
       },
       {
         kind: "p",
@@ -96,7 +96,7 @@ const SECTIONS: readonly LegalSectionData[] = [
       {
         kind: "list",
         items: [
-          "Service providers. We use vendors that help us run the Service, including Cloudflare for hosting, storage, and content delivery, and GitHub for authentication. They process data on our behalf under their own terms.",
+          "Service providers. We use vendors that help us run the Service, including Cloudflare for hosting, storage, and content delivery, and GitHub or Google for authentication, depending on which you sign in with. They process data on our behalf under their own terms.",
           "App-distribution platforms. When you choose to use them, Apple and Google receive the information needed to distribute your apps.",
           "Legal and safety. We may disclose information where required by law or to protect the rights, safety, and security of users, the public, or Better Update.",
           "Change of operator. If responsibility for running this instance passes to someone else, information may be transferred to that operator, who remains bound by this policy or a materially equivalent one. We will notify you before that happens.",
@@ -172,7 +172,7 @@ const SECTIONS: readonly LegalSectionData[] = [
 const PrivacyPage = () => (
   <LegalLayout
     title="Privacy Policy"
-    lastUpdated="27 July 2026"
+    lastUpdated="22 December 2026"
     intro="This policy explains what information Better Update collects, how we use it, and the choices you have. There is no advertising, no data sale, and no billing — the Service is free and open source."
     sections={SECTIONS}
   />

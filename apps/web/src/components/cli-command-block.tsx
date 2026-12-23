@@ -13,7 +13,7 @@ export const CliCommandBlock = ({ commands }: { commands: readonly string[] }) =
   <div className="bg-terminal text-terminal-foreground dark:ring-kumo-line flex flex-col gap-1 rounded-lg p-3 text-left shadow-2xs ring ring-transparent">
     {commands.map((command) => (
       <div key={command} className="group/cli flex items-center justify-between gap-2">
-        <code className="truncate font-mono text-xs">
+        <code className="min-w-0 font-mono text-xs wrap-anywhere">
           <span aria-hidden className="text-terminal-foreground/50 select-none">
             ${" "}
           </span>
@@ -22,7 +22,8 @@ export const CliCommandBlock = ({ commands }: { commands: readonly string[] }) =
         <CopyButton
           value={command}
           label="Command"
-          className="text-terminal-foreground/60 hover:bg-terminal-foreground/10 hover:text-terminal-foreground opacity-0 group-hover/cli:opacity-100 focus-visible:opacity-100"
+          // Hidden at rest only where a pointer can hover to bring it back.
+          className="text-terminal-foreground/60 hover:bg-terminal-foreground/10 hover:text-terminal-foreground shrink-0 pointer-fine:opacity-0 pointer-fine:group-hover/cli:opacity-100 pointer-fine:focus-visible:opacity-100"
         />
       </div>
     ))}

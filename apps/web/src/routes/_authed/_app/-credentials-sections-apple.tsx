@@ -42,7 +42,7 @@ import { indexAppleTeamsById } from "./-credentials-utils";
 const useAppleChildSection = (orgId: string) => {
   const { data: teams } = useSuspenseQuery(appleTeamsQueryOptions(orgId));
   const teamsById = indexAppleTeamsById(teams.items);
-  const { data: me } = useSuspenseQuery(meQueryOptions());
+  const { data: me } = useSuspenseQuery(meQueryOptions(orgId));
   return { teamsById, canManageProtection: isOrgAdmin(me.orgRole) };
 };
 
@@ -284,7 +284,7 @@ export const AppleTeamsSection = ({ orgId }: { orgId: string }) => {
   const { data: teams } = useSuspenseQuery(appleTeamsQueryOptions(orgId));
   // Protection toggles are admin/owner-only (GITLAB-RBAC-SPEC §3b) — everyone
   // else sees the read-only protected state.
-  const { data: me } = useSuspenseQuery(meQueryOptions());
+  const { data: me } = useSuspenseQuery(meQueryOptions(orgId));
 
   return (
     <CredentialPanel

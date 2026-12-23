@@ -3,7 +3,6 @@ import { Empty } from "@better-update/ui/components/empty";
 import { UploadSimpleIcon } from "@phosphor-icons/react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { Link, createFileRoute } from "@tanstack/react-router";
-import { zodValidator } from "@tanstack/zod-adapter";
 import { z } from "zod";
 
 import { CliCommandBlock } from "../../../../../components/cli-command-block";
@@ -16,6 +15,7 @@ import {
   DataTableView,
   IN_PLACE,
   PAGE_SIZE,
+  PageOverflowRedirect,
   computePagination,
   enumArrayParam,
   fireAndForget,
@@ -66,7 +66,7 @@ const SubmissionsPage = () => {
   // The API takes a single platform; both selected ≡ no filter.
   const platformParam = platform.length === 1 ? platform[0] : undefined;
 
-  const { data, error, isPlaceholderData, isLoading, refetch } = useQuery({
+  const { data, error, isFetching, isPlaceholderData, isLoading, refetch } = useQuery({
     ...submissionsQueryOptions(activeOrg.id, project.id, {
       page,
       ...(platformParam ? { platform: platformParam } : {}),
@@ -78,6 +78,7 @@ const SubmissionsPage = () => {
 
   const table = useDataTable({
     data: tableData,
+    getRowId: (submission) => submission.id,
     columns: [...submissionColumns],
     enableSorting: false,
   });
@@ -108,7 +109,7 @@ const SubmissionsPage = () => {
     );
   }
 
-  if (data.total === 0 && !hasFilters) {
+  if (!isPlaceholderData && data.total === 0 && !hasFilters) {
     return (
       <div className="flex w-full flex-col gap-4">
         <PageHeader
@@ -143,6 +144,12 @@ const SubmissionsPage = () => {
           }}
         />
       </DataTableToolbar>
+      <PageOverflowRedirect
+        page={page}
+        safePage={safePage}
+        isFetching={isFetching}
+        isPlaceholderData={isPlaceholderData}
+      />
       <DataTableView
         table={table}
         columnsCount={submissionColumns.length}
@@ -171,6 +178,6 @@ const SubmissionsPage = () => {
 };
 
 export const Route = createFileRoute("/_authed/_app/projects/$projectSlug/submissions/")({
-  validateSearch: zodValidator(submissionsSearchSchema),
+  validateSearch: submissionsSearchSchema,
   component: SubmissionsPage,
 });

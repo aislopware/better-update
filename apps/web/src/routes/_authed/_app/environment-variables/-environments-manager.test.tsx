@@ -2,6 +2,7 @@ import { environmentsQueryOptions } from "@better-update/api-client/react";
 import { screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
+import { mockFetch } from "../../../../../tests/helpers/mock-fetch";
 import { renderWithQuery } from "../../../../../tests/helpers/render-with-query";
 import { EnvironmentsManager } from "./-environments-manager";
 
@@ -29,6 +30,20 @@ describe(EnvironmentsManager, () => {
 
     expect(screen.getByText("development")).toBeInTheDocument();
     expect(screen.queryByPlaceholderText("Filter environments…")).not.toBeInTheDocument();
+  });
+
+  it("reports a failed request instead of loading for ever, and tries again", async () => {
+    const respond = vi
+      .fn<() => Response>()
+      .mockReturnValueOnce(new Response("down", { status: 503 }))
+      .mockImplementation(() => Response.json({ items: [makeEnvironment("staging", 0)] }));
+    mockFetch({ "/api/environments": respond });
+    const user = userEvent.setup();
+    renderWithQuery(<EnvironmentsManager orgId="org-1" />);
+
+    await user.click(await screen.findByRole("button", { name: "Try again" }));
+
+    await expect(screen.findByText("staging")).resolves.toBeInTheDocument();
   });
 
   it("bounds a long list to one page and narrows it through the filter", async () => {

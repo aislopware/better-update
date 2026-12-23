@@ -1,6 +1,10 @@
 import "./app.css";
 
-import { configureApiBaseUrl, getTypedApiError } from "@better-update/api-client";
+import {
+  configureApiBaseUrl,
+  getTypedApiError,
+  isTransientApiError,
+} from "@better-update/api-client";
 import { Button } from "@better-update/ui/components/button";
 import { QueryClient, defaultShouldDehydrateQuery } from "@tanstack/react-query";
 import { createRouter } from "@tanstack/react-router";
@@ -8,7 +12,10 @@ import { setupRouterSsrQueryIntegration } from "@tanstack/react-router-ssr-query
 
 import { NotFoundState } from "./components/not-found-state";
 import { QueryErrorState } from "./components/query-error-state";
+import { AuthClientError } from "./lib/auth-client";
+import { fireAndForget } from "./lib/data-table/use-search-navigate";
 import { getBaseThemeSnapshot } from "./lib/theme";
+import { useRetryFailedLoad } from "./lib/use-retry-failed-load";
 import { routeTree } from "./routeTree.gen";
 
 import type { ThemeSnapshot } from "./lib/theme";
@@ -17,15 +24,9 @@ import type { ThemeSnapshot } from "./lib/theme";
 const apiBaseUrl: string = import.meta.env.VITE_API_URL ?? "";
 configureApiBaseUrl(apiBaseUrl);
 
-if (typeof document !== "undefined") {
-  // A tab opened before a deploy can request route chunks the new deploy
-  // deleted; reload to pick up the current build instead of surfacing a
-  // chunk-load error.
-  globalThis.addEventListener("vite:preloadError", (event) => {
-    event.preventDefault();
-    globalThis.location.reload();
-  });
-}
+// No `vite:preloadError` listener here: it fires for every failed import, so a
+// link hover would reload the page and a missing decoration would do so forever.
+// The router itself reloads once when a route it has to render lost its chunk.
 
 const formatError = (error: unknown): string => {
   if (error instanceof Error) {
@@ -65,20 +66,13 @@ interface RouterErrorInfo {
   readonly componentStack?: string;
 }
 
-const RouterErrorFallback = ({
-  error,
-  reset,
-  info,
-}: {
-  error: unknown;
-  reset: () => void;
-  info?: RouterErrorInfo;
-}) =>
-  // Typed API failures (Forbidden, NotFound, …) get the user-facing error
+const RouterErrorFallback = ({ error, info }: { error: unknown; info?: RouterErrorInfo }) => {
+  const retry = useRetryFailedLoad();
+  // Failures the API reported (Forbidden, NotFound, …) get the user-facing error
   // surface; everything else keeps the developer-oriented stack dump.
-  getTypedApiError(error) ? (
+  return getTypedApiError(error) || error instanceof AuthClientError ? (
     <div className="mx-auto w-full max-w-3xl p-8">
-      <QueryErrorState error={error} onRetry={reset} />
+      <QueryErrorState error={error} onRetry={retry} />
     </div>
   ) : (
     <div className="mx-auto flex max-w-3xl flex-col items-start gap-4 p-8">
@@ -97,11 +91,26 @@ const RouterErrorFallback = ({
           </pre>
         </details>
       ) : null}
-      <Button type="button" variant="secondary" onClick={reset}>
+      <Button
+        type="button"
+        variant="secondary"
+        onClick={() => {
+          fireAndForget(retry());
+        }}
+      >
         Try again
       </Button>
     </div>
   );
+};
+
+// An answer the API declares (Forbidden, NotFound, …) stays the same on a retry,
+// which only delays the error surface. A lost connection or an overloaded
+// server is worth another try.
+const isWorthRetrying = (error: unknown): boolean =>
+  error instanceof AuthClientError
+    ? error.isTransient
+    : getTypedApiError(error) === null || isTransientApiError(error);
 
 export const getRouter = () => {
   const queryClient = new QueryClient({
@@ -109,9 +118,7 @@ export const getRouter = () => {
       queries: {
         staleTime: 60_000,
         gcTime: 5 * 60_000,
-        // Tagged API errors (Forbidden, NotFound, …) are deterministic 4xx
-        // responses — retrying only delays the error surface.
-        retry: (failureCount, error) => getTypedApiError(error) === null && failureCount < 3,
+        retry: (failureCount, error) => failureCount < 3 && isWorthRetrying(error),
       },
       dehydrate: {
         shouldDehydrateQuery: (query) =>
@@ -120,14 +127,6 @@ export const getRouter = () => {
     },
   });
 
-  // Routes with `pendingMs: 0` reveal their pending component before the
-  // router has computed the incoming matches' context, so every layout that
-  // stays mounted across the navigation — the root, `_authed`, `_app` — used to
-  // re-render against an empty context and throw. `patches/@tanstack%2Frouter-
-  // core@1.171.19.patch` makes that publish carry the on-screen match's context
-  // forward, so a layout keeps rendering what it already showed until the new
-  // context lands. Drop the patch once upstream stops publishing matches it has
-  // not contextualized.
   const router = createRouter({
     // A getter, not a value: the router holds this object for the lifetime of
     // the app and spreads it into every match context, so the theme has to be
@@ -140,6 +139,14 @@ export const getRouter = () => {
     },
     defaultPreload: "intent",
     defaultPreloadStaleTime: 0,
+    // Route context is rebuilt on every navigation. This keeps the previous
+    // reference while its values are equal, so `useRouteContext()` readers do
+    // not re-render on every page, sort or search change.
+    defaultStructuralSharing: true,
+    // A page that stays mounted from one project (or build, or update) to the
+    // next would keep the forms and selections of the first. Search changes stay
+    // on the same page, so they are not part of this.
+    defaultRemountDeps: ({ params }) => params,
     defaultNotFoundComponent: NotFoundState,
     defaultErrorComponent: RouterErrorFallback,
     routeTree,

@@ -57,7 +57,7 @@ describe(ProjectMembersTableView, () => {
     expect(screen.getByText("Developer")).toBeInTheDocument();
     expect(screen.getByText("Maintainer")).toBeInTheDocument();
     expect(screen.queryByLabelText(/change role for/i)).not.toBeInTheDocument();
-    expect(screen.queryByLabelText("Project member actions")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/^Actions for /)).not.toBeInTheDocument();
   });
 
   it("with canManage renders role selects and a remove action per row", () => {
@@ -74,7 +74,8 @@ describe(ProjectMembersTableView, () => {
 
     expect(screen.getByLabelText("Change role for Alice Dev")).toBeInTheDocument();
     expect(screen.getByLabelText("Change role for Bob Lead")).toBeInTheDocument();
-    expect(screen.getAllByLabelText("Project member actions")).toHaveLength(2);
+    expect(screen.getByLabelText("Actions for Alice Dev")).toBeInTheDocument();
+    expect(screen.getByLabelText("Actions for Bob Lead")).toBeInTheDocument();
   });
 
   it("org-wide rows are read-only even for managers: badges, no select, no remove", () => {
@@ -102,7 +103,7 @@ describe(ProjectMembersTableView, () => {
     expect(screen.getByText("All projects")).toBeInTheDocument();
     expect(screen.getByText("Developer")).toBeInTheDocument();
     expect(screen.queryByLabelText("Change role for Org Wide")).not.toBeInTheDocument();
-    expect(screen.queryByLabelText("Project member actions")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/^Actions for /)).not.toBeInTheDocument();
   });
 
   it("selecting a new role calls onRoleChange with the row and role", async () => {
@@ -137,7 +138,7 @@ describe(ProjectMembersTableView, () => {
       />,
     );
 
-    await user.click(screen.getByLabelText("Project member actions"));
+    await user.click(screen.getByLabelText("Actions for Bob Lead"));
     await user.click(await screen.findByRole("menuitem", { name: /remove from project/i }));
 
     expect(onRemove).toHaveBeenCalledWith({

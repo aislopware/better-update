@@ -43,8 +43,8 @@ const MaintainerRequired = () => (
 );
 
 const ProjectRobotsContent = () => {
-  const { project } = Route.useRouteContext();
-  const { data: me } = useSuspenseQuery(meQueryOptions());
+  const { activeOrg, project } = Route.useRouteContext();
+  const { data: me } = useSuspenseQuery(meQueryOptions(activeOrg.id));
 
   if (!canViewProjectRobots(me, project.id)) {
     return <MaintainerRequired />;

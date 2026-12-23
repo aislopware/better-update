@@ -17,11 +17,12 @@ import { seedUserOrgProject } from "../helpers/web-seeder";
 // mounted for a few frames with nothing holding it down. Under the pre-Kumo
 // markup those frames snapped back to full opacity — `animate-out` leaves
 // `animation-fill-mode` at `none` — and read as solid black right before the
-// dialog disappeared. Kumo drives the same fade with a transition rather than a
-// keyframe animation, which does not have that failure mode, but the property
-// being guarded is the user-visible one either way: sample the backdrop's
-// computed opacity every frame from the close interaction until it leaves the
-// DOM, and reject any rebound.
+// dialog disappeared. The painted backdrop is ours for dialogs
+// (`packages/ui/src/components/dialog.tsx`) and Kumo's for the command palette.
+// Both fade with a transition rather than a keyframe animation, which does not
+// have that failure mode, but the property being guarded is the user-visible one
+// either way: sample the backdrop's computed opacity every frame from the close
+// interaction until it leaves the DOM, and reject any rebound.
 
 const dashboard = setupE2EDashboard();
 const runtime = createSharedBrowserRuntime();
@@ -43,11 +44,11 @@ interface TracingWindow {
   backdropTrace?: Promise<BackdropTrace>;
 }
 
-// Kumo puts no identifying attribute on the backdrop, so it is addressed
+// Neither painted backdrop carries an identifying attribute, so it is addressed
 // structurally. Inside the portal, a modal dialog lays out as
 //
 //   <div role="presentation" data-base-ui-inert>   ← Base UI `InternalBackdrop`
-//   <div role="presentation" class="fixed …">      ← Kumo's painted backdrop
+//   <div role="presentation" class="fixed …">      ← the painted backdrop, ours or Kumo's
 //   <span data-floating-ui-focus-guard>            ← `FloatingFocusManager`
 //   <div role="dialog">                            ← the popup
 //   <span data-floating-ui-focus-guard>
@@ -55,8 +56,8 @@ interface TracingWindow {
 // which is why the combinator is the *general* sibling one (a focus guard sits
 // between the backdrop and the popup, so `+` matches nothing) and why the
 // selector resolves to two elements. `InternalBackdrop` is `DialogPortal`'s
-// first child and Kumo's is the first of `props.children`, so the painted one
-// is always the last match.
+// first child and the painted one is the first of `props.children`, so the last
+// match is always the painted one.
 const backdropSelector = (role: "alertdialog" | "dialog"): string =>
   `[role="presentation"]:has(~ [role="${role}"])`;
 
@@ -127,8 +128,8 @@ const readBackdropTrace = async (): Promise<BackdropTrace> =>
  * Asserts the fade-out is one-way: never brighter than the frame before it.
  *
  * `restingOpacity` is read off the backdrop while the dialog is open, rather
- * than assumed: Kumo rests its backdrop at `opacity-80`, and pinning the number
- * here would make the suite fail the next time that shade is retuned.
+ * than assumed: our backdrop and Kumo's both rest at `opacity-80`, and pinning
+ * the number here would make the suite fail the next time either is retuned.
  */
 const expectNoBackdropFlash = (
   trace: BackdropTrace,

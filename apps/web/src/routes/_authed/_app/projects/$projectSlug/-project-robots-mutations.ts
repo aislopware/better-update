@@ -25,16 +25,20 @@ export interface RobotAccountChanges {
 // Create, rotate, and revoke stay CLI-only — they mint or retire the age keypair.
 export const useProjectRobotsHandlers = (projectId: string) => {
   const queryClient = useQueryClient();
-  // `editTarget` survives the close animation (cleared in
+  // `target` survives the close animation (cleared in
   // onOpenChangeComplete) so the dialog never loses its content mid-close.
-  const [editTarget, setEditTarget] = useState<EditTarget | null>(null);
-  const [editOpen, setEditOpen] = useState(false);
+  const [dialog, setDialog] = useState<{ target: EditTarget | null; open: boolean }>({
+    target: null,
+    open: false,
+  });
 
   const edit = useApiMutation({
-    mutationFn: async (input: { id: string; changes: RobotAccountChanges }) =>
-      updateRobotAccount(input.id, input.changes),
-    onSuccess: async () => {
-      setEditOpen(false);
+    mutationFn: async (input: { target: EditTarget; changes: RobotAccountChanges }) =>
+      updateRobotAccount(input.target.id, input.changes),
+    onSuccess: async (_result, { target }) => {
+      // Each opening has a target object of its own, so a late answer leaves a
+      // dialog opened since then alone.
+      setDialog((prev) => (prev.target === target ? { ...prev, open: false } : prev));
       toast.success("Robot account updated");
       await queryClient.invalidateQueries({ queryKey: projectRobotAccountsQueryKey(projectId) });
     },
@@ -43,22 +47,23 @@ export const useProjectRobotsHandlers = (projectId: string) => {
   const { mutate: editMutate } = edit;
 
   const handleEditRequest = (target: EditTarget) => {
-    setEditTarget(target);
-    setEditOpen(true);
+    setDialog({ target, open: true });
   };
 
   const handleEditSubmit = (changes: RobotAccountChanges) => {
-    if (editTarget) {
-      editMutate({ id: editTarget.id, changes });
+    if (dialog.target) {
+      editMutate({ target: dialog.target, changes });
     }
   };
 
   return {
-    editTarget,
-    editOpen,
-    handleEditOpenChange: setEditOpen,
+    editTarget: dialog.target,
+    editOpen: dialog.open,
+    handleEditOpenChange: (open: boolean) => {
+      setDialog((prev) => ({ ...prev, open }));
+    },
     handleEditClosed: () => {
-      setEditTarget(null);
+      setDialog({ target: null, open: false });
     },
     handleEditRequest,
     handleEditSubmit,

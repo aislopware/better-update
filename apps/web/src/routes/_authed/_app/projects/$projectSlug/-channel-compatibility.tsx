@@ -32,9 +32,15 @@ export const MissingMatchingBuilds = ({
           {missingRuntimeVersions.map((entry) => (
             <div
               key={`${entry.channelId}:${entry.platform}:${entry.runtimeVersion}`}
-              className="flex flex-wrap items-center gap-2"
+              className="flex flex-wrap items-center gap-2 wrap-anywhere"
             >
-              {showChannel ? <ChannelBadge name={entry.channelName} size="sm" /> : null}
+              {showChannel ? (
+                <ChannelBadge
+                  name={entry.channelName}
+                  size="sm"
+                  className="h-auto shrink whitespace-normal"
+                />
+              ) : null}
               <PlatformBadge platform={entry.platform} size="sm" />
               <span className="font-mono text-xs font-medium">v{entry.runtimeVersion}</span>
               <span>

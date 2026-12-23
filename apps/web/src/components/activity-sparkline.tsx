@@ -41,7 +41,6 @@ export const ActivitySparkline = ({
 
   return (
     <svg
-      // eslint-disable-next-line jsx-a11y/prefer-tag-over-role -- an inline <svg> IS the graphic; `<img>` would need a separate file to point at
       role="img"
       aria-label={label}
       viewBox={`0 0 ${WIDTH} ${HEIGHT + 1}`}

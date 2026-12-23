@@ -3,15 +3,21 @@ import { useState } from "react";
 
 import type { ReactNode } from "react";
 
+import { PortalContainerContext } from "#/lib/portal-container";
+
 /**
- * Gives every Kumo overlay — dialogs, popovers, menus, the command palette — a
- * stacking context that outranks the page.
+ * Gives every overlay (our dialogs, and Kumo's popovers, menus and command
+ * palette) a stacking context that outranks the page.
  *
- * Kumo's overlays declare no z-index of their own and portal to `document.body`,
- * where they lose to any positioned element that does declare one. Its own
+ * The overlays declare no z-index of their own and portal to `document.body`,
+ * where they lose to any positioned element that does declare one. Kumo's
  * `InputGroup` input is `relative z-1`, so a palette or popover drawn over a
  * search field disappears behind it. Portalling them into this empty,
  * zero-height div fixes the whole class of collisions in one place.
+ *
+ * `KumoPortalProvider` reaches only Kumo's own overlays, so
+ * `PortalContainerContext` carries the same layer to the primitives we portal
+ * ourselves.
  *
  * Sits below the toast viewport (`z-100`) on purpose: a toast raised from inside
  * a dialog has to clear that dialog.
@@ -24,7 +30,9 @@ export const OverlayPortal = ({ children }: { children: ReactNode }) => {
 
   return (
     <>
-      <KumoPortalProvider container={layer}>{children}</KumoPortalProvider>
+      <KumoPortalProvider container={layer}>
+        <PortalContainerContext value={layer}>{children}</PortalContainerContext>
+      </KumoPortalProvider>
       {/* Fixed, and the whole point is that it is: this empty box is where every
           overlay first mounts, one frame before Base UI has measured its anchor
           and moved it there, and Base UI focuses into the popup on that same

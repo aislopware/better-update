@@ -1,47 +1,35 @@
-import { Outlet, createFileRoute, isRedirect, redirect } from "@tanstack/react-router";
+import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
 
 import { AppShellSkeleton } from "../components/app-shell-skeleton";
 import { isApprovedUser } from "../lib/access";
-import { ensureError } from "../lib/ensure-error";
+import { claimEnvVaultSession, clearEnvVaultSession } from "../lib/env-vault/cache";
 import { orgsQueryOptions, sessionQueryOptions } from "../queries/auth";
 
 export const Route = createFileRoute("/_authed")({
   ssr: false,
   beforeLoad: async ({ context, location }) => {
-    /* eslint-disable functional/no-try-statements, functional/no-let, functional/no-throw-statements, functional/no-promise-reject, typescript/only-throw-error, init-declarations -- TanStack Router idiom: beforeLoad must throw redirect Response; defensive try/catch coerces non-Error rejects (e.g. `throw undefined`) into Error/redirect so React error boundaries can render instead of crashing render */
-    let session;
-    try {
-      session = await context.queryClient.query({ ...sessionQueryOptions, staleTime: "static" });
-    } catch (error) {
-      if (isRedirect(error)) {
-        throw error;
-      }
-      throw redirect({
-        to: "/auth/login",
-        search: { redirectTo: location.href },
-      });
-    }
+    /* eslint-disable functional/no-throw-statements, functional/no-promise-reject, typescript/only-throw-error -- TanStack Router idiom: beforeLoad must throw redirect Responses */
+    // A failed request rejects and reaches the error screen, whose button retries
+    // it: only a session that is really absent leads to the login page.
+    const session = await context.queryClient.query({
+      ...sessionQueryOptions,
+      staleTime: "static",
+    });
     if (!session?.user) {
+      clearEnvVaultSession();
       throw redirect({
         to: "/auth/login",
         search: { redirectTo: location.href },
       });
     }
+    claimEnvVaultSession(session.session.id);
     // Dev-phase gate: a signed-in but unapproved user can hold a session yet
     // cannot use the app until a superadmin approves them.
     if (!isApprovedUser(session.user)) {
       throw redirect({ to: "/pending-approval" });
     }
-    let orgs;
-    try {
-      orgs = await context.queryClient.query({ ...orgsQueryOptions, staleTime: "static" });
-    } catch (error) {
-      if (isRedirect(error)) {
-        throw error;
-      }
-      throw ensureError(error, "Failed to load organizations");
-    }
-    /* eslint-enable functional/no-try-statements, functional/no-let, functional/no-throw-statements, functional/no-promise-reject, typescript/only-throw-error, init-declarations */
+    /* eslint-enable functional/no-throw-statements, functional/no-promise-reject, typescript/only-throw-error */
+    const orgs = await context.queryClient.query({ ...orgsQueryOptions, staleTime: "static" });
     return { session, user: session.user, orgs };
   },
   // No `pendingMs: 0` here: this layout's beforeLoad is an auth/org redirect

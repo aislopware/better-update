@@ -3,7 +3,6 @@ import { Empty } from "@better-update/ui/components/empty";
 import { CloudArrowUpIcon } from "@phosphor-icons/react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { Link, createFileRoute } from "@tanstack/react-router";
-import { zodValidator } from "@tanstack/zod-adapter";
 import { Suspense } from "react";
 import { z } from "zod";
 
@@ -20,6 +19,7 @@ import {
   DataTableViewOptions,
   IN_PLACE,
   PAGE_SIZE,
+  PageOverflowRedirect,
   PinnedFilterChip,
   computePagination,
   enumArrayParam,
@@ -209,10 +209,11 @@ const UpdatesContent = () => {
     query: urlQuery,
   });
 
-  const { data, error, isPlaceholderData, isLoading, refetch } = updatesQuery;
+  const { data, error, isFetching, isPlaceholderData, isLoading, refetch } = updatesQuery;
   const tableData = [...(data?.items ?? [])];
   const table = useDataTable({
     data: tableData,
+    getRowId: (update) => update.id,
     columns: [...columns],
     // Size stays opt-in (View options) so the table fits without horizontal scroll.
     initialState: { columnVisibility: { size: false } },
@@ -253,7 +254,7 @@ const UpdatesContent = () => {
     runtimeVersion !== undefined ||
     urlQuery.length > 0;
 
-  if (data.total === 0 && !filtersActive && searchDraft.length === 0) {
+  if (!isPlaceholderData && data.total === 0 && !filtersActive && searchDraft.length === 0) {
     return (
       <div className="flex w-full flex-col gap-4">
         {header}
@@ -300,6 +301,12 @@ const UpdatesContent = () => {
           />
         )}
       </DataTableToolbar>
+      <PageOverflowRedirect
+        page={page}
+        safePage={safePage}
+        isFetching={isFetching}
+        isPlaceholderData={isPlaceholderData}
+      />
       <DataTableView
         table={table}
         columnsCount={columns.length}
@@ -334,6 +341,6 @@ const UpdatesPage = () => (
 );
 
 export const Route = createFileRoute("/_authed/_app/projects/$projectSlug/updates/")({
-  validateSearch: zodValidator(updatesSearchSchema),
+  validateSearch: updatesSearchSchema,
   component: UpdatesPage,
 });

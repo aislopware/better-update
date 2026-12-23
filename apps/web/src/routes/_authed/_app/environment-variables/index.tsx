@@ -1,5 +1,4 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { zodValidator } from "@tanstack/zod-adapter";
 
 import { PageHeader } from "../../../../components/page-header";
 import { assertCapability } from "../../../../lib/access";
@@ -22,8 +21,8 @@ const GlobalEnvironmentVariablesPage = () => {
       <EnvVarsView
         mode={{ kind: "global", orgId: activeOrg.id }}
         search={search}
-        onChangeSearch={(next) => {
-          fireAndForget(navigate({ ...IN_PLACE, search: next }));
+        onChangeSearch={(patch) => {
+          fireAndForget(navigate({ ...IN_PLACE, search: (prev) => ({ ...prev, ...patch }) }));
         }}
       />
     </div>
@@ -31,9 +30,9 @@ const GlobalEnvironmentVariablesPage = () => {
 };
 
 export const Route = createFileRoute("/_authed/_app/environment-variables/")({
-  validateSearch: zodValidator(envVarsSearchSchema),
+  validateSearch: envVarsSearchSchema,
   beforeLoad: async ({ context }) => {
-    await assertCapability(context.queryClient, "canManageOrgEnvVars");
+    await assertCapability(context.queryClient, context.activeOrg.id, "canManageOrgEnvVars");
   },
   component: GlobalEnvironmentVariablesPage,
 });

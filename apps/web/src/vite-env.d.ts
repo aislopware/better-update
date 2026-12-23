@@ -12,4 +12,6 @@ interface ImportMetaEnv {
   readonly SITE_VAULT_HOST: string;
   readonly SITE_LEGAL_EMAIL: string;
   readonly SITE_ORG_CREATION: string;
+  readonly SITE_GITHUB_LOGIN: boolean;
+  readonly SITE_GOOGLE_LOGIN: boolean;
 }

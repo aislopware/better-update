@@ -27,11 +27,13 @@ import {
   DataTableFacetedFilter,
   DataTableToolbar,
   enumArrayParam,
+  FilteredEmptyState,
   freeStringArrayParam,
   ListPanel,
   ListPanelFooter,
   PRIMARY_COLUMN_CLASS,
   queryParam,
+  RowDialogHost,
   useClientPagination,
   useDebouncedSearch,
 } from "../../../../lib/data-table";
@@ -240,67 +242,80 @@ const EnvVarsTable = ({
   items,
   orgId,
   showScope,
+  isFiltered,
+  onReset,
   vault,
   invalidate,
 }: {
   items: readonly EnvVar[];
   orgId: string;
   showScope: boolean;
+  isFiltered: boolean;
+  onReset: () => void;
   vault: EnvVaultController;
   invalidate: () => Promise<void>;
 }) => {
   const pagination = useClientPagination(items, "variable");
   if (items.length === 0) {
-    return <EmptyState />;
+    return isFiltered ? (
+      <ListPanel>
+        <FilteredEmptyState entity="environment variables" onClear={onReset} />
+      </ListPanel>
+    ) : (
+      <EmptyState />
+    );
   }
   return (
-    <ListPanel>
-      <Table>
-        <TableHeader>
-          <TableRow>
-            <TableHead className={PRIMARY_COLUMN_CLASS}>Key</TableHead>
-            <TableHead>Environment</TableHead>
-            {showScope ? <TableHead>Scope</TableHead> : null}
-            <TableHead>Visibility</TableHead>
-            <TableHead className="text-right">Revisions</TableHead>
-            <TableHead>Updated</TableHead>
-            <TableHead>
-              <span className="sr-only">Actions</span>
-            </TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {pagination.pageItems.map((envVar, index) => (
-            <EnvVarRow
-              key={envVar.id}
-              envVar={envVar}
-              showScope={showScope}
-              // The list is ordered by key, so a variable defined in three
-              // environments arrives as three adjacent rows. Its definition is
-              // written once, at the top of the run.
-              documentedAbove={
-                pagination.pageItems[index - 1]?.key === envVar.key &&
-                pagination.pageItems[index - 1]?.scope === envVar.scope
-              }
-              hasActions
-              actions={
-                // Editing the label/description needs no vault, so the row menu is
-                // always available; value actions inside it unlock with the vault.
-                <EnvVarRowActions
-                  envVar={envVar}
-                  orgId={orgId}
-                  vault={vault.unlocked}
-                  invalidate={invalidate}
-                />
-              }
-            />
-          ))}
-        </TableBody>
-      </Table>
-      <ListPanelFooter>
-        <ClientPaginationBar state={pagination} />
-      </ListPanelFooter>
-    </ListPanel>
+    // Locking the vault takes an open dialog with it: it may show a value.
+    <RowDialogHost key={vault.unlocked === null ? "locked" : "unlocked"}>
+      <ListPanel>
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead className={PRIMARY_COLUMN_CLASS}>Key</TableHead>
+              <TableHead>Environment</TableHead>
+              {showScope ? <TableHead>Scope</TableHead> : null}
+              <TableHead>Visibility</TableHead>
+              <TableHead className="text-right">Revisions</TableHead>
+              <TableHead>Updated</TableHead>
+              <TableHead>
+                <span className="sr-only">Actions</span>
+              </TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {pagination.pageItems.map((envVar, index) => (
+              <EnvVarRow
+                key={envVar.id}
+                envVar={envVar}
+                showScope={showScope}
+                // The list is ordered by key, so a variable defined in three
+                // environments arrives as three adjacent rows. Its definition is
+                // written once, at the top of the run.
+                documentedAbove={
+                  pagination.pageItems[index - 1]?.key === envVar.key &&
+                  pagination.pageItems[index - 1]?.scope === envVar.scope
+                }
+                hasActions
+                actions={
+                  // Editing the label/description needs no vault, so the row menu is
+                  // always available; value actions inside it unlock with the vault.
+                  <EnvVarRowActions
+                    envVar={envVar}
+                    orgId={orgId}
+                    vault={vault.unlocked}
+                    invalidate={invalidate}
+                  />
+                }
+              />
+            ))}
+          </TableBody>
+        </Table>
+        <ListPanelFooter>
+          <ClientPaginationBar state={pagination} />
+        </ListPanelFooter>
+      </ListPanel>
+    </RowDialogHost>
   );
 };
 
@@ -311,7 +326,12 @@ export const EnvVarsView = ({
 }: {
   mode: Mode;
   search: EnvVarsSearch;
-  onChangeSearch: (next: EnvVarsSearch) => void;
+  /**
+   * Takes only what changed, to be merged into the URL as it is by then. The
+   * search box commits after a delay, and a whole object from the render it was
+   * typed in would undo a filter set or cleared since.
+   */
+  onChangeSearch: (patch: Partial<EnvVarsSearch>) => void;
 }) => {
   const { query, scope, environments } = search;
   // Only a project's list mixes project rows with inherited globals.
@@ -337,7 +357,7 @@ export const EnvVarsView = ({
     initial: query,
     delayMs: SEARCH_DEBOUNCE_MS,
     onCommit: (value) => {
-      onChangeSearch({ ...search, query: value });
+      onChangeSearch({ query: value });
     },
   });
 
@@ -355,16 +375,23 @@ export const EnvVarsView = ({
       ? envVarsQueryOptions(mode.orgId, mode.projectId, filters)
       : globalEnvVarsQueryOptions(mode.orgId, filters);
 
-  const { data, error, isLoading, refetch } = useQuery({
+  const { data, error, isPlaceholderData, refetch } = useQuery({
     ...queryOptions,
     placeholderData: keepPreviousData,
   });
+
+  const isFiltered = query.length > 0 || environments.length > 0 || scope.length > 0;
+  const handleReset = () => {
+    onSearchDraftChange("");
+    onChangeSearch({ query: "", scope: [], environments: [] });
+  };
 
   const renderContent = () => {
     if (error && !data) {
       return <QueryErrorState error={error} onRetry={refetch} />;
     }
-    if (isLoading || !data) {
+    // An empty list kept from the filters before says nothing about these ones.
+    if (!data || (isPlaceholderData && data.items.length === 0)) {
       return (
         <div className="flex flex-col gap-2">
           <Skeleton className="h-9 w-full rounded-md" />
@@ -380,6 +407,8 @@ export const EnvVarsView = ({
         items={data.items}
         orgId={mode.orgId}
         showScope={showScope}
+        isFiltered={isFiltered}
+        onReset={handleReset}
         vault={vault}
         invalidate={invalidateEnvVars}
       />
@@ -403,17 +432,14 @@ export const EnvVarsView = ({
         onSearchDraftChange={onSearchDraftChange}
         scope={scope}
         onScopeChange={(next) => {
-          onChangeSearch({ ...search, scope: [...next] });
+          onChangeSearch({ scope: [...next] });
         }}
         environments={environments}
         onEnvironmentsChange={(next) => {
-          onChangeSearch({ ...search, environments: [...next] });
+          onChangeSearch({ environments: [...next] });
         }}
-        isFiltered={query.length > 0 || environments.length > 0 || scope.length > 0}
-        onReset={() => {
-          onSearchDraftChange("");
-          onChangeSearch({ query: "", scope: [], environments: [] });
-        }}
+        isFiltered={isFiltered}
+        onReset={handleReset}
         vault={vault}
         invalidate={invalidateEnvVars}
       />

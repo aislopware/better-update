@@ -19,7 +19,7 @@ import {
   TableRow,
 } from "@better-update/ui/components/table";
 import { FingerprintIcon, WarningIcon } from "@phosphor-icons/react";
-import { useQuery, useSuspenseQuery } from "@tanstack/react-query";
+import { usePrefetchQuery, useQuery, useSuspenseQueries } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { Suspense } from "react";
 
@@ -197,9 +197,13 @@ const EnvVaultRecipientsSection = ({
   rotationPending: boolean;
   owners: RecipientOwners;
 }) => {
-  const { data: wraps } = useSuspenseQuery(envVaultWrapsQueryOptions(orgId));
-  const { data: keys } = useSuspenseQuery(encryptionKeysQueryOptions(orgId));
-  const { data: accounts } = useSuspenseQuery(accountKeysQueryOptions(orgId));
+  const [{ data: wraps }, { data: keys }, { data: accounts }] = useSuspenseQueries({
+    queries: [
+      envVaultWrapsQueryOptions(orgId),
+      encryptionKeysQueryOptions(orgId),
+      accountKeysQueryOptions(orgId),
+    ],
+  });
   const rows = joinEnvVaultRecipients(wraps.recipients, keys.items, accounts.items, owners);
 
   return (
@@ -215,10 +219,17 @@ const EnvVaultRecipientsSection = ({
 const VaultAccessContent = () => {
   const { activeOrg } = Route.useRouteContext();
   const orgId = activeOrg.id;
-  const { data: vault } = useSuspenseQuery(vaultRecipientsQueryOptions(orgId));
-  const { data: orgVault } = useSuspenseQuery(orgVaultQueryOptions(orgId));
-  const { data: keys } = useSuspenseQuery(encryptionKeysQueryOptions(orgId));
-  const { data: members } = useSuspenseQuery(membersQueryOptions(orgId));
+  // A plain `useQuery` starts only after the suspended ones have settled.
+  usePrefetchQuery(orgRobotAccountsQueryOptions(orgId));
+  const [{ data: vault }, { data: orgVault }, { data: keys }, { data: members }] =
+    useSuspenseQueries({
+      queries: [
+        vaultRecipientsQueryOptions(orgId),
+        orgVaultQueryOptions(orgId),
+        encryptionKeysQueryOptions(orgId),
+        membersQueryOptions(orgId),
+      ],
+    });
   // Robots resolve machine-key owners; a caller who may not list them still gets
   // the page — those rows just show no owner.
   const { data: robots } = useQuery(orgRobotAccountsQueryOptions(orgId));
@@ -273,7 +284,7 @@ const VaultAccess = () => {
 
 export const Route = createFileRoute("/_authed/_app/vault-access")({
   beforeLoad: async ({ context }) => {
-    await assertCapability(context.queryClient, "canViewVaultAccess");
+    await assertCapability(context.queryClient, context.activeOrg.id, "canViewVaultAccess");
   },
   component: VaultAccess,
 });

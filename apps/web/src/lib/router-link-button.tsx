@@ -2,9 +2,8 @@ import { compact } from "@better-update/type-guards";
 import { buttonVariants } from "@better-update/ui/components/button";
 import { cn } from "@better-update/ui/lib/utils";
 import { createLink } from "@tanstack/react-router";
-import { forwardRef } from "react";
 
-import type { ComponentPropsWithoutRef } from "react";
+import type { ComponentProps } from "react";
 
 /**
  * A router link wearing Kumo's button skin.
@@ -23,24 +22,25 @@ type ButtonSkin = Exclude<
   "primary" | "destructive"
 >;
 
-interface LinkButtonAnchorProps extends Omit<ComponentPropsWithoutRef<"a">, "children"> {
+interface LinkButtonAnchorProps extends Omit<ComponentProps<"a">, "children"> {
   readonly variant?: ButtonSkin;
   readonly size?: NonNullable<Parameters<typeof buttonVariants>[0]>["size"];
   readonly shape?: NonNullable<Parameters<typeof buttonVariants>[0]>["shape"];
 }
 
-const LinkButtonAnchor = forwardRef<HTMLAnchorElement, LinkButtonAnchorProps>(
-  ({ variant = "secondary", size, shape, className, ...props }, ref) => (
-    // eslint-disable-next-line jsx-a11y/anchor-has-content -- children arrive through the spread below
-    <a
-      ref={ref}
-      className={cn(buttonVariants(compact({ variant, size, shape })), className)}
-      // eslint-disable-next-line react/jsx-props-no-spreading -- thin styling wrapper over the anchor createLink hands us
-      {...props}
-    />
-  ),
+const LinkButtonAnchor = ({
+  variant = "secondary",
+  size,
+  shape,
+  className,
+  ...props
+}: LinkButtonAnchorProps) => (
+  // eslint-disable-next-line jsx-a11y/anchor-has-content -- children arrive through the spread below
+  <a
+    className={cn(buttonVariants(compact({ variant, size, shape })), className)}
+    // eslint-disable-next-line react/jsx-props-no-spreading -- thin styling wrapper over the anchor createLink hands us
+    {...props}
+  />
 );
-
-LinkButtonAnchor.displayName = "LinkButtonAnchor";
 
 export const RouterLinkButton = createLink(LinkButtonAnchor);

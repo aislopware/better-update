@@ -1,13 +1,14 @@
 import { queryOptions } from "@tanstack/react-query";
 
-import { authClient } from "../lib/auth-client";
+import { authClient, rejectOnAuthClientError } from "../lib/auth-client";
 import { ensureError } from "../lib/ensure-error";
 
 // Invitations are now served by the IAM-gated ManagementApi endpoints
 // (POST/GET/DELETE /api/invitations), not the better-auth organization plugin
 // route. The typed query helper lives in the api-client; re-exported here so
-// existing route imports keep their path. Members still come from better-auth
-// (its accept/role/remove flows are unchanged).
+// existing route imports keep their path. The member list and accepting an
+// invitation still go through better-auth; its routes that change members are
+// disabled on the server.
 export { invitationsQueryOptions } from "@better-update/api-client/react";
 
 // The current actor + active org, including the per-action capabilities the
@@ -18,23 +19,40 @@ export { meQueryOptions } from "@better-update/api-client/react";
 
 export type MemberItem = typeof authClient.$Infer.Member;
 
-/* eslint-disable functional/no-try-statements, functional/no-promise-reject, functional/no-throw-statements -- queryFn must throw a real Error so TanStack Router/Query CatchBoundary's `if (error)` truthy check works; non-Error rejects (e.g. better-auth throwing undefined) crash render with `Uncaught undefined` */
+/**
+ * The most members the server puts in one page (MEMBER_PAGE_LIMIT in apps/server).
+ * It sorts them by join date, so every page continues where the one before it ended.
+ */
+const MEMBER_PAGE_SIZE = 99;
+
+/* eslint-disable functional/no-try-statements, functional/no-promise-reject, functional/no-throw-statements -- queryFn throws a real Error so error screens show a readable message; better-auth can reject with undefined */
 const loadMembers = async (orgId: string): Promise<MemberItem[]> => {
+  const loadPage = async (offset: number) => {
+    const { data } = await rejectOnAuthClientError(
+      authClient.organization.listMembers({
+        query: { organizationId: orgId, limit: MEMBER_PAGE_SIZE, offset },
+      }),
+      "Failed to load organization members",
+    );
+    return data;
+  };
   try {
-    const { data } = await authClient.organization.listMembers({
-      query: { organizationId: orgId },
-    });
-    if (data === null) {
+    const first = await loadPage(0);
+    if (!first) {
       return [];
     }
-    return data.members;
+    const pageCount = Math.ceil(first.total / MEMBER_PAGE_SIZE);
+    const rest = await Promise.all(
+      Array.from({ length: pageCount - 1 }, async (_unused, index) =>
+        loadPage((index + 1) * MEMBER_PAGE_SIZE),
+      ),
+    );
+    return [first, ...rest].flatMap((page) => page?.members ?? []);
   } catch (error) {
     throw ensureError(error, "Failed to load organization members");
   }
 };
 /* eslint-enable functional/no-try-statements, functional/no-promise-reject, functional/no-throw-statements */
-
-export const orgKeyPrefix = (orgId: string) => ["org", orgId] as const;
 
 export const membersQueryOptions = (orgId: string) =>
   queryOptions({

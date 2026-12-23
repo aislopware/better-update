@@ -1,4 +1,4 @@
-/* @vitest-environment jsdom */
+// @vitest-environment jsdom
 // This suite drives the production step-up code, which persists freshness in
 // `sessionStorage`. The `unit` project runs in the Node/Bun runtime (no DOM
 // globals), so opt this file into jsdom for a real `sessionStorage`.
@@ -58,7 +58,6 @@ describe("env-vault step-up freshness", () => {
   });
 
   afterEach(() => {
-    vi.unstubAllGlobals();
     vi.useRealTimers();
   });
 

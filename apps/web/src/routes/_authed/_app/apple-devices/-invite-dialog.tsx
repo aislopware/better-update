@@ -18,12 +18,13 @@ import { FieldGroup } from "@better-update/ui/components/field-layout";
 import { Input } from "@better-update/ui/components/input";
 import { InputGroup } from "@better-update/ui/components/input-group";
 import { Select } from "@better-update/ui/components/select";
+import { toast } from "@better-update/ui/components/toast";
 import { LinkIcon } from "@phosphor-icons/react";
 import { useForm } from "@tanstack/react-form";
 import { useQueryClient } from "@tanstack/react-query";
 import { QRCodeSVG } from "qrcode.react";
 import { useState } from "react";
-import { z } from "zod/v4";
+import { z } from "zod";
 
 import type {
   DeviceClassValue,
@@ -34,9 +35,10 @@ import { CopyButton } from "../../../../lib/copy-button";
 import { getFieldError, onPicked } from "../../../../lib/form-utils";
 import { formatDateTime } from "../../../../lib/format-date";
 import { safeSubmit, useApiMutation } from "../../../../lib/use-api-mutation";
+import { useFormDialog } from "../../../../lib/use-form-dialog";
 import { APPLE_TEAM_NONE, AppleTeamField } from "./-apple-team-field";
 
-const hintNameSchema = z.string().check(z.maxLength(120, "Max 120 characters"));
+const hintNameSchema = z.string().max(120, "Max 120 characters");
 
 const TTL_OPTIONS = [
   { value: "1", label: "1 hour" },
@@ -76,7 +78,12 @@ const ShareInvite = ({
   <>
     <div className="flex flex-col gap-4">
       <div className="flex items-center justify-center rounded-md border bg-white p-4">
-        <QRCodeSVG value={invite.url} size={192} marginSize={2} />
+        <QRCodeSVG
+          title="QR code of the invite link"
+          value={invite.url}
+          size={192}
+          marginSize={2}
+        />
       </div>
       <Field
         label="Invite link"
@@ -242,7 +249,7 @@ const CreateInviteForm = ({
 export const InviteDeviceDialog = ({ orgId }: { orgId: string }) => {
   const [open, setOpen] = useState(false);
   const [invite, setInvite] = useState<DeviceRegistrationRequestItem | null>(null);
-  const [resetKey, setResetKey] = useState(0);
+  const { formKey, isCurrentForm, handleOpenChangeComplete } = useFormDialog(setOpen);
 
   return (
     <Dialog
@@ -251,8 +258,8 @@ export const InviteDeviceDialog = ({ orgId }: { orgId: string }) => {
       onOpenChangeComplete={(next) => {
         if (!next) {
           setInvite(null);
-          setResetKey((prev) => prev + 1);
         }
+        handleOpenChangeComplete(next);
       }}
     >
       <DialogTrigger render={<Button variant="secondary" icon={<LinkIcon weight="bold" />} />}>
@@ -276,7 +283,19 @@ export const InviteDeviceDialog = ({ orgId }: { orgId: string }) => {
             }}
           />
         ) : (
-          <CreateInviteForm key={resetKey} orgId={orgId} onInviteCreated={setInvite} />
+          <CreateInviteForm
+            key={formKey}
+            orgId={orgId}
+            onInviteCreated={(created) => {
+              if (isCurrentForm()) {
+                setInvite(created);
+              } else {
+                toast.success("Invite link created", {
+                  description: "Copy it from pending invites.",
+                });
+              }
+            }}
+          />
         )}
       </DialogContent>
     </Dialog>

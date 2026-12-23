@@ -5,6 +5,8 @@ import { startAuthentication } from "@simplewebauthn/browser";
 
 import type { PublicKeyCredentialRequestOptionsJSON } from "@simplewebauthn/browser";
 
+import { ENV_VAULT_STORAGE_PREFIX } from "./cache";
+
 // Same base URL as the auth client: empty in this repo, so requests resolve
 // against the current origin (the worker serves `/api/auth/*` same-origin in
 // prod; the Vite dev proxy forwards it in development).
@@ -22,7 +24,7 @@ const STEP_UP_FRESH_MS = WEB_ENV_STEP_UP_TTL_MS - STEP_UP_SAFETY_MARGIN_MS;
 // Session-scoped (the server keys the step-up by session, not by org), so a single
 // key tracks freshness across every org/dialog in this tab. sessionStorage ONLY —
 // cleared on tab close, mirroring the unlocked-key cache (see ./cache).
-const STEP_UP_VERIFIED_AT_KEY = "bu.env-vault.step-up-verified-at";
+const STEP_UP_VERIFIED_AT_KEY = `${ENV_VAULT_STORAGE_PREFIX}step-up-verified-at`;
 
 // The env-vault routes are client-only (ssr:false), so sessionStorage is always
 // present here — no SSR guard needed (mirrors ./cache).

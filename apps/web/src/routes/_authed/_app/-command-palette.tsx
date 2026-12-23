@@ -1,17 +1,19 @@
 import { projectsQueryOptions } from "@better-update/api-client/react";
 import { useMountEffect } from "@better-update/react-hooks";
 import { CommandPalette as Palette } from "@better-update/ui/components/command-palette";
+import { DialogTitle } from "@better-update/ui/components/dialog";
 import { Kbd } from "@better-update/ui/components/kbd";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { useDeferredValue, useState } from "react";
 
 import type { ReactNode } from "react";
 
 import { PROJECT_NAV, useOrgNavSections } from "../-sidebar-nav";
+import { SearchLoadError } from "../../../components/search-load-error";
 import { fireAndForget } from "../../../lib/data-table";
 import { EntityAvatar } from "../../../lib/entity-avatar";
 import { THEME_CHOICES } from "../../../lib/theme-choices";
+import { useDebouncedValue } from "../../../lib/use-debounced-value";
 import { useTheme } from "../../../lib/use-theme";
 import { DROPDOWN_FETCH_LIMIT } from "../../../queries/constants";
 
@@ -49,11 +51,12 @@ const matches = (item: PaletteItem, query: string): boolean =>
 // Palette entries mirror the sidebar exactly: org-level nav (capability-gated
 // via useOrgNavSections) outside a project, project subpages inside one.
 const useNavigationItems = (
+  orgId: string,
   projectSlug: string | undefined,
   isSuperadmin: boolean,
 ): PaletteItem[] => {
   const navigate = useNavigate();
-  const orgSections = useOrgNavSections(isSuperadmin);
+  const orgSections = useOrgNavSections(orgId, isSuperadmin);
   return projectSlug === undefined
     ? orgSections
         .flatMap((section) => section.items)
@@ -77,9 +80,12 @@ const useNavigationItems = (
       }));
 };
 
-const useProjectItems = (orgId: string, enabled: boolean, query: string): PaletteItem[] => {
+const useProjectItems = (
+  orgId: string,
+  enabled: boolean,
+  { settled, isSearching, isSettling }: ReturnType<typeof useDebouncedValue>,
+) => {
   const navigate = useNavigate();
-  const isSearching = query.length > 0;
   // Same bounded query the breadcrumb project switcher uses (shared cache key);
   // fetched lazily once the palette opens. Typing switches to a server-side
   // search so projects beyond the fetch limit stay reachable.
@@ -88,12 +94,13 @@ const useProjectItems = (orgId: string, enabled: boolean, query: string): Palett
     enabled,
   });
   const searched = useQuery({
-    ...projectsQueryOptions(orgId, { limit: DROPDOWN_FETCH_LIMIT, query }),
-    enabled: enabled && isSearching,
+    ...projectsQueryOptions(orgId, { limit: DROPDOWN_FETCH_LIMIT, query: settled }),
+    enabled: enabled && settled !== "",
     placeholderData: keepPreviousData,
   });
-  const data = isSearching ? searched.data : base.data;
-  return (data?.items ?? []).map((project) => ({
+  const active = isSearching ? searched : base;
+  const isPending = isSettling || active.isPending || active.isPlaceholderData;
+  const items = (active.data?.items ?? []).map((project): PaletteItem => ({
     id: project.id,
     label: project.name,
     // Already narrowed server-side; the local pass must not drop a hit the
@@ -114,6 +121,12 @@ const useProjectItems = (orgId: string, enabled: boolean, query: string): Palett
       );
     },
   }));
+  return {
+    items,
+    isPending,
+    isError: !isPending && active.isError && active.data === undefined,
+    refetch: active.refetch,
+  };
 };
 
 const useThemeItems = (): PaletteItem[] => {
@@ -161,13 +174,15 @@ export const CommandPalette = ({
   projectSlug,
   isSuperadmin,
 }: CommandPaletteProps) => {
-  // Controlled input so the query drives both the local match above and the
-  // server-side project search.
-  const [search, setSearch] = useState("");
-  const query = useDeferredValue(search.trim().toLowerCase());
+  // Controlled input so the query drives both the local match above, on every
+  // keystroke, and the server-side project search, once typing pauses.
+  const search = useDebouncedValue();
+  const { draft, setDraft: handleSearchChange } = search;
+  const query = draft.trim().toLowerCase();
 
-  const navigationItems = useNavigationItems(projectSlug, isSuperadmin);
-  const projectItems = useProjectItems(orgId, open, query);
+  const navigationItems = useNavigationItems(orgId, projectSlug, isSuperadmin);
+  const projects = useProjectItems(orgId, open, search);
+  const { refetch: refetchProjects } = projects;
   const themeItems = useThemeItems();
 
   const groups: PaletteGroup[] = [
@@ -176,7 +191,7 @@ export const CommandPalette = ({
       label: "Navigation",
       items: navigationItems.filter((item) => matches(item, query)),
     },
-    { id: "projects", label: "Projects", items: projectItems },
+    { id: "projects", label: "Projects", items: projects.items },
     { id: "theme", label: "Theme", items: themeItems.filter((item) => matches(item, query)) },
     // An empty group would still draw its heading, so drop it and let
     // Palette.Empty take over once every group is gone.
@@ -202,7 +217,6 @@ export const CommandPalette = ({
 
   const select = (item: PaletteItem): void => {
     onOpenChange(false);
-    setSearch("");
     item.run();
   };
 
@@ -210,13 +224,21 @@ export const CommandPalette = ({
     <Palette.Root
       open={open}
       onOpenChange={onOpenChange}
+      // Reset after the exit animation so the list does not flash back to
+      // unfiltered on the way out.
+      onOpenChangeComplete={(next) => {
+        if (!next) {
+          handleSearchChange("");
+        }
+      }}
       items={groups}
-      value={search}
-      onValueChange={setSearch}
+      value={draft}
+      onValueChange={handleSearchChange}
       itemToStringValue={(group: PaletteGroup) => group.label}
       onSelect={select}
       getSelectableItems={(all: PaletteGroup[]) => all.flatMap((group) => group.items)}
     >
+      <DialogTitle className="sr-only">Quick search</DialogTitle>
       <Palette.Input placeholder="Search pages, projects…" />
       <Palette.List>
         <Palette.Results>
@@ -240,7 +262,15 @@ export const CommandPalette = ({
             </Palette.Group>
           )}
         </Palette.Results>
-        <Palette.Empty>No results found.</Palette.Empty>
+        {projects.isError ? (
+          <SearchLoadError
+            className="justify-center px-3 py-4"
+            message="Could not load projects."
+            onRetry={refetchProjects}
+          />
+        ) : (
+          <Palette.Empty>{projects.isPending ? "Searching…" : "No results found."}</Palette.Empty>
+        )}
       </Palette.List>
       <PaletteFooter />
     </Palette.Root>

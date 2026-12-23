@@ -14,4 +14,9 @@ export const SITE = {
   legalEmail: import.meta.env.SITE_LEGAL_EMAIL,
   /** Who may create an organization: `approved` or `superadmin`. */
   orgCreation: import.meta.env.SITE_ORG_CREATION,
+  /** Sign-in providers this deployment has a client id for. */
+  socialLogin: {
+    github: import.meta.env.SITE_GITHUB_LOGIN,
+    google: import.meta.env.SITE_GOOGLE_LOGIN,
+  },
 } as const;

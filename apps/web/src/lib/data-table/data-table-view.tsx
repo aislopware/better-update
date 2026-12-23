@@ -7,7 +7,6 @@ import {
   TableRow,
 } from "@better-update/ui/components/table";
 import { cn } from "@better-update/ui/lib/utils";
-import { flexRender } from "@tanstack/react-table";
 
 import type { RowData } from "@tanstack/react-table";
 import type { MouseEvent, ReactNode } from "react";
@@ -18,6 +17,7 @@ import { FilteredEmptyState } from "./list-empty-state";
 import { ListFooterArea } from "./list-footer";
 import { ListPanel, ListPanelFooter, ListPanelHeader } from "./list-panel";
 import { RowCaret } from "./row-caret";
+import { RowDialogHost } from "./row-dialog-host";
 
 import type { FilteredEmptyProps } from "./list-empty-state";
 import type { ListPaginationFooter } from "./list-footer";
@@ -88,24 +88,39 @@ const isMissingValue = (value: unknown): boolean => value === undefined || value
 
 // Em-dash for absent values is gated on typed columns with a real accessor so
 // renderer-only columns (no accessorKey/accessorFn) keep their own output.
-const renderCell = <TData extends RowData>(cell: DataTableCell<TData>): ReactNode =>
-  cell.column.columnDef.meta?.cellType !== undefined &&
-  cell.column.accessorFn !== undefined &&
-  isMissingValue(cell.getValue())
-    ? "—"
-    : flexRender(cell.column.columnDef.cell, cell.getContext());
+//
+// The renderer is called, not mounted as a component the way `flexRender` does:
+// columns are built during render, and a new function would be a new component
+// type, which unmounts the cell and closes the menu or dialog open inside it.
+// So a renderer returns elements and calls no hook itself.
+const renderCell = <TData extends RowData>(cell: DataTableCell<TData>): ReactNode => {
+  const { columnDef, accessorFn } = cell.column;
+  if (
+    columnDef.meta?.cellType !== undefined &&
+    accessorFn !== undefined &&
+    isMissingValue(cell.getValue())
+  ) {
+    return "—";
+  }
+  if (typeof columnDef.cell !== "function") {
+    return columnDef.cell;
+  }
+  // The library types what a renderer returns as `any`.
+  const render: (context: ReturnType<typeof cell.getContext>) => ReactNode = columnDef.cell;
+  return render(cell.getContext());
+};
 
 // The link takes the whole cell so its focus ring frames the name rather than a
 // word inside it, and inherits the cell's own type — it is the row's name, not a
 // styled-up hyperlink sitting in a table.
 const ROW_LINK_CLASS =
-  "focus-visible:ring-kumo-focus block min-w-0 rounded-sm text-inherit no-underline outline-none focus-visible:ring-2";
+  "focus-visible:ring-kumo-focus block min-w-0 rounded-sm text-inherit no-underline outline-hidden focus-visible:ring-2";
 
 /** Which cell holds the row's name: the primary column, else the first one. */
-const linkCellId = <TData extends RowData>(row: DataTableRow<TData>): string | undefined => {
-  const cells = row.getVisibleCells();
-  return (cells.find((cell) => cell.column.columnDef.meta?.primary) ?? cells[0])?.id;
-};
+const linkCellId = <TData extends RowData>(
+  cells: readonly DataTableCell<TData>[],
+): string | undefined =>
+  (cells.find((cell) => cell.column.columnDef.meta?.primary) ?? cells[0])?.id;
 
 // Clicking the row still opens it, because the row is one thing and reading half
 // of it as "not the link" is a distinction nobody makes with a mouse. The click
@@ -137,12 +152,19 @@ const followRowLink = (event: MouseEvent<HTMLElement>): void => {
 
 const DataTableViewRow = <TData extends RowData>({
   row,
+  cells,
   renderRowLink,
 }: {
   row: DataTableRow<TData>;
+  /**
+   * Read by the view, which re-renders with the table. A row stays the same
+   * object when only the columns change, so React Compiler would keep the cells
+   * this component read from it the first time.
+   */
+  cells: readonly DataTableCell<TData>[];
   renderRowLink: RowLinkRender<TData> | undefined;
 }) => {
-  const nameCellId = renderRowLink ? linkCellId(row) : undefined;
+  const nameCellId = renderRowLink ? linkCellId(cells) : undefined;
   return (
     <TableRow
       className={cn(
@@ -152,7 +174,7 @@ const DataTableViewRow = <TData extends RowData>({
       )}
       onClick={renderRowLink ? followRowLink : undefined}
     >
-      {row.getVisibleCells().map((cell) => {
+      {cells.map((cell) => {
         const { meta } = cell.column.columnDef;
         const content = renderCell(cell);
         return (
@@ -211,7 +233,7 @@ const FilteredEmptyRow = ({
   // Nothing here is a row to act on, so the pointer gets no answer — but the
   // colour has to be the island's own, not transparent: a cell takes its
   // background from its row, and behind the rows is the panel's chrome.
-  <TableRow className="hover:bg-kumo-base">
+  <TableRow className="hover:bg-kumo-base!">
     <TableCell colSpan={columnsCount} className="whitespace-normal">
       <FilteredEmptyState entity={entity} onClear={onClear} />
     </TableCell>
@@ -238,6 +260,9 @@ export const DataTableView = <TData extends RowData>({
     emptyMessage === undefined ? null : (
       <MessageEmptyRow columnsCount={totalColumns} message={emptyMessage} />
     );
+  // No rows but a count above zero is a page past the end, on its way to one that
+  // exists: neither "nothing here" nor "nothing matches" is true of the list.
+  const isBetweenPages = pagination !== undefined && pagination.totalCount > 0;
   const emptyRow = filteredEmpty?.isFiltered ? (
     <FilteredEmptyRow
       columnsCount={totalColumns}
@@ -251,43 +276,54 @@ export const DataTableView = <TData extends RowData>({
   );
   const hasFooter = pagination !== undefined || countLabel !== undefined;
   return (
-    <ListPanel
-      className={cn("transition-opacity", isPlaceholderData ? "opacity-60" : "opacity-100")}
-    >
-      {title === undefined ? null : (
-        <ListPanelHeader title={title} description={description} actions={actions} />
-      )}
-      {/* Headers never wrap: a two-line "App version" over one-line neighbours
+    <RowDialogHost>
+      <ListPanel
+        className={cn("transition-opacity", isPlaceholderData ? "opacity-60" : "opacity-100")}
+      >
+        {title === undefined ? null : (
+          <ListPanelHeader title={title} description={description} actions={actions} />
+        )}
+        {/* Headers never wrap: a two-line "App version" over one-line neighbours
           makes a straight header row look broken, and the primary column has
           already taken the width the others would have wrapped to fit. */}
-      <Table className="[&_th]:whitespace-nowrap">
-        <TableHeader>
-          {table.getHeaderGroups().map((group) => (
-            <TableRow key={group.id}>
-              {group.headers.map((header) => (
-                <DataTableColumnHeader key={header.id} header={header} />
-              ))}
-              {renderRowLink ? <TableHead aria-hidden className="w-8" /> : null}
-            </TableRow>
-          ))}
-        </TableHeader>
-        <TableBody>
-          {rows.length === 0
-            ? emptyRow
-            : rows.map((row) => (
-                <DataTableViewRow key={row.id} row={row} renderRowLink={renderRowLink} />
-              ))}
-        </TableBody>
-      </Table>
-      {hasFooter ? (
-        <ListPanelFooter>
-          <ListFooterArea
-            countLabel={countLabel}
-            pagination={pagination}
-            isPlaceholderData={isPlaceholderData}
-          />
-        </ListPanelFooter>
-      ) : null}
-    </ListPanel>
+        <Table className="[&_th]:whitespace-nowrap">
+          <TableHeader>
+            {table.getHeaderGroups().map((group) => (
+              <TableRow key={group.id}>
+                {group.headers.map((header) => (
+                  <DataTableColumnHeader
+                    key={header.id}
+                    header={header}
+                    sortDir={header.column.getIsSorted()}
+                  />
+                ))}
+                {renderRowLink ? <TableHead aria-hidden className="w-8" /> : null}
+              </TableRow>
+            ))}
+          </TableHeader>
+          <TableBody>
+            {rows.length === 0
+              ? !isBetweenPages && emptyRow
+              : rows.map((row) => (
+                  <DataTableViewRow
+                    key={row.id}
+                    row={row}
+                    cells={row.getVisibleCells()}
+                    renderRowLink={renderRowLink}
+                  />
+                ))}
+          </TableBody>
+        </Table>
+        {hasFooter ? (
+          <ListPanelFooter>
+            <ListFooterArea
+              countLabel={countLabel}
+              pagination={pagination}
+              isPlaceholderData={isPlaceholderData}
+            />
+          </ListPanelFooter>
+        ) : null}
+      </ListPanel>
+    </RowDialogHost>
   );
 };

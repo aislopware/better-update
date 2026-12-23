@@ -1,4 +1,4 @@
-/* @vitest-environment jsdom */
+// @vitest-environment jsdom
 // A successful unlock caches the vault key in `sessionStorage`. The `unit` project
 // runs in the Node/Bun runtime (no DOM globals), so opt this file into jsdom for a
 // real `sessionStorage` — see `step-up.test.ts` for the same fix.
@@ -52,6 +52,12 @@ describe("unlocking the env vault in the browser", () => {
       /wrong passphrase/i,
     );
     await expect(unlockEnvVault("org-1", "not the passphrase")).rejects.not.toThrow(/invalid tag/);
+  });
+
+  it("asks for a newer browser instead of blaming the passphrase when base64 is not native", async () => {
+    await enrollEscrow();
+    vi.stubGlobal("Uint8Array", {});
+    await expect(unlockEnvVault("org-1", PASSPHRASE)).rejects.toThrow(/browser is too old/i);
   });
 
   it("remaps a wrap this account key cannot open to the re-grant hint", async () => {

@@ -19,8 +19,9 @@ import { useForm } from "@tanstack/react-form";
 import { useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 
-import { generateSlug, getFieldError, nameSchema, slugSchema } from "../../../../lib/form-utils";
+import { getFieldError, nameSchema, setDerivedSlug, slugSchema } from "../../../../lib/form-utils";
 import { safeSubmit, useApiMutation } from "../../../../lib/use-api-mutation";
+import { useFormDialog } from "../../../../lib/use-form-dialog";
 
 export const CreateProjectFormContent = ({
   orgId,
@@ -45,7 +46,8 @@ export const CreateProjectFormContent = ({
 
   const form = useForm({
     defaultValues: { name: "", slug: "" },
-    onSubmit: async ({ value }) => safeSubmit(createProjectMutation.mutateAsync(value)),
+    onSubmit: async ({ value }) =>
+      safeSubmit(createProjectMutation.mutateAsync({ ...value, name: value.name.trim() })),
   });
 
   return (
@@ -80,10 +82,7 @@ export const CreateProjectFormContent = ({
                   const name = event.target.value;
                   field.handleChange(name);
                   if (!slugEdited.current) {
-                    form.setFieldValue("slug", generateSlug(name), {
-                      dontUpdateMeta: true,
-                      dontValidate: true,
-                    });
+                    setDerivedSlug(form, name);
                   }
                 }}
                 onBlur={field.handleBlur}
@@ -150,18 +149,10 @@ export const CreateProjectFormContent = ({
 
 export const CreateProjectDialog = ({ orgId }: { orgId: string }) => {
   const [open, setOpen] = useState(false);
-  const [resetKey, setResetKey] = useState(0);
+  const { formKey, closeAfterSubmit, handleOpenChangeComplete } = useFormDialog(setOpen);
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={setOpen}
-      onOpenChangeComplete={(next) => {
-        if (!next) {
-          setResetKey((prev) => prev + 1);
-        }
-      }}
-    >
+    <Dialog open={open} onOpenChange={setOpen} onOpenChangeComplete={handleOpenChangeComplete}>
       <DialogTrigger render={<Button variant="primary" icon={<PlusIcon weight="bold" />} />}>
         Create project
       </DialogTrigger>
@@ -172,13 +163,7 @@ export const CreateProjectDialog = ({ orgId }: { orgId: string }) => {
             Projects organize your OTA updates and deployment channels.
           </DialogDescription>
         </DialogHeader>
-        <CreateProjectFormContent
-          key={resetKey}
-          orgId={orgId}
-          onSuccess={() => {
-            setOpen(false);
-          }}
-        />
+        <CreateProjectFormContent key={formKey} orgId={orgId} onSuccess={closeAfterSubmit} />
       </DialogContent>
     </Dialog>
   );

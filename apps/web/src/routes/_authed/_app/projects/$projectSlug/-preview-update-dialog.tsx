@@ -145,7 +145,12 @@ const PreviewBody = ({
       <div className="flex flex-col gap-2">
         <span className="text-kumo-subtle text-xs font-medium uppercase">Update group</span>
         <InputGroup>
-          <InputGroup.Input readOnly value={update.groupId} className="font-mono text-xs" />
+          <InputGroup.Input
+            readOnly
+            aria-label="Group ID"
+            value={update.groupId}
+            className="font-mono text-xs"
+          />
           <InputGroup.Addon align="end">
             <CopyButton value={update.groupId} label="Group ID" size="xs" />
           </InputGroup.Addon>

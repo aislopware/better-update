@@ -10,5 +10,6 @@ export const buildCliCallbackRedirect = (callbackUrl: string, token: string): st
   return url.toString();
 };
 
-export const buildCliLoginRedirectTarget = (callbackUrl: string): string =>
-  `/auth/cli-login?callbackUrl=${encodeURIComponent(callbackUrl)}`;
+/** `org` is the organization the login page has to log the CLI in to. */
+export const buildCliLoginRedirectTarget = (callbackUrl: string, org?: string): string =>
+  `/auth/cli-login?${new URLSearchParams({ callbackUrl, ...(org === undefined ? {} : { org }) }).toString()}`;

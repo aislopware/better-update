@@ -4,30 +4,35 @@ import {
 } from "@better-update/api-client/react";
 import { Empty } from "@better-update/ui/components/empty";
 import { PackageIcon } from "@phosphor-icons/react";
-import { keepPreviousData, useQuery, useSuspenseQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { Link, createFileRoute } from "@tanstack/react-router";
-import { zodValidator } from "@tanstack/zod-adapter";
-import { Suspense } from "react";
 import { z } from "zod";
 
+import type { BuildCompatibilityMatrixResult, BuildWithArtifact } from "@better-update/api";
 import type {
   BuildAudience,
   BuildDistribution,
   BuildPlatformValue,
   BuildSortColumn,
+  BuildsFilters,
 } from "@better-update/api-client/react";
 
 import { CompatibilityMatrix } from "../-compatibility-matrix";
 import { CliCommandBlock } from "../../../../../../components/cli-command-block";
 import { PageHeader } from "../../../../../../components/page-header";
 import { QueryErrorState } from "../../../../../../components/query-error-state";
-import { FilterBarSkeleton, TableSkeleton } from "../../../../../../components/skeletons";
+import {
+  FilterBarSkeleton,
+  TablePanelSkeleton,
+  TableSkeleton,
+} from "../../../../../../components/skeletons";
 import {
   DataTableToolbar,
   DataTableView,
   DataTableViewOptions,
   IN_PLACE,
   PAGE_SIZE,
+  PageOverflowRedirect,
   PinnedFilterChip,
   computePagination,
   enumArrayParam,
@@ -97,43 +102,55 @@ const BuildsEmptyState = () => (
   />
 );
 
-const BuildsSkeleton = () => (
-  <>
-    <PageHeader
-      title="Builds"
-      description="Native binaries this project has produced, and which channels can update each one."
-    />
-    <FilterBarSkeleton hasSearch selectCount={3} />
-    <TableSkeleton columns={7} rows={6} />
-  </>
-);
+/** Loads and fails in its own slot: the table below has rows without it. */
+const BuildsCompatibility = ({
+  builds,
+  matrix,
+  error,
+  refetch,
+}: {
+  builds: readonly BuildWithArtifact[];
+  matrix: typeof BuildCompatibilityMatrixResult.Type | undefined;
+  error: Error | null;
+  refetch: () => Promise<unknown>;
+}) => {
+  if (matrix) {
+    return (
+      <CompatibilityMatrix
+        builds={builds}
+        matrix={matrix}
+        missingRuntimeVersions={matrix.missingRuntimeVersions}
+      />
+    );
+  }
+  return error ? (
+    <QueryErrorState error={error} onRetry={refetch} />
+  ) : (
+    <TablePanelSkeleton columns={4} rows={3} />
+  );
+};
 
 const isBuildDistribution = (value: string | undefined): value is BuildDistribution =>
   value !== undefined && (DISTRIBUTIONS as readonly string[]).includes(value);
 
-const useBuildColumns = ({
-  orgId,
-  projectId,
-  platformIsPinned,
-  distributionIsPinned,
-  audienceIsPinned,
-  runtimeIsPinned,
-}: {
-  readonly orgId: string;
-  readonly projectId: string;
-  readonly platformIsPinned: boolean;
-  readonly distributionIsPinned: boolean;
-  readonly audienceIsPinned: boolean;
-  readonly runtimeIsPinned: boolean;
-}) =>
-  withoutPinnedColumns(buildBuildsColumns(orgId, projectId), {
-    platform: platformIsPinned,
-    distribution: distributionIsPinned,
-    audience: audienceIsPinned,
-    runtimeVersion: runtimeIsPinned,
-  });
+// audience is a two-value enum, so "both selected" ≡ no filter and the API
+// keeps its single-value param; platform and distribution are true multi
+// filters (every platform selected is sent as-is — it matches everything).
+const filterParams = ({
+  platform,
+  distribution,
+  audience,
+  runtimeVersion,
+  query,
+}: Omit<z.infer<typeof buildsSearchSchema>, "page" | "sort">): BuildsFilters => ({
+  ...(platform.length > 0 ? { platform } : {}),
+  ...(distribution.length > 0 ? { distribution } : {}),
+  ...(audience.length === 1 ? { audience: audience[0] } : {}),
+  ...(runtimeVersion ? { runtimeVersion } : {}),
+  ...(query ? { query } : {}),
+});
 
-const BuildsContent = () => {
+const BuildsPage = () => {
   const { activeOrg, project } = Route.useRouteContext();
   const orgId = activeOrg.id;
   const { id: projectId, slug: projectSlug } = project;
@@ -215,37 +232,29 @@ const BuildsContent = () => {
     );
   };
 
-  // audience is a two-value enum, so "both selected" ≡ no filter and the API
-  // keeps its single-value param; platform and distribution are true multi
-  // filters (every platform selected is sent as-is — it matches everything).
-  const { data, error, isPlaceholderData, isLoading, refetch } = useQuery({
+  const { data, error, isFetching, isPlaceholderData, isLoading, refetch } = useQuery({
     ...buildsQueryOptions(orgId, projectId, {
       page,
       limit: PAGE_SIZE,
-      ...(platform.length > 0 ? { platform } : {}),
-      ...(distribution.length > 0 ? { distribution } : {}),
-      ...(audience.length === 1 ? { audience: audience[0] } : {}),
-      ...(runtimeVersion ? { runtimeVersion } : {}),
-      ...(urlQuery ? { query: urlQuery } : {}),
+      ...filterParams({ platform, distribution, audience, runtimeVersion, query: urlQuery }),
       sort: apiSort,
     }),
     placeholderData: keepPreviousData,
   });
+  // Read here rather than in the panel, so it is requested along with the list.
+  const matrixQuery = useQuery(buildCompatibilityMatrixQueryOptions(orgId, projectId));
 
-  const { data: matrix } = useSuspenseQuery(buildCompatibilityMatrixQueryOptions(orgId, projectId));
-
-  const columns = useBuildColumns({
-    orgId,
-    projectId,
-    platformIsPinned: platform.length === 1,
-    distributionIsPinned: distribution.length === 1,
-    audienceIsPinned: audience.length === 1,
-    runtimeIsPinned: runtimeVersion !== undefined,
+  const columns = withoutPinnedColumns(buildBuildsColumns(orgId, projectId), {
+    platform: platform.length === 1,
+    distribution: distribution.length === 1,
+    audience: audience.length === 1,
+    runtimeVersion: runtimeVersion !== undefined,
   });
   const tableData = [...(data?.items ?? [])];
 
   const table = useDataTable({
     data: tableData,
+    getRowId: (build) => build.id,
     columns: [...columns],
     // Secondary numeric columns stay opt-in (View options) so the table fits
     // without horizontal scroll.
@@ -283,7 +292,7 @@ const BuildsContent = () => {
     runtimeVersion !== undefined ||
     urlQuery.length > 0;
 
-  if (data.total === 0 && !filtersActive && searchDraft.length === 0) {
+  if (!isPlaceholderData && data.total === 0 && !filtersActive && searchDraft.length === 0) {
     return (
       <div className="flex w-full flex-col gap-4">
         <PageHeader
@@ -303,10 +312,11 @@ const BuildsContent = () => {
         title="Builds"
         description="Native binaries this project has produced, and which channels can update each one."
       />
-      <CompatibilityMatrix
+      <BuildsCompatibility
         builds={tableData}
-        matrix={matrix}
-        missingRuntimeVersions={matrix.missingRuntimeVersions}
+        matrix={matrixQuery.data}
+        error={matrixQuery.error}
+        refetch={matrixQuery.refetch}
       />
       <DataTableToolbar
         search={{
@@ -341,6 +351,12 @@ const BuildsContent = () => {
           />
         )}
       </DataTableToolbar>
+      <PageOverflowRedirect
+        page={page}
+        safePage={safePage}
+        isFetching={isFetching}
+        isPlaceholderData={isPlaceholderData}
+      />
       <DataTableView
         table={table}
         columnsCount={columns.length}
@@ -368,13 +384,7 @@ const BuildsContent = () => {
   );
 };
 
-const BuildsPage = () => (
-  <Suspense fallback={<BuildsSkeleton />}>
-    <BuildsContent />
-  </Suspense>
-);
-
 export const Route = createFileRoute("/_authed/_app/projects/$projectSlug/builds/")({
-  validateSearch: zodValidator(buildsSearchSchema),
+  validateSearch: buildsSearchSchema,
   component: BuildsPage,
 });

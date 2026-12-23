@@ -1,5 +1,4 @@
 import { createUpdate } from "@better-update/api-client/react";
-import { buildRollbackDirectiveBody } from "@better-update/expo-protocol";
 import { Button } from "@better-update/ui/components/button";
 import {
   Dialog,
@@ -40,6 +39,10 @@ export const RollbackToEmbeddedDialog = ({
   const rollbackMutation = useApiMutation({
     mutationFn: async () =>
       createUpdate({
+        // The branch may have been renamed, or be served by a channel of another
+        // name: its name could then create a new branch no device is on. The name
+        // goes along for a server that does not know `branchId`.
+        branchId: update.branchId,
         branch: branchName,
         // Target by id, never by the route's slug: slug is a display handle that
         // can be re-pointed, and the id is what every other call on this page uses.
@@ -50,8 +53,9 @@ export const RollbackToEmbeddedDialog = ({
         groupId: crypto.randomUUID(),
         metadata: {},
         assets: [],
+        // No directiveBody: the server then dates the rollback itself, after the
+        // live update even when that one came from a machine with a fast clock.
         isRollback: true,
-        directiveBody: buildRollbackDirectiveBody(new Date().toISOString()),
       }),
     onSuccess: async () => {
       toast.success("Rollback directive created");

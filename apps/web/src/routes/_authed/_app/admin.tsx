@@ -11,7 +11,6 @@ import { toast } from "@better-update/ui/components/toast";
 import { UsersIcon } from "@phosphor-icons/react";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, redirect } from "@tanstack/react-router";
-import { zodValidator } from "@tanstack/zod-adapter";
 import { z } from "zod";
 
 import type { AdminUserItem } from "@better-update/api-client/react";
@@ -26,6 +25,7 @@ import {
   DataTableView,
   IN_PLACE,
   PAGE_SIZE,
+  PageOverflowRedirect,
   computePagination,
   enumArrayParam,
   fireAndForget,
@@ -177,7 +177,7 @@ const AdminUsers = () => {
     },
   });
 
-  const { data, error, isPlaceholderData, isLoading, refetch } = useQuery({
+  const { data, error, isFetching, isPlaceholderData, isLoading, refetch } = useQuery({
     ...adminUsersQueryOptions({
       page,
       limit: PAGE_SIZE,
@@ -198,6 +198,7 @@ const AdminUsers = () => {
 
   const table = useDataTable({
     data: tableData,
+    getRowId: (user) => user.id,
     columns: [...columns],
     enableSorting: false,
   });
@@ -239,7 +240,8 @@ const AdminUsers = () => {
   const { safePage } = computePagination(data.total, page);
 
   const isFiltered = urlQuery.length > 0 || status.length > 0;
-  const showsGlobalEmpty = data.total === 0 && !isFiltered && searchDraft.length === 0;
+  const showsGlobalEmpty =
+    !isPlaceholderData && data.total === 0 && !isFiltered && searchDraft.length === 0;
 
   const emptyState = (
     <Empty
@@ -271,6 +273,12 @@ const AdminUsers = () => {
             }}
           />
         </DataTableToolbar>
+        <PageOverflowRedirect
+          page={page}
+          safePage={safePage}
+          isFetching={isFetching}
+          isPlaceholderData={isPlaceholderData}
+        />
         {showsGlobalEmpty ? (
           emptyState
         ) : (
@@ -295,7 +303,7 @@ const AdminUsers = () => {
 };
 
 export const Route = createFileRoute("/_authed/_app/admin")({
-  validateSearch: zodValidator(adminSearchSchema),
+  validateSearch: adminSearchSchema,
   beforeLoad: ({ context }) => {
     if (!isSuperadminUser(context.user)) {
       // eslint-disable-next-line functional/no-throw-statements, typescript/only-throw-error -- TanStack Router idiom: throw redirect preserves typed `to` inference

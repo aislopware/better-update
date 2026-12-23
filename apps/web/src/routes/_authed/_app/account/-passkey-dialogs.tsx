@@ -17,10 +17,16 @@ import { useForm } from "@tanstack/react-form";
 import { useState } from "react";
 
 import { ConfirmDialog } from "../../../../components/confirm-dialog";
-import { authClient, rejectOnAuthClientError } from "../../../../lib/auth-client";
+import { SignInAgainButton } from "../../../../components/sign-in-again-button";
+import {
+  authClient,
+  isSessionNotFreshError,
+  rejectOnAuthClientError,
+} from "../../../../lib/auth-client";
 import { VAULT_HOST, isVaultHost } from "../../../../lib/env-vault/host";
 import { getFieldError, requiredStringSchema } from "../../../../lib/form-utils";
 import { safeSubmit, useApiMutation } from "../../../../lib/use-api-mutation";
+import { useFormDialog } from "../../../../lib/use-form-dialog";
 
 import type { UserPasskey } from "../../../../queries/auth";
 
@@ -81,6 +87,18 @@ const AddPasskeyForm = ({
     },
   });
 
+  if (isSessionNotFreshError(addMutation.error)) {
+    return (
+      <>
+        <p role="alert">You signed in more than a day ago. Sign in again to add a passkey.</p>
+        <DialogFooter>
+          <DialogClose render={<Button variant="secondary" />}>Cancel</DialogClose>
+          <SignInAgainButton variant="primary" />
+        </DialogFooter>
+      </>
+    );
+  }
+
   return (
     <form
       className="contents"
@@ -129,7 +147,7 @@ const AddPasskeyForm = ({
  */
 export const AddPasskeyDialog = ({ invalidate }: { invalidate: () => Promise<void> }) => {
   const [open, setOpen] = useState(false);
-  const [resetKey, setResetKey] = useState(0);
+  const { formKey, closeAfterSubmit, handleOpenChangeComplete } = useFormDialog(setOpen);
 
   // No vault origin configured (`BU_VAULT_HOST` empty) ⇒ the web vault is off
   // for this deployment, so there is nowhere a passkey ceremony could run and
@@ -157,15 +175,7 @@ export const AddPasskeyDialog = ({ invalidate }: { invalidate: () => Promise<voi
   }
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={setOpen}
-      onOpenChangeComplete={(next) => {
-        if (!next) {
-          setResetKey((prev) => prev + 1);
-        }
-      }}
-    >
+    <Dialog open={open} onOpenChange={setOpen} onOpenChangeComplete={handleOpenChangeComplete}>
       <DialogTrigger
         render={<Button variant="secondary" icon={<FingerprintIcon weight="bold" />} />}
       >
@@ -179,13 +189,7 @@ export const AddPasskeyDialog = ({ invalidate }: { invalidate: () => Promise<voi
             environment-variable vault.
           </DialogDescription>
         </DialogHeader>
-        <AddPasskeyForm
-          key={resetKey}
-          invalidate={invalidate}
-          onSuccess={() => {
-            setOpen(false);
-          }}
-        />
+        <AddPasskeyForm key={formKey} invalidate={invalidate} onSuccess={closeAfterSubmit} />
       </DialogContent>
     </Dialog>
   );
@@ -273,30 +277,20 @@ export const RenamePasskeyDialog = ({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) => {
-  const [resetKey, setResetKey] = useState(0);
+  const { formKey, closeAfterSubmit, handleOpenChangeComplete } = useFormDialog(onOpenChange);
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={onOpenChange}
-      onOpenChangeComplete={(next) => {
-        if (!next) {
-          setResetKey((prev) => prev + 1);
-        }
-      }}
-    >
+    <Dialog open={open} onOpenChange={onOpenChange} onOpenChangeComplete={handleOpenChangeComplete}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Rename passkey</DialogTitle>
           <DialogDescription>Give this passkey a recognizable name.</DialogDescription>
         </DialogHeader>
         <RenamePasskeyForm
-          key={resetKey}
+          key={formKey}
           passkey={passkey}
           invalidate={invalidate}
-          onSuccess={() => {
-            onOpenChange(false);
-          }}
+          onSuccess={closeAfterSubmit}
         />
       </DialogContent>
     </Dialog>

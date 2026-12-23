@@ -215,9 +215,18 @@ VALUES
       { cookie: state.cookies },
     );
     expect(createRollbackResponse.status).toBe(201);
+    const { id: rollbackId } = await createRollbackResponse.json();
+
+    // Devices now get the rollback, so the update below it can no longer change.
+    const refusedEditResponse = await patch(
+      "/api/updates/dash-update-stable-current/rollout",
+      { percentage: 25 },
+      { cookie: state.cookies },
+    );
+    expect(refusedEditResponse.status).toBe(409);
 
     const editUpdateRolloutResponse = await patch(
-      "/api/updates/dash-update-stable-current/rollout",
+      `/api/updates/${rollbackId}/rollout`,
       { percentage: 25 },
       { cookie: state.cookies },
     );
@@ -225,13 +234,13 @@ VALUES
     const editUpdateRolloutBody = await editUpdateRolloutResponse.json();
     expect(editUpdateRolloutBody).toStrictEqual(
       expect.objectContaining({
-        id: "dash-update-stable-current",
+        id: rollbackId,
         rolloutPercentage: 25,
       }),
     );
 
     const completeUpdateRolloutResponse = await post(
-      "/api/updates/dash-update-stable-current/rollout/complete",
+      `/api/updates/${rollbackId}/rollout/complete`,
       {},
       { cookie: state.cookies },
     );
@@ -239,7 +248,7 @@ VALUES
     const completeUpdateRolloutBody = await completeUpdateRolloutResponse.json();
     expect(completeUpdateRolloutBody).toStrictEqual(
       expect.objectContaining({
-        id: "dash-update-stable-current",
+        id: rollbackId,
         rolloutPercentage: 100,
       }),
     );

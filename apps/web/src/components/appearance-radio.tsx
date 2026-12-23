@@ -10,6 +10,8 @@ interface AppearanceOption<T extends string> {
 }
 
 interface AppearanceRadioGroupProps<T extends string> {
+  /** Names the group for assistive tech; the page draws its own heading. */
+  readonly label: string;
   readonly value: T;
   readonly onValueChange: (value: T) => void;
   readonly options: readonly AppearanceOption<T>[];
@@ -24,6 +26,7 @@ interface AppearanceRadioGroupProps<T extends string> {
  * the item's label above its caption.
  */
 export const AppearanceRadioGroup = <T extends string>({
+  label,
   value,
   onValueChange,
   options,
@@ -42,13 +45,14 @@ export const AppearanceRadioGroup = <T extends string>({
     // selected item is only tinted. Separate cards keep their own border and
     // the stronger selected edge. The group then lays them out itself — two-up,
     // widening to the option count once there is room, since these previews are
-    // equal siblings that read as one row. The selector reaches past the
-    // fieldset to the row Kumo renders inside it.
+    // equal siblings that read as one row. The selector targets the row
+    // Kumo marks as `items`.
     className={cn(
-      "[&>div]:grid [&>div]:grid-cols-2 [&>div]:gap-3 sm:[&>div]:grid-cols-3",
+      "*:data-[kumo-part=items]:grid *:data-[kumo-part=items]:grid-cols-2 *:data-[kumo-part=items]:gap-3 sm:*:data-[kumo-part=items]:grid-cols-3",
       className,
     )}
   >
+    <Radio.Legend className="sr-only">{label}</Radio.Legend>
     {options.map((option) => (
       <Radio.Item
         key={option.value}

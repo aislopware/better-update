@@ -7,7 +7,7 @@ import {
 } from "@better-update/api-client/react";
 import { safeJsonParse } from "@better-update/safe-json";
 import { Badge } from "@better-update/ui/components/badge";
-import { Button, buttonVariants } from "@better-update/ui/components/button";
+import { Button } from "@better-update/ui/components/button";
 import { cn } from "@better-update/ui/lib/utils";
 import { CaretRightIcon, PackageIcon } from "@phosphor-icons/react";
 import { useSuspenseQueries } from "@tanstack/react-query";
@@ -18,13 +18,7 @@ import type { BuildDebugArtifact, BuildWithArtifact } from "@better-update/api";
 
 import { FORMAT_LABELS, formatBytes } from "../-build-helpers";
 import { synthesizeBuildChannels } from "../-compatibility-join";
-import { DeleteBuildDialog } from "../-delete-build-dialog";
-import { InstallLinkDialog } from "../-install-link-dialog";
-import {
-  ChannelBadge,
-  DistributionIndicator,
-  PlatformIndicator,
-} from "../../../../../../components/attribute-badges";
+import { ChannelBadge } from "../../../../../../components/attribute-badges";
 import { DetailHeader, DetailNotFound } from "../../../../../../components/detail-header";
 import { DetailStat, DetailStatStrip } from "../../../../../../components/detail-stats";
 import { DetailCardSkeleton } from "../../../../../../components/skeletons";
@@ -38,10 +32,10 @@ import {
 } from "../../../../../../lib/data-table";
 import { ROW_LINK_DIVIDED } from "../../../../../../lib/panel-links";
 import { pluralize } from "../../../../../../lib/pluralize";
-import { RelativeTime } from "../../../../../../lib/relative-time";
 import { RouterLink } from "../../../../../../lib/resource-link";
 import { RouterLinkButton } from "../../../../../../lib/router-link-button";
 import { useApiMutation } from "../../../../../../lib/use-api-mutation";
+import { BuildDetailHeader } from "./-build-detail-header";
 import { DesktopDistributionCard } from "./-desktop-distribution-card";
 import { DesktopReleasesCard } from "./-desktop-releases-card";
 import { MacosDistributionCard } from "./-macos-distribution-card";
@@ -350,61 +344,6 @@ const BuildNotFoundState = ({ projectSlug }: { projectSlug: string }) => (
   />
 );
 
-// What names this build: where it runs, how it is handed out, which version it
-// is, and when it landed. Runtime and git ref belong to the metadata card below
-// — a header that lists every field is the card, printed twice.
-const BuildHeaderMeta = ({ build }: { build: BuildWithArtifact }) => (
-  <>
-    <PlatformIndicator platform={build.platform} />
-    <DistributionIndicator distribution={build.distribution} />
-    {build.appVersion ? (
-      <span className="font-mono text-xs">
-        App {build.appVersion}
-        {build.buildNumber ? ` (#${build.buildNumber})` : ""}
-      </span>
-    ) : null}
-    <span>
-      Created <RelativeTime value={build.createdAt} />
-    </span>
-  </>
-);
-
-/**
- * Detail-page header: shared DetailHeader anatomy with the build's title,
- * meta chips, and install/download/delete actions.
- */
-const BuildDetailHeader = ({
-  build,
-  orgId,
-  projectId,
-}: {
-  build: BuildWithArtifact;
-  orgId: string;
-  projectId: string;
-}) => (
-  <DetailHeader
-    title={(build.message ?? build.profile) || `Build ${build.id.slice(0, 8)}`}
-    meta={<BuildHeaderMeta build={build} />}
-    actions={
-      <>
-        {build.artifact ? (
-          <>
-            <InstallLinkDialog build={build} buttonVariant="outline" buttonLabel="Install" />
-            <a
-              aria-label="Download artifact"
-              className={buttonVariants({ variant: "secondary" })}
-              href={`/api/builds/${build.id}/artifact`}
-            >
-              Download
-            </a>
-          </>
-        ) : null}
-        <DeleteBuildDialog build={build} orgId={orgId} projectId={projectId} />
-      </>
-    }
-  />
-);
-
 const BuildDetailContent = () => {
   const { buildId } = Route.useParams();
   const { activeOrg, project } = Route.useRouteContext();
@@ -429,7 +368,12 @@ const BuildDetailContent = () => {
 
   return (
     <>
-      <BuildDetailHeader build={build} orgId={orgId} projectId={projectId} />
+      <BuildDetailHeader
+        build={build}
+        orgId={orgId}
+        projectId={projectId}
+        projectSlug={project.slug}
+      />
       {/* What the build is comes first, across the page — it used to sit at the
           bottom under everything it identifies. Then the binary and its symbols
           in one column against the channels it can reach in the other: a build

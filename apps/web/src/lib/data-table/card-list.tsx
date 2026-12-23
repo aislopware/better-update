@@ -61,7 +61,11 @@ export const CardList = <TItem,>({
       )}
     >
       {items.length === 0 ? (
-        <div className="border-kumo-line rounded-lg border border-dashed">{empty}</div>
+        // No cards but a count above zero is a page past the end, on its way to
+        // one that exists, so neither empty message is true of the list.
+        !(pagination !== undefined && pagination.totalCount > 0) && (
+          <div className="border-kumo-line rounded-lg border border-dashed">{empty}</div>
+        )
       ) : (
         <ul className="m-0 flex list-none flex-col gap-3 p-0">
           {items.map((item) => (

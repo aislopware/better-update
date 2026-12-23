@@ -1,21 +1,46 @@
 import { getApiError } from "@better-update/api-client";
 import { toast } from "@better-update/ui/components/toast";
-import { useMutation } from "@tanstack/react-query";
+import { hashKey, useMutation } from "@tanstack/react-query";
+import { useRef } from "react";
 
 import type { MutationFunctionContext, UseMutationOptions } from "@tanstack/react-query";
 
+/**
+ * `mutate` ignores a call that repeats the one still running: `isPending`
+ * disables a button only on the next render, and the second click of a double
+ * click can come before it. A call with other variables, such as the next row
+ * of a list, still goes out.
+ */
 export const useApiMutation = <TData, TVariables = void, TOnMutateResult = unknown>(
   options: UseMutationOptions<TData, unknown, TVariables, TOnMutateResult>,
 ) => {
-  const { onError, ...rest } = options;
+  const { onError, onSettled, ...rest } = options;
+  const running = useRef<string | null>(null);
 
-  return useMutation({
+  const mutation = useMutation({
     ...rest,
     onError: async (error, variables, onMutateResult, context: MutationFunctionContext) => {
       toast.error(getApiError(error));
       await onError?.(error, variables, onMutateResult, context);
     },
+    onSettled: async (data, error, variables, onMutateResult, context: MutationFunctionContext) => {
+      if (running.current === hashKey([variables])) {
+        running.current = null;
+      }
+      await onSettled?.(data, error, variables, onMutateResult, context);
+    },
   });
+
+  const mutate: typeof mutation.mutate = (...args) => {
+    const call = hashKey([args[0]]);
+    if (running.current === call) {
+      return;
+    }
+    running.current = call;
+    mutation.mutate(...args);
+  };
+
+  return { ...mutation, mutate };
 };
 
 /**

@@ -7,7 +7,7 @@ import {
   ToolboxComponent,
   TooltipComponent,
 } from "echarts/components";
-// eslint-disable-next-line import/no-namespace -- `echarts/core` has no default export and Kumo's charts take the whole namespace object as a prop
+// eslint-disable-next-line import/no-namespace, oxc/no-barrel-file -- `echarts/core` has no default export and Kumo's charts take the whole namespace object as a prop
 import * as echarts from "echarts/core";
 import { CanvasRenderer } from "echarts/renderers";
 

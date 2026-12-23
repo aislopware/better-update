@@ -259,10 +259,10 @@ export const PROJECT_NAV: ProjectNavSection[] = [
 
 // Capability-gated org nav sections, shared by the sidebar and the ⌘K command
 // palette so both surfaces show exactly the same entries.
-export const useOrgNavSections = (isSuperadmin: boolean): OrgNavSection[] => {
+export const useOrgNavSections = (orgId: string, isSuperadmin: boolean): OrgNavSection[] => {
   // Progressive reveal: while /api/me is in flight only ungated entries render,
   // so capability-gated entries never flash in and out.
-  const { data: me } = useQuery(meQueryOptions());
+  const { data: me } = useQuery(meQueryOptions(orgId));
   return (isSuperadmin ? [...ORG_NAV, ADMIN_NAV] : ORG_NAV)
     .map((section) => {
       const items = section.items.filter(
@@ -337,8 +337,14 @@ const NavSection = ({
   );
 };
 
-export const OrgNavSections = ({ isSuperadmin = false }: { isSuperadmin?: boolean }) => {
-  const sections = useOrgNavSections(isSuperadmin);
+export const OrgNavSections = ({
+  orgId,
+  isSuperadmin = false,
+}: {
+  orgId: string;
+  isSuperadmin?: boolean;
+}) => {
+  const sections = useOrgNavSections(orgId, isSuperadmin);
   return (
     <>
       {sections.map((section) => (

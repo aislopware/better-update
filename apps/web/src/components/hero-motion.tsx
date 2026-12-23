@@ -254,25 +254,20 @@ export const HeroMotion = () => {
             ref={canvasRef}
             aria-label="Decorative hero animation"
             onPointerDown={(event) => {
-              onDown(event.clientX);
+              if (event.isPrimary) {
+                onDown(event.clientX);
+              }
+            }}
+            onPointerMove={(event) => {
+              if (event.isPrimary) {
+                onMove(event.clientX);
+              }
             }}
             onPointerUp={onUp}
             onPointerOut={onUp}
-            onMouseMove={(event) => {
-              onMove(event.clientX);
-            }}
-            onTouchStart={(event) => {
-              if (event.touches[0]) {
-                onDown(event.touches[0].clientX);
-              }
-            }}
-            onTouchEnd={onUp}
-            onTouchMove={(event) => {
-              if (event.touches[0]) {
-                onMove(event.touches[0].clientX);
-              }
-            }}
-            className="size-full cursor-grab opacity-0 transition-opacity duration-700 ease-out [contain:layout_paint_size]"
+            // Vertical swipes and pinches stay with the page. The browser would
+            // otherwise claim a sideways swipe too and cancel the drag.
+            className="size-full cursor-grab touch-pan-y touch-pinch-zoom opacity-0 transition-opacity duration-700 ease-out [contain:layout_paint_size]"
           />
           {EDGES.map((edge) => (
             <div

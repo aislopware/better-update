@@ -15,12 +15,12 @@ import { toast } from "@better-update/ui/components/toast";
 import { ArrowsClockwiseIcon } from "@phosphor-icons/react";
 import { useForm } from "@tanstack/react-form";
 import { useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
 
 import type { Update } from "@better-update/api";
 
 import { PlatformBadge } from "../../../../../components/attribute-badges";
 import { safeSubmit, useApiMutation } from "../../../../../lib/use-api-mutation";
+import { useFormDialog } from "../../../../../lib/use-form-dialog";
 import { invalidateUpdates } from "./-update-helpers";
 
 interface RepublishUpdateDialogProps {
@@ -135,18 +135,10 @@ export const RepublishUpdateDialog = ({
   open,
   onOpenChange,
 }: RepublishUpdateDialogProps) => {
-  const [resetKey, setResetKey] = useState(0);
+  const { formKey, closeAfterSubmit, handleOpenChangeComplete } = useFormDialog(onOpenChange);
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={onOpenChange}
-      onOpenChangeComplete={(nextOpen) => {
-        if (!nextOpen) {
-          setResetKey((prev) => prev + 1);
-        }
-      }}
-    >
+    <Dialog open={open} onOpenChange={onOpenChange} onOpenChangeComplete={handleOpenChangeComplete}>
       <DialogContent size="lg">
         <DialogHeader>
           <DialogTitle>Republish update</DialogTitle>
@@ -155,14 +147,12 @@ export const RepublishUpdateDialog = ({
           </DialogDescription>
         </DialogHeader>
         <RepublishForm
-          key={resetKey}
+          key={formKey}
           update={update}
           branchName={branchName}
           orgId={orgId}
           projectId={projectId}
-          onSuccess={() => {
-            onOpenChange(false);
-          }}
+          onSuccess={closeAfterSubmit}
         />
       </DialogContent>
     </Dialog>

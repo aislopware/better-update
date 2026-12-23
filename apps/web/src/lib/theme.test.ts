@@ -92,15 +92,9 @@ describe(getResolvedThemeFromCookie, () => {
 
 describe(getBaseThemeSnapshot, () => {
   // The router spreads its base context into every match, so this has to read
-  // the cookie at call time — a snapshot frozen at boot would drag a stale
-  // theme back onto `<html>` for the pending phase of the next navigation.
+  // the cookie at call time — a snapshot frozen at boot could return a stale
+  // theme.
   it("re-reads the cookie on every call", () => {
-    Object.defineProperty(globalThis, "matchMedia", {
-      writable: true,
-      configurable: true,
-      value: () => ({ matches: false }),
-    });
-
     stubCookieJar("theme=dark");
     expect(getBaseThemeSnapshot()).toStrictEqual({ theme: "dark", resolvedTheme: "dark" });
 

@@ -18,11 +18,17 @@ import { useForm } from "@tanstack/react-form";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
-import { authClient, rejectOnAuthClientError } from "../../../../lib/auth-client";
+import { SignInAgainButton } from "../../../../components/sign-in-again-button";
+import {
+  authClient,
+  isSessionNotFreshError,
+  rejectOnAuthClientError,
+} from "../../../../lib/auth-client";
 import { runPasskeyStepUp } from "../../../../lib/env-vault/step-up";
 import { unlockEnvVault } from "../../../../lib/env-vault/unlock";
 import { getFieldError, requiredStringSchema } from "../../../../lib/form-utils";
 import { safeSubmit, useApiMutation } from "../../../../lib/use-api-mutation";
+import { useFormDialog } from "../../../../lib/use-form-dialog";
 import { passkeysQueryOptions } from "../../../../queries/auth";
 
 import type { UnlockedEnvVault } from "../../../../lib/env-vault/use-env-vault";
@@ -145,13 +151,24 @@ const UnlockForm = ({
             );
           }}
         </form.Field>
-        <PasskeyPrompt
-          hasPasskey={passkeysQuery.data === undefined ? undefined : passkeysQuery.data.length > 0}
-          enrolling={enrollMutation.isPending}
-          onAdd={() => {
-            enrollMutation.mutate();
-          }}
-        />
+        {isSessionNotFreshError(enrollMutation.error) ? (
+          <div role="alert" className="flex flex-col items-start gap-2">
+            <p className="text-kumo-subtle text-sm">
+              You signed in more than a day ago. Sign in again to add a passkey.
+            </p>
+            <SignInAgainButton />
+          </div>
+        ) : (
+          <PasskeyPrompt
+            hasPasskey={
+              passkeysQuery.data === undefined ? undefined : passkeysQuery.data.length > 0
+            }
+            enrolling={enrollMutation.isPending}
+            onAdd={() => {
+              enrollMutation.mutate();
+            }}
+          />
+        )}
       </FieldGroup>
       <DialogFooter>
         <DialogClose render={<Button variant="secondary" />}>Cancel</DialogClose>
@@ -188,18 +205,10 @@ export const EnvVaultUnlockDialog = ({
   onUnlocked: (vault: UnlockedEnvVault) => void;
 }) => {
   const [open, setOpen] = useState(false);
-  const [resetKey, setResetKey] = useState(0);
+  const { formKey, closeAfterSubmit, handleOpenChangeComplete } = useFormDialog(setOpen);
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={setOpen}
-      onOpenChangeComplete={(next) => {
-        if (!next) {
-          setResetKey((prev) => prev + 1);
-        }
-      }}
-    >
+    <Dialog open={open} onOpenChange={setOpen} onOpenChangeComplete={handleOpenChangeComplete}>
       <DialogTrigger
         render={<Button variant="secondary" icon={<LockKeyOpenIcon weight="bold" />} />}
       >
@@ -214,12 +223,10 @@ export const EnvVaultUnlockDialog = ({
           </DialogDescription>
         </DialogHeader>
         <UnlockForm
-          key={resetKey}
+          key={formKey}
           orgId={orgId}
           onUnlocked={onUnlocked}
-          onSuccess={() => {
-            setOpen(false);
-          }}
+          onSuccess={closeAfterSubmit}
         />
       </DialogContent>
     </Dialog>

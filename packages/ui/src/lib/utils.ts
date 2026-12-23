@@ -1,6 +1,2 @@
-import { clsx } from "clsx";
-import { twMerge } from "tailwind-merge";
-
-import type { ClassValue } from "clsx";
-
-export const cn = (...inputs: ClassValue[]): string => twMerge(clsx(inputs));
+// The merge engine Kumo's own components use, so a class list is resolved by one set of rules.
+export { cn } from "@cloudflare/kumo/utils";

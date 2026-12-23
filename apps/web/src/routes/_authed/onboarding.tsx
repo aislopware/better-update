@@ -11,17 +11,16 @@ import { Link } from "@better-update/ui/components/link";
 import { EnvelopeSimpleIcon } from "@phosphor-icons/react";
 import { useForm } from "@tanstack/react-form";
 import { useQueryClient } from "@tanstack/react-query";
-import { createFileRoute, redirect, useRouter } from "@tanstack/react-router";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 import { useRef } from "react";
 
 import { CenteredCardBody, CenteredCardPage } from "../../components/centered-card-page";
 import { StatusMedallion } from "../../components/status-medallion";
 import { canCreateOrganization } from "../../lib/access";
-import { generateSlug, getFieldError, nameSchema, slugSchema } from "../../lib/form-utils";
+import { getFieldError, nameSchema, setDerivedSlug, slugSchema } from "../../lib/form-utils";
 import { logout } from "../../lib/logout";
 import { useCreateAndActivateOrgMutation } from "../../lib/org-mutations";
 import { safeSubmit, useApiMutation } from "../../lib/use-api-mutation";
-import { orgsQueryOptions, sessionQueryOptions } from "../../queries/auth";
 
 const SignedInAs = () => {
   const queryClient = useQueryClient();
@@ -75,27 +74,14 @@ const AwaitingInvitation = () => (
 );
 
 const CreateFirstOrganization = () => {
-  const router = useRouter();
-  const queryClient = useQueryClient();
   const slugEdited = useRef(false);
 
-  const createOrg = useCreateAndActivateOrgMutation({
-    onSuccess: async () => {
-      // Prime the auth guards (session + orgs) with fresh data BEFORE navigating
-      // so the redirect chain reads warm cache instead of fetching — and
-      // suspending — mid-transition (which surfaces a router `undefined` throw).
-      await Promise.all([
-        queryClient.refetchQueries({ queryKey: sessionQueryOptions.queryKey, type: "all" }),
-        queryClient.refetchQueries({ queryKey: orgsQueryOptions.queryKey, type: "all" }),
-      ]);
-      await router.navigate({ to: "/" });
-    },
-  });
+  const createOrg = useCreateAndActivateOrgMutation();
 
   const form = useForm({
     defaultValues: { name: "", slug: "" },
     onSubmit: async ({ value }) => {
-      await safeSubmit(createOrg.mutateAsync(value));
+      await safeSubmit(createOrg.mutateAsync({ ...value, name: value.name.trim() }));
     },
   });
 
@@ -104,7 +90,7 @@ const CreateFirstOrganization = () => {
       <CardHeader>
         <CardTitle className="text-xl font-semibold">Create your organization</CardTitle>
         <CardDescription>
-          An organization is where a team manages its projects and API keys together.
+          An organization is where a team manages its projects and credentials together.
         </CardDescription>
       </CardHeader>
       <CardContent>
@@ -138,10 +124,7 @@ const CreateFirstOrganization = () => {
                     onChange={(event) => {
                       field.handleChange(event.target.value);
                       if (!slugEdited.current) {
-                        form.setFieldValue("slug", generateSlug(event.target.value), {
-                          dontUpdateMeta: true,
-                          dontValidate: true,
-                        });
+                        setDerivedSlug(form, event.target.value);
                       }
                     }}
                     onBlur={field.handleBlur}

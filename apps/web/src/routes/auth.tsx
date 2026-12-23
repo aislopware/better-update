@@ -7,7 +7,7 @@ import { sessionQueryOptions } from "../queries/auth";
 export const Route = createFileRoute("/auth")({
   ssr: false,
   beforeLoad: async ({ context }) => {
-    /* eslint-disable functional/no-try-statements, functional/no-let, functional/no-promise-reject, functional/no-throw-statements, init-declarations -- TanStack Router CatchBoundary uses `if (error)` truthy check that drops `undefined`/`null`/falsy errors; coerce non-Error rejects to a real Error so the boundary can render */
+    /* eslint-disable functional/no-try-statements, functional/no-let, functional/no-promise-reject, functional/no-throw-statements, init-declarations -- non-Error rejects are turned into an Error so the error screen shows a readable message; better-auth can reject with undefined */
     let session;
     try {
       session = await context.queryClient.query({ ...sessionQueryOptions, staleTime: "static" });

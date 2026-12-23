@@ -29,11 +29,12 @@ import { Switch } from "@better-update/ui/components/switch";
 import { toast } from "@better-update/ui/components/toast";
 import { cn } from "@better-update/ui/lib/utils";
 import { FolderIcon, MagnifyingGlassIcon } from "@phosphor-icons/react";
-import { useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
 import type { CredentialBindingTypeValue } from "@better-update/api";
 
+import { SearchLoadError } from "../../../components/search-load-error";
 import { useServerSearchList } from "../../../components/server-search-combobox";
 import { RowActionsMenu } from "../../../lib/data-table";
 import { useApiMutation } from "../../../lib/use-api-mutation";
@@ -46,18 +47,12 @@ import { DROPDOWN_FETCH_LIMIT } from "../../../queries/constants";
 // An ORG-WIDE binding ("All projects") covers every project, present and
 // future — no per-project rows needed.
 
-interface ProjectOption {
-  readonly id: string;
-  readonly name: string;
+/** The binding fields every org credential carries. */
+interface CredentialBindings {
+  readonly boundProjectIds: readonly string[];
+  readonly boundProjects: readonly { readonly id: string; readonly name: string }[];
+  readonly boundToAllProjects: boolean;
 }
-
-// `status: "all"` so bindings to archived projects still resolve to a name.
-const useOrgProjects = (orgId: string): readonly ProjectOption[] => {
-  const { data } = useSuspenseQuery(
-    projectsQueryOptions(orgId, { limit: DROPDOWN_FETCH_LIMIT, status: "all" }),
-  );
-  return data.items;
-};
 
 // Credential list queries whose `boundProjectIds` change with a bind/unbind of
 // each resource type — an appleTeam binding also cascades into team-scoped
@@ -78,27 +73,22 @@ const MAX_VISIBLE_PROJECT_CHIPS = 3;
 // Below this count the whole checklist is scannable at a glance — no filter box.
 const CHECKLIST_FILTER_THRESHOLD = 8;
 
-export const BoundProjectChips = ({
+/** Which projects a credential is bound to — the Projects column, data only. */
+export const BoundProjectsCell = ({
   boundProjectIds,
+  boundProjects,
   boundToAllProjects,
-  projects,
-}: {
-  boundProjectIds: readonly string[];
-  boundToAllProjects: boolean;
-  projects: readonly ProjectOption[];
-}) => {
+}: CredentialBindings) => {
   if (boundToAllProjects) {
     return <Badge variant="secondary">All projects</Badge>;
   }
   if (boundProjectIds.length === 0) {
     return <span className="text-kumo-subtle text-xs">Not bound to any project</span>;
   }
-  const named = boundProjectIds.map((projectId) => ({
-    id: projectId,
-    name: projects.find((project) => project.id === projectId)?.name ?? "Unknown project",
-  }));
-  const visible = named.slice(0, MAX_VISIBLE_PROJECT_CHIPS);
-  const overflowCount = named.length - visible.length;
+  // The server names only the projects this user may open.
+  const unnamedCount = boundProjectIds.length - boundProjects.length;
+  const visible = boundProjects.slice(0, MAX_VISIBLE_PROJECT_CHIPS);
+  const overflowCount = boundProjects.length - visible.length;
   return (
     <div className="flex flex-wrap items-center gap-1">
       {visible.map((project) => (
@@ -110,7 +100,7 @@ export const BoundProjectChips = ({
         <Popover>
           <Popover.Trigger
             className="cursor-pointer"
-            aria-label={`Show all ${named.length} bound projects`}
+            aria-label={`Show all ${boundProjects.length} bound projects`}
           >
             <Badge variant="outline">+{overflowCount}</Badge>
           </Popover.Trigger>
@@ -119,7 +109,7 @@ export const BoundProjectChips = ({
           <Popover.Content align="start" className="w-64 gap-2 px-0">
             <Popover.Title className="px-4 text-sm">Bound projects</Popover.Title>
             <ul className="max-h-64 overflow-y-auto">
-              {named
+              {boundProjects
                 .toSorted((left, right) => left.name.localeCompare(right.name))
                 .map((project) => (
                   <li key={project.id} className="px-4 py-1 text-sm">
@@ -129,6 +119,12 @@ export const BoundProjectChips = ({
             </ul>
           </Popover.Content>
         </Popover>
+      ) : null}
+      {unnamedCount > 0 ? (
+        <span className="text-kumo-subtle text-xs">
+          {boundProjects.length > 0 ? "and " : ""}
+          {unnamedCount} {unnamedCount === 1 ? "project" : "projects"} you cannot open
+        </span>
       ) : null}
     </div>
   );
@@ -202,26 +198,28 @@ const BindingsChecklist = ({
   resourceType,
   resourceId,
   boundProjectIds,
-  projects,
   disabled,
 }: {
   orgId: string;
   resourceType: CredentialBindingTypeValue;
   resourceId: string;
   boundProjectIds: readonly string[];
-  projects: readonly ProjectOption[];
   disabled: boolean;
 }) => {
   // Server-side search: the checklist page is bounded by DROPDOWN_FETCH_LIMIT,
   // so typing queries the whole org instead of filtering the first page.
+  const firstPageOptions = projectsQueryOptions(orgId, {
+    limit: DROPDOWN_FETCH_LIMIT,
+    status: "all",
+  });
   const list = useServerSearchList((query) =>
-    projectsQueryOptions(
-      orgId,
-      query
-        ? { limit: DROPDOWN_FETCH_LIMIT, query, status: "all" }
-        : { limit: DROPDOWN_FETCH_LIMIT, status: "all" },
-    ),
+    query
+      ? projectsQueryOptions(orgId, { limit: DROPDOWN_FETCH_LIMIT, query, status: "all" })
+      : firstPageOptions,
   );
+  const { refetch } = list;
+  // `list.items` narrows with the search; these decisions need the whole page.
+  const firstPage = useQuery(firstPageOptions);
   const queryClient = useQueryClient();
   const toggleMutation = useApiMutation({
     mutationFn: async (input: { readonly projectId: string; readonly next: boolean }) =>
@@ -239,7 +237,13 @@ const BindingsChecklist = ({
     },
   });
 
-  if (projects.length === 0) {
+  if (firstPage.isPending) {
+    return <p className="text-kumo-subtle text-sm">Loading projects…</p>;
+  }
+  if (firstPage.data === undefined) {
+    return <SearchLoadError message="Could not load projects." onRetry={refetch} />;
+  }
+  if (firstPage.data.items.length === 0) {
     return <p className="text-kumo-subtle text-sm">No projects in this organization yet.</p>;
   }
 
@@ -247,11 +251,12 @@ const BindingsChecklist = ({
 
   return (
     <div className="grid gap-3">
-      {projects.length > CHECKLIST_FILTER_THRESHOLD || list.defaultListTruncated ? (
+      {firstPage.data.items.length > CHECKLIST_FILTER_THRESHOLD ? (
         <InputGroup>
           <InputGroup.Input
             type="search"
             value={list.search}
+            aria-label="Filter projects"
             placeholder="Filter projects…"
             onChange={(event) => {
               list.handleSearchChange(event.target.value);
@@ -263,7 +268,10 @@ const BindingsChecklist = ({
         </InputGroup>
       ) : null}
       <div className="grid max-h-[40vh] gap-3 overflow-y-auto">
-        {visibleProjects.length === 0 ? (
+        {list.isError ? (
+          <SearchLoadError message="Could not load projects." onRetry={refetch} />
+        ) : null}
+        {visibleProjects.length === 0 && !list.isError ? (
           <ChecklistEmptyState query={list.search.trim()} isPending={list.isPending} />
         ) : (
           visibleProjects.map((project) => (
@@ -272,6 +280,7 @@ const BindingsChecklist = ({
               className={cn("flex items-center gap-2 text-sm", disabled && "opacity-50")}
             >
               <Checkbox
+                aria-label={project.name}
                 checked={boundProjectIds.includes(project.id)}
                 disabled={disabled || toggleMutation.isPending}
                 onCheckedChange={(next) => {
@@ -284,26 +293,6 @@ const BindingsChecklist = ({
         )}
       </div>
     </div>
-  );
-};
-
-/** Which projects a credential is bound to — the Projects column, data only. */
-export const BoundProjectsCell = ({
-  orgId,
-  boundProjectIds,
-  boundToAllProjects,
-}: {
-  orgId: string;
-  boundProjectIds: readonly string[];
-  boundToAllProjects: boolean;
-}) => {
-  const projects = useOrgProjects(orgId);
-  return (
-    <BoundProjectChips
-      boundProjectIds={boundProjectIds}
-      boundToAllProjects={boundToAllProjects}
-      projects={projects}
-    />
   );
 };
 
@@ -333,7 +322,6 @@ export const BindingRowActions = ({
   boundProjectIds: readonly string[];
   boundToAllProjects: boolean;
 }) => {
-  const projects = useOrgProjects(orgId);
   const [open, setOpen] = useState(false);
   const [resetKey, setResetKey] = useState(0);
 
@@ -378,7 +366,6 @@ export const BindingRowActions = ({
               resourceType={resourceType}
               resourceId={resourceId}
               boundProjectIds={boundProjectIds}
-              projects={projects}
               disabled={boundToAllProjects}
             />
           </div>
@@ -394,25 +381,18 @@ export const BindingRowActions = ({
 // Team-scoped ASC keys (and other Apple-team children) inherit the team's
 // bindings (§1a cascade) and manage nothing of their own — read-only chips.
 export const InheritedProjectsCell = ({
-  orgId,
   boundProjectIds,
+  boundProjects,
   boundToAllProjects,
-}: {
-  orgId: string;
-  boundProjectIds: readonly string[];
-  boundToAllProjects: boolean;
-}) => {
-  const projects = useOrgProjects(orgId);
-  return (
-    <div className="flex flex-col items-start gap-1">
-      <BoundProjectChips
-        boundProjectIds={boundProjectIds}
-        boundToAllProjects={boundToAllProjects}
-        projects={projects}
-      />
-      {boundProjectIds.length === 0 && !boundToAllProjects ? null : (
-        <span className="text-kumo-subtle text-xs">Inherited from team</span>
-      )}
-    </div>
-  );
-};
+}: CredentialBindings) => (
+  <div className="flex flex-col items-start gap-1">
+    <BoundProjectsCell
+      boundProjectIds={boundProjectIds}
+      boundProjects={boundProjects}
+      boundToAllProjects={boundToAllProjects}
+    />
+    {boundProjectIds.length === 0 && !boundToAllProjects ? null : (
+      <span className="text-kumo-subtle text-xs">Inherited from team</span>
+    )}
+  </div>
+);

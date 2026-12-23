@@ -14,7 +14,16 @@ const TEST_SUFFIX = /\.test\.tsx?$/;
 const HARDCODED_HEX = /#[0-9a-f]{3,8}\b/gi;
 const HARDCODED_RGB = /\b(?:rgb|rgba|hsl|hsla)\s*\(/gi;
 const HARDCODED_TAILWIND_COLORS =
-  /\b(?:bg|text|border|ring|outline|shadow|accent|fill|stroke|caret|decoration)-(?:white|black|slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-\d{2,3}\b/g;
+  /\b(?:bg|text|border|ring|outline|shadow|accent|fill|stroke|caret|decoration)-(?:white|black|(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-\d{2,3})\b/g;
+
+/** Uses that have to keep one colour in both themes. */
+const ALLOWED_TAILWIND_COLORS = new Set([
+  // Initials on a background computed from the name, the same in both themes.
+  "/lib/entity-avatar.tsx: text-white",
+  // A scanner needs the QR code's light quiet zone in dark mode too.
+  "/routes/_authed/_app/apple-devices/-invite-dialog.tsx: bg-white",
+  "/routes/_authed/_app/projects/$projectSlug/-install-link-dialog.tsx: bg-white",
+]);
 
 const walk = (dir: string): string[] => {
   const entries: string[] = [];
@@ -80,19 +89,27 @@ describe("cSS audit: no hardcoded colors in app code", () => {
     expect(violations).toStrictEqual([]);
   });
 
-  it("no Tailwind hardcoded color utility classes in className attributes", () => {
-    const violations: string[] = [];
+  // Reads the whole source rather than `className` alone, so it also covers
+  // `cn(...)` arguments, ternaries and class constants.
+  it("no Tailwind hardcoded color utility classes", () => {
+    const violations = files.flatMap((file) =>
+      Array.from(
+        readFileSync(file, "utf8").matchAll(HARDCODED_TAILWIND_COLORS),
+        ([utility]) => `${file.replace(APP_SRC, "")}: ${utility}`,
+      ),
+    );
 
-    for (const file of files) {
-      const content = readFileSync(file, "utf8");
-      for (const cn of extractClassNames(content)) {
-        const twMatches = cn.match(HARDCODED_TAILWIND_COLORS);
-        if (twMatches) {
-          violations.push(`${file.replace(APP_SRC, "")}: ${twMatches.join(", ")}`);
-        }
-      }
-    }
+    expect(violations.filter((violation) => !ALLOWED_TAILWIND_COLORS.has(violation))).toStrictEqual(
+      [],
+    );
+  });
 
-    expect(violations).toStrictEqual([]);
+  it("matches black and white without a shade, and the palette with one", () => {
+    const source = `cn("bg-white", on ? "text-black!" : "dark:border-red-500") bg-red text-blueish`;
+    expect(source.match(HARDCODED_TAILWIND_COLORS)).toStrictEqual([
+      "bg-white",
+      "text-black",
+      "border-red-500",
+    ]);
   });
 });

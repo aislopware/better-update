@@ -81,11 +81,10 @@ const derivePageLabel = (pathname: string, matches: readonly RouteMatch[]) => {
 };
 
 export const DocumentTitle = () => {
-  const pathname = useRouterState({ select: (state) => state.location.pathname });
-  const matches = useRouterState({
-    select: (state) => state.matches as readonly RouteMatch[],
+  const label = useRouterState({
+    select: (state) =>
+      derivePageLabel(state.location.pathname, state.matches as readonly RouteMatch[]),
   });
-  const label = derivePageLabel(pathname, matches);
   const title = label ? `${label} - ${APP_NAME}` : APP_NAME;
   return <title>{title}</title>;
 };

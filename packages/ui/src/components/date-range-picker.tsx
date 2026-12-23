@@ -3,10 +3,10 @@ import { format } from "date-fns";
 import { useState } from "react";
 
 import type { ReactNode } from "react";
-import type { DateRange } from "react-day-picker";
 
 import { Badge } from "#/components/badge";
 import { Button } from "#/components/button";
+import type { DateRange } from "#/components/date-picker";
 import { DatePicker } from "#/components/date-picker";
 import { Input } from "#/components/input";
 import { Popover } from "#/components/popover";
@@ -70,13 +70,12 @@ const FilterTriggerContent = ({
   </>
 );
 
+// A time input the user cleared reports "", which means the whole day: without
+// the default, the end bound stays at midnight and the last day drops out.
 const applyTimeToDate = (date: Date, time: string, isEnd: boolean): Date => {
-  const [hourPart, minutePart] = time.split(":");
+  const [hourPart, minutePart] = (time || (isEnd ? "23:59" : "00:00")).split(":");
   const hours = Number(hourPart);
   const minutes = Number(minutePart);
-  if (!Number.isInteger(hours) || !Number.isInteger(minutes)) {
-    return date;
-  }
   const next = new Date(date);
   next.setHours(hours, minutes, isEnd ? 59 : 0, isEnd ? 999 : 0);
   return next;
@@ -108,15 +107,12 @@ const DateRangePanel = ({
   // render as impure and would skip the whole component.
   // eslint-disable-next-line react/hook-use-state -- seeded once on mount, never set
   const [defaultMonth] = useState(() => value?.from ?? new Date());
-  const handleApply = (): void => {
-    if (pendingRange?.from) {
-      const from = applyTimeToDate(pendingRange.from, fromTime, false);
-      const to = applyTimeToDate(pendingRange.to ?? pendingRange.from, toTime, true);
-      onApply({ from, to });
-    } else {
-      onApply(undefined);
-    }
+  const applied = pendingRange?.from && {
+    from: applyTimeToDate(pendingRange.from, fromTime, false),
+    to: applyTimeToDate(pendingRange.to ?? pendingRange.from, toTime, true),
   };
+  // Not swapped silently: the end may have been meant for the next day.
+  const isReversed = applied !== undefined && applied.from > applied.to;
 
   return (
     <>
@@ -129,29 +125,12 @@ const DateRangePanel = ({
         // The calendar sits in a `p-0` popover so the footer's rule can run
         // edge to edge; the breathing room the grid needs is therefore its own.
         className="p-3"
-        // react-day-picker's own class stays on every part — these strings
-        // replace the default rather than extend it.
-        classNames={{
-          // `flex-wrap: wrap` is the day-picker default, and Chrome sizes a
-          // wrapping flex container's max-content to its widest *item*, not to
-          // the row. In a shrink-to-fit popover that resolved to one month
-          // wide, so the second month wrapped underneath. Nothing may wrap: the
-          // popover is then measured at the full row. Important, because
-          // day-picker ships its stylesheet unlayered and an unlayered rule
-          // beats every Tailwind utility whatever its specificity.
-          months: "rdp-months flex-nowrap!",
-          // The arrows belong at the two ends of the caption row, not stacked
-          // together in its top-right corner — with two months that put both of
-          // them over the second month, reading as a pager for that month
-          // alone. Spanning the row puts "back" beside the month it goes back
-          // from and "forward" beside the one it goes forward from.
-          nav: "rdp-nav inset-x-0 justify-between",
-          // …which leaves the month name free to centre over its own grid.
-          month_caption: "rdp-month_caption justify-center",
-        }}
+        // Each arrow sits beside the month it moves from. Kumo's default puts
+        // both over the second month, where they read as a pager for it alone.
+        navLayout="around"
       />
       <div className="border-kumo-hairline flex flex-col gap-3 border-t p-3">
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-2 items-start gap-3">
           <Input
             label="From time"
             size="sm"
@@ -166,6 +145,7 @@ const DateRangePanel = ({
             size="sm"
             type="time"
             value={toTime}
+            error={isReversed ? "Must not be before the From time" : ""}
             onChange={(event) => {
               setToTime(event.target.value);
             }}
@@ -178,7 +158,13 @@ const DateRangePanel = ({
           {/* Kumo's default button is the secondary one, so the pair read
               identically and the committing action had no more weight than the
               one that throws the edit away. */}
-          <Button variant="primary" onClick={handleApply}>
+          <Button
+            variant="primary"
+            disabled={isReversed}
+            onClick={() => {
+              onApply(applied);
+            }}
+          >
             Apply
           </Button>
         </div>
@@ -239,12 +225,18 @@ export const DateRangePicker = ({
         )}
       </Popover.Trigger>
       <Popover.Content align="start" className={cn("w-auto p-0", className)}>
-        <DateRangePanel
-          value={value}
-          numberOfMonths={numberOfMonths}
-          onApply={handleApply}
-          onReset={handleReset}
-        />
+        <Popover.Title className="sr-only">Date range</Popover.Title>
+        {/* The months stack on a phone, taller than the space around the trigger:
+            scroll there, so Apply stays in reach. Not on the popup itself, which
+            would clip its arrow. */}
+        <div className="max-h-(--available-height) overflow-y-auto rounded-[inherit]">
+          <DateRangePanel
+            value={value}
+            numberOfMonths={numberOfMonths}
+            onApply={handleApply}
+            onReset={handleReset}
+          />
+        </div>
       </Popover.Content>
     </Popover>
   );

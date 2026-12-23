@@ -403,6 +403,7 @@ export const createHeroGlobe = (options: HeroGlobeOptions): HeroGlobeHandle => {
     },
     retheme,
     dispose: () => {
+      parts.landPoints.dispose();
       parts.landPoints.geometry.dispose();
       parts.graticule.geometry.dispose();
       links.forEach((link) => {

@@ -1,10 +1,7 @@
 import {
   archiveProject,
-  deleteProject,
   isProjectLogoContentType,
-  projectQueryKey,
   projectQueryOptions,
-  projectsQueryKey,
   removeProjectLogo,
   renameProject,
   unarchiveProject,
@@ -22,7 +19,6 @@ import type { ProjectDetail } from "@better-update/api-client/react";
 import type { ChangeEvent } from "react";
 
 import { ConfirmActionDialog } from "../-confirm-action-dialog";
-import { ConfirmDeleteDialog } from "../-confirm-delete-dialog";
 import { invalidateProjects } from "../-update-helpers";
 import { PageHeader } from "../../../../../../components/page-header";
 import { SettingCard } from "../../../../../../components/setting-card";
@@ -30,19 +26,21 @@ import { SettingCardSkeleton } from "../../../../../../components/skeletons";
 import { EntityAvatar } from "../../../../../../lib/entity-avatar";
 import { getFieldError, nameSchema } from "../../../../../../lib/form-utils";
 import { safeSubmit, useApiMutation } from "../../../../../../lib/use-api-mutation";
+import { DeleteProjectSection } from "./-delete-project-section";
 
 // Mirrors the server-side cap (handlers/projects.ts MAX_LOGO_BYTES = 2 MiB);
 // checked here for instant feedback before the upload round-trip.
 const MAX_LOGO_BYTES = 2_097_152;
 
 const LogoSection = ({ project }: { project: ProjectDetail }) => {
+  const router = useRouter();
   const queryClient = useQueryClient();
   const inputRef = useRef<HTMLInputElement>(null);
   const isArchived = project.archivedAt !== null;
 
   const onSuccess = async (title: string) => {
     toast.success(title);
-    await invalidateProjects(queryClient, project.organizationId, project.id);
+    await invalidateProjects(queryClient, router, project);
   };
 
   const uploadMutation = useApiMutation({
@@ -129,19 +127,21 @@ const LogoSection = ({ project }: { project: ProjectDetail }) => {
 };
 
 const RenameSection = ({ project }: { project: ProjectDetail }) => {
+  const router = useRouter();
   const queryClient = useQueryClient();
   const isArchived = project.archivedAt !== null;
   const renameProjectMutation = useApiMutation({
     mutationFn: async (value: { name: string }) => renameProject(project.id, { name: value.name }),
     onSuccess: async () => {
       toast.success("Project renamed");
-      await invalidateProjects(queryClient, project.organizationId, project.id);
+      await invalidateProjects(queryClient, router, project);
     },
   });
 
   const form = useForm({
     defaultValues: { name: project.name },
-    onSubmit: async ({ value }) => safeSubmit(renameProjectMutation.mutateAsync(value)),
+    onSubmit: async ({ value }) =>
+      safeSubmit(renameProjectMutation.mutateAsync({ name: value.name.trim() })),
   });
 
   return (
@@ -205,6 +205,7 @@ const RenameSection = ({ project }: { project: ProjectDetail }) => {
 };
 
 const ArchiveSection = ({ project }: { project: ProjectDetail }) => {
+  const router = useRouter();
   const queryClient = useQueryClient();
   const isArchived = project.archivedAt !== null;
 
@@ -212,7 +213,7 @@ const ArchiveSection = ({ project }: { project: ProjectDetail }) => {
     mutationFn: async () => unarchiveProject(project.id),
     onSuccess: async () => {
       toast.success("Project unarchived");
-      await invalidateProjects(queryClient, project.organizationId, project.id);
+      await invalidateProjects(queryClient, router, project);
     },
   });
 
@@ -251,50 +252,13 @@ const ArchiveSection = ({ project }: { project: ProjectDetail }) => {
           onConfirm={async () => archiveProject(project.id)}
           successMessage="Project archived"
           onSuccess={async () => {
-            await invalidateProjects(queryClient, project.organizationId, project.id);
+            await invalidateProjects(queryClient, router, project);
           }}
         >
           {/* The card is titled "Archive project" and the dialog behind this
               button says it again in full — the button itself does not have to. */}
           <Button variant="secondary">Archive</Button>
         </ConfirmActionDialog>
-      }
-    />
-  );
-};
-
-const DeleteSection = ({ project }: { project: ProjectDetail }) => {
-  const router = useRouter();
-  const queryClient = useQueryClient();
-
-  return (
-    <SettingCard
-      destructive
-      // Every other card on this page is titled after what it does. "Danger
-      // zone" named a mood instead, and the mood was already being carried by
-      // the red border and the red button — leaving the one card whose heading
-      // did not say which of them was the irreversible one.
-      title="Delete project"
-      description="Branches, channels, and updates go with it. This cannot be undone."
-      footer={
-        <ConfirmDeleteDialog
-          name={project.name}
-          title={`Delete ${project.name}?`}
-          description="This action cannot be undone. All branches, channels, and updates will be permanently removed."
-          onConfirm={async () => deleteProject(project.id)}
-          successMessage="Project deleted"
-          onSuccess={async () => {
-            await queryClient.invalidateQueries({
-              queryKey: projectsQueryKey(project.organizationId),
-            });
-            queryClient.removeQueries({
-              queryKey: projectQueryKey(project.organizationId, project.id),
-            });
-            await router.navigate({ to: "/projects" });
-          }}
-        >
-          <Button variant="destructive">Delete</Button>
-        </ConfirmDeleteDialog>
       }
     />
   );
@@ -309,7 +273,7 @@ const SettingsContent = () => {
       <LogoSection project={projectData} />
       <RenameSection project={projectData} />
       <ArchiveSection project={projectData} />
-      <DeleteSection project={projectData} />
+      <DeleteProjectSection orgId={activeOrg.id} project={projectData} />
     </>
   );
 };

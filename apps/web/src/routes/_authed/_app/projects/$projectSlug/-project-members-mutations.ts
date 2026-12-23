@@ -1,5 +1,5 @@
 import {
-  projectMembersQueryKey,
+  invalidateProjectMemberships,
   removeProjectMember,
   updateProjectMemberRole,
 } from "@better-update/api-client/react";
@@ -20,7 +20,7 @@ export interface RemoveTarget {
 // Project-membership mutations (GITLAB-RBAC-SPEC §4c): role change + removal
 // via the maintainer-gated /api/projects/:id/members routes. Adding goes
 // through the Add-member dialog's own mutation.
-export const useProjectMembersHandlers = (projectId: string) => {
+export const useProjectMembersHandlers = (orgId: string, projectId: string) => {
   const queryClient = useQueryClient();
   const [removeTarget, setRemoveTarget] = useState<RemoveTarget | null>(null);
 
@@ -32,17 +32,18 @@ export const useProjectMembersHandlers = (projectId: string) => {
       }),
     onSuccess: async () => {
       toast.success("Role updated");
-      await queryClient.invalidateQueries({ queryKey: projectMembersQueryKey(projectId) });
+      await invalidateProjectMemberships(queryClient, orgId);
     },
   });
 
   const remove = useApiMutation({
     mutationFn: async (input: { principalId: string }) =>
       removeProjectMember(projectId, input.principalId, "member"),
-    onSuccess: async () => {
-      setRemoveTarget(null);
+    onSuccess: async (_result, { principalId }) => {
+      // By now the question on screen may be about another member.
+      setRemoveTarget((prev) => (prev?.principalId === principalId ? null : prev));
       toast.success("Member removed from project");
-      await queryClient.invalidateQueries({ queryKey: projectMembersQueryKey(projectId) });
+      await invalidateProjectMemberships(queryClient, orgId);
     },
   });
 

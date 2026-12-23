@@ -1,4 +1,4 @@
-import { envVarKeySchema, generateSlug } from "./form-utils";
+import { envVarKeySchema, generateSlug, nameSchema } from "./form-utils";
 
 describe(generateSlug, () => {
   it("converts name to slug", () => {
@@ -16,6 +16,12 @@ describe(generateSlug, () => {
   it("preserves numbers", () => {
     expect(generateSlug("Team 42")).toBe("team-42");
   });
+});
+
+test("nameSchema counts no surrounding spaces", () => {
+  expect(nameSchema.safeParse("  ").success).toBe(false);
+  expect(nameSchema.safeParse(" A ").success).toBe(false);
+  expect(nameSchema.safeParse(" My app ").success).toBe(true);
 });
 
 test("envVarKeySchema accepts valid uppercase env keys", () => {

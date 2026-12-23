@@ -74,6 +74,7 @@ export const UpdatesFilterBar = ({
     projectId,
     branchFilter,
   );
+  const { refetch } = list;
 
   return (
     <>
@@ -96,6 +97,8 @@ export const UpdatesFilterBar = ({
         search={list.search}
         onSearchChange={list.handleSearchChange}
         isPending={list.isPending}
+        isError={list.isError}
+        onRetry={refetch}
         defaultListTruncated={list.defaultListTruncated}
       />
     </>

@@ -14,11 +14,12 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { safeSubmit, useApiMutation } from "../../../../../lib/use-api-mutation";
+import { useFormDialog } from "../../../../../lib/use-form-dialog";
 import { BranchNameForm } from "./-branch-name-form";
 
 export const CreateBranchDialog = ({ orgId, projectId }: { orgId: string; projectId: string }) => {
   const [open, setOpen] = useState(false);
-  const [resetKey, setResetKey] = useState(0);
+  const { formKey, closeAfterSubmit, handleOpenChangeComplete } = useFormDialog(setOpen);
   const queryClient = useQueryClient();
   const createBranchMutation = useApiMutation({
     mutationFn: async (name: string) => createBranch({ projectId, name }),
@@ -27,20 +28,11 @@ export const CreateBranchDialog = ({ orgId, projectId }: { orgId: string; projec
       await queryClient.invalidateQueries({
         queryKey: branchesQueryKey(orgId, projectId),
       });
-      setOpen(false);
     },
   });
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={setOpen}
-      onOpenChangeComplete={(next) => {
-        if (!next) {
-          setResetKey((prev) => prev + 1);
-        }
-      }}
-    >
+    <Dialog open={open} onOpenChange={setOpen} onOpenChangeComplete={handleOpenChangeComplete}>
       <DialogTrigger render={<Button variant="primary" icon={<PlusIcon weight="bold" />} />}>
         Create branch
       </DialogTrigger>
@@ -50,11 +42,13 @@ export const CreateBranchDialog = ({ orgId, projectId }: { orgId: string; projec
           <DialogDescription>Create a new branch within this project.</DialogDescription>
         </DialogHeader>
         <BranchNameForm
-          key={resetKey}
+          key={formKey}
           defaultName=""
           submitLabel="Create branch"
           submitIcon={PlusIcon}
-          onSubmit={async (name) => safeSubmit(createBranchMutation.mutateAsync(name))}
+          onSubmit={async (name) =>
+            safeSubmit(createBranchMutation.mutateAsync(name, { onSuccess: closeAfterSubmit }))
+          }
         />
       </DialogContent>
     </Dialog>

@@ -14,12 +14,12 @@ import { InlineCode } from "@better-update/ui/components/inline-code";
 import { Input, Textarea } from "@better-update/ui/components/input";
 import { toast } from "@better-update/ui/components/toast";
 import { useForm } from "@tanstack/react-form";
-import { useState } from "react";
 
 import type { EnvVar } from "@better-update/api";
 
 import { toInputValue } from "../../../../lib/form-utils";
 import { safeSubmit, useApiMutation } from "../../../../lib/use-api-mutation";
+import { useFormDialog } from "../../../../lib/use-form-dialog";
 
 // An empty field clears the stored value (sent as null); a non-empty one sets it.
 const toNullable = (value: string): string | null => {
@@ -149,18 +149,10 @@ export const EnvVarDetailsDialog = ({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) => {
-  const [resetKey, setResetKey] = useState(0);
+  const { formKey, closeAfterSubmit, handleOpenChangeComplete } = useFormDialog(onOpenChange);
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={onOpenChange}
-      onOpenChangeComplete={(next) => {
-        if (!next) {
-          setResetKey((prev) => prev + 1);
-        }
-      }}
-    >
+    <Dialog open={open} onOpenChange={onOpenChange} onOpenChangeComplete={handleOpenChangeComplete}>
       <DialogContent size="lg">
         <DialogHeader>
           <DialogTitle>
@@ -173,12 +165,10 @@ export const EnvVarDetailsDialog = ({
         </DialogHeader>
         {open ? (
           <DetailsForm
-            key={resetKey}
+            key={formKey}
             envVar={envVar}
             invalidate={invalidate}
-            onSuccess={() => {
-              onOpenChange(false);
-            }}
+            onSuccess={closeAfterSubmit}
           />
         ) : null}
       </DialogContent>

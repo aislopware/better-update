@@ -4,7 +4,6 @@ import { Empty } from "@better-update/ui/components/empty";
 import { BroadcastIcon, GitBranchIcon } from "@phosphor-icons/react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { Link, createFileRoute } from "@tanstack/react-router";
-import { zodValidator } from "@tanstack/zod-adapter";
 import { Suspense } from "react";
 import { z } from "zod";
 
@@ -23,6 +22,7 @@ import {
   DataTableView,
   IN_PLACE,
   PAGE_SIZE,
+  PageOverflowRedirect,
   computePagination,
   fireAndForget,
   pageParam,
@@ -166,7 +166,7 @@ const ChannelsContent = () => {
     );
   };
 
-  const { data, error, isPlaceholderData, isLoading, refetch } = useQuery({
+  const { data, error, isFetching, isPlaceholderData, isLoading, refetch } = useQuery({
     ...channelsQueryOptions(orgId, projectId, {
       page,
       limit: PAGE_SIZE,
@@ -181,6 +181,7 @@ const ChannelsContent = () => {
 
   const table = useDataTable({
     data: tableData,
+    getRowId: (channel) => channel.id,
     columns: [...columns],
     state: { sorting },
     onSortingChange,
@@ -208,7 +209,8 @@ const ChannelsContent = () => {
     );
   }
 
-  const showsGlobalEmpty = data.total === 0 && urlQuery.length === 0 && searchDraft.length === 0;
+  const showsGlobalEmpty =
+    !isPlaceholderData && data.total === 0 && urlQuery.length === 0 && searchDraft.length === 0;
 
   if (showsGlobalEmpty) {
     return (
@@ -240,6 +242,12 @@ const ChannelsContent = () => {
         }}
         isFiltered={urlQuery.length > 0 || searchDraft.length > 0}
         onReset={handleReset}
+      />
+      <PageOverflowRedirect
+        page={page}
+        safePage={safePage}
+        isFetching={isFetching}
+        isPlaceholderData={isPlaceholderData}
       />
       <DataTableView
         table={table}
@@ -275,6 +283,6 @@ const ChannelsPage = () => (
 );
 
 export const Route = createFileRoute("/_authed/_app/projects/$projectSlug/channels/")({
-  validateSearch: zodValidator(channelsSearchSchema),
+  validateSearch: channelsSearchSchema,
   component: ChannelsPage,
 });

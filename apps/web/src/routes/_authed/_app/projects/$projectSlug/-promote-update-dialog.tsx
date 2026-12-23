@@ -13,7 +13,6 @@ import { toast } from "@better-update/ui/components/toast";
 import { RocketIcon } from "@phosphor-icons/react";
 import { useForm } from "@tanstack/react-form";
 import { useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
 
 import type { Update } from "@better-update/api";
 
@@ -23,6 +22,7 @@ import {
   useServerSearchList,
 } from "../../../../../components/server-search-combobox";
 import { safeSubmit, useApiMutation } from "../../../../../lib/use-api-mutation";
+import { useFormDialog } from "../../../../../lib/use-form-dialog";
 import { DROPDOWN_FETCH_LIMIT } from "../../../../../queries/constants";
 import { invalidateUpdates } from "./-update-helpers";
 
@@ -54,6 +54,7 @@ const TargetChannelCombobox = ({
       query ? { limit: DROPDOWN_FETCH_LIMIT, query } : { limit: DROPDOWN_FETCH_LIMIT },
     ),
   );
+  const { refetch } = list;
   // The mutation republishes by channel NAME, and a channel already serving
   // this update's branch is not a valid promotion target.
   const options = list.items
@@ -68,6 +69,8 @@ const TargetChannelCombobox = ({
       search={list.search}
       onSearchChange={list.handleSearchChange}
       isPending={list.isPending}
+      isError={list.isError}
+      onRetry={refetch}
       defaultListTruncated={list.defaultListTruncated}
       placeholder="Select a channel"
       searchPlaceholder="Search channels…"
@@ -170,18 +173,10 @@ export const PromoteUpdateDialog = ({
   open,
   onOpenChange,
 }: PromoteUpdateDialogProps) => {
-  const [resetKey, setResetKey] = useState(0);
+  const { formKey, closeAfterSubmit, handleOpenChangeComplete } = useFormDialog(onOpenChange);
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={onOpenChange}
-      onOpenChangeComplete={(nextOpen) => {
-        if (!nextOpen) {
-          setResetKey((prev) => prev + 1);
-        }
-      }}
-    >
+    <Dialog open={open} onOpenChange={onOpenChange} onOpenChangeComplete={handleOpenChangeComplete}>
       <DialogContent size="lg">
         <DialogHeader>
           <DialogTitle>Promote update</DialogTitle>
@@ -190,13 +185,11 @@ export const PromoteUpdateDialog = ({
           </DialogDescription>
         </DialogHeader>
         <PromoteForm
-          key={resetKey}
+          key={formKey}
           update={update}
           orgId={orgId}
           projectId={projectId}
-          onSuccess={() => {
-            onOpenChange(false);
-          }}
+          onSuccess={closeAfterSubmit}
         />
       </DialogContent>
     </Dialog>

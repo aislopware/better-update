@@ -4,14 +4,13 @@ import { DropdownMenu } from "@better-update/ui/components/dropdown";
 import { toast } from "@better-update/ui/components/toast";
 import { CheckCircleIcon, PencilSimpleIcon, ProhibitIcon, TrashIcon } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
 
 import type { AppleTeamItem, DeviceClassValue, DeviceItem } from "@better-update/api-client/react";
 
 import { TeamNameCell } from "../-credential-cells";
 import { StatusDot } from "../../../../components/status-dot";
 import { CopyButton } from "../../../../lib/copy-button";
-import { RowActionsMenu } from "../../../../lib/data-table";
+import { RowActionsMenu, useRowDialog } from "../../../../lib/data-table";
 import { RelativeTime } from "../../../../lib/relative-time";
 import { useApiMutation } from "../../../../lib/use-api-mutation";
 import { DeleteDeviceDialog } from "./-delete-device-dialog";
@@ -89,8 +88,7 @@ const AppleSyncCell = ({ portalId }: { portalId: string | null }) =>
   );
 
 const RowActions = ({ orgId, device }: { orgId: string; device: DeviceItem }) => {
-  const [renameOpen, setRenameOpen] = useState(false);
-  const [deleteOpen, setDeleteOpen] = useState(false);
+  const openDialog = useRowDialog();
   const queryClient = useQueryClient();
   const toggleEnabled = useApiMutation({
     mutationFn: async () => updateDevice(device.id, { enabled: !device.enabled }),
@@ -101,49 +99,49 @@ const RowActions = ({ orgId, device }: { orgId: string; device: DeviceItem }) =>
   });
 
   return (
-    <>
-      <RowActionsMenu label="Device actions">
-        <DropdownMenu.Item
-          icon={PencilSimpleIcon}
-          onClick={() => {
-            setRenameOpen(true);
-          }}
-        >
-          Rename device
-        </DropdownMenu.Item>
-        <DropdownMenu.Item
-          icon={device.enabled ? ProhibitIcon : CheckCircleIcon}
-          onClick={() => {
-            toggleEnabled.mutate();
-          }}
-          disabled={toggleEnabled.isPending}
-        >
-          {device.enabled ? "Disable device" : "Enable device"}
-        </DropdownMenu.Item>
-        <DropdownMenu.Separator />
-        <DropdownMenu.Item
-          variant="danger"
-          icon={TrashIcon}
-          onClick={() => {
-            setDeleteOpen(true);
-          }}
-        >
-          Delete device
-        </DropdownMenu.Item>
-      </RowActionsMenu>
-      <RenameDeviceDialog
-        orgId={orgId}
-        device={device}
-        open={renameOpen}
-        onOpenChange={setRenameOpen}
-      />
-      <DeleteDeviceDialog
-        orgId={orgId}
-        device={device}
-        open={deleteOpen}
-        onOpenChange={setDeleteOpen}
-      />
-    </>
+    <RowActionsMenu label={`Actions for ${device.name}`}>
+      <DropdownMenu.Item
+        icon={PencilSimpleIcon}
+        onClick={() => {
+          openDialog(`rename:${device.id}`, ({ open, onOpenChange }) => (
+            <RenameDeviceDialog
+              orgId={orgId}
+              device={device}
+              open={open}
+              onOpenChange={onOpenChange}
+            />
+          ));
+        }}
+      >
+        Rename device
+      </DropdownMenu.Item>
+      <DropdownMenu.Item
+        icon={device.enabled ? ProhibitIcon : CheckCircleIcon}
+        onClick={() => {
+          toggleEnabled.mutate();
+        }}
+        disabled={toggleEnabled.isPending}
+      >
+        {device.enabled ? "Disable device" : "Enable device"}
+      </DropdownMenu.Item>
+      <DropdownMenu.Separator />
+      <DropdownMenu.Item
+        variant="danger"
+        icon={TrashIcon}
+        onClick={() => {
+          openDialog(`delete:${device.id}`, ({ open, onOpenChange }) => (
+            <DeleteDeviceDialog
+              orgId={orgId}
+              device={device}
+              open={open}
+              onOpenChange={onOpenChange}
+            />
+          ));
+        }}
+      >
+        Delete device
+      </DropdownMenu.Item>
+    </RowActionsMenu>
   );
 };
 

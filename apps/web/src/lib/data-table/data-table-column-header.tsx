@@ -4,7 +4,7 @@ import { cn } from "@better-update/ui/lib/utils";
 import { CaretUpDownIcon } from "@phosphor-icons/react";
 import { flexRender } from "@tanstack/react-table";
 
-import type { RowData } from "@tanstack/react-table";
+import type { RowData, SortDirection } from "@tanstack/react-table";
 
 import { columnWidthClass, headerAlignsRight } from "./column-meta";
 import { SortIcon, toAriaSort } from "./sort-icon";
@@ -20,8 +20,15 @@ import type { DataTableHeader } from "./table-features";
  */
 export const DataTableColumnHeader = <TData extends RowData>({
   header,
+  sortDir,
 }: {
   header: DataTableHeader<TData>;
+  /**
+   * Read by the view, which re-renders with the table. The header stays the same
+   * object when only the sort changes, so React Compiler would keep the
+   * direction this component read from it the first time.
+   */
+  sortDir: false | SortDirection;
 }) => {
   const { column } = header;
   const { meta } = column.columnDef;
@@ -37,7 +44,6 @@ export const DataTableColumnHeader = <TData extends RowData>({
     return <TableHead className={headClassName}>{content}</TableHead>;
   }
 
-  const sortDir = column.getIsSorted();
   const cycleSorting = (): void => {
     if (sortDir === false) {
       column.toggleSorting(false);

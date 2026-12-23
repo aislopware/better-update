@@ -33,6 +33,7 @@ import {
   requiredStringSchema,
 } from "../../../../lib/form-utils";
 import { safeSubmit, useApiMutation } from "../../../../lib/use-api-mutation";
+import { useFormDialog } from "../../../../lib/use-form-dialog";
 import { formatEnvironmentLabel } from "./-env-vars-labels";
 import { useEnvironmentNames } from "./-environments-picker";
 
@@ -316,18 +317,10 @@ export const EnvVarCreateDialog = ({
 }) => {
   const envNames = useEnvironmentNames(orgId);
   const [open, setOpen] = useState(false);
-  const [resetKey, setResetKey] = useState(0);
+  const { formKey, closeAfterSubmit, handleOpenChangeComplete } = useFormDialog(setOpen);
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={setOpen}
-      onOpenChangeComplete={(next) => {
-        if (!next) {
-          setResetKey((prev) => prev + 1);
-        }
-      }}
-    >
+    <Dialog open={open} onOpenChange={setOpen} onOpenChangeComplete={handleOpenChangeComplete}>
       <DialogTrigger render={<Button variant="primary" icon={<PlusIcon weight="bold" />} />}>
         Add variable
       </DialogTrigger>
@@ -339,16 +332,14 @@ export const EnvVarCreateDialog = ({
           </DialogDescription>
         </DialogHeader>
         <CreateForm
-          key={resetKey}
+          key={formKey}
           orgId={orgId}
           scope={scope}
           projectId={projectId}
           vault={vault}
           invalidate={invalidate}
           envNames={envNames}
-          onSuccess={() => {
-            setOpen(false);
-          }}
+          onSuccess={closeAfterSubmit}
         />
       </DialogContent>
     </Dialog>

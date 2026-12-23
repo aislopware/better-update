@@ -24,6 +24,9 @@ export const Card = ({ className, ...props }: ComponentProps<typeof LayerCard>) 
       // A footer supplies its own bottom padding and has to reach the edge, so
       // the card's own drops out when one is present.
       "text-kumo-default flex flex-col gap-4 py-4 text-sm has-[[data-slot=card-footer]]:pb-0",
+      // A table that takes the focus fills the card from edge to edge, so an
+      // outline of its own is clipped: the card wears it.
+      "has-[[data-slot=table-container]:focus-visible]:outline-2",
       className,
     )}
   />

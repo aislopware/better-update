@@ -1,5 +1,6 @@
 import { branchesQueryKey } from "@better-update/api-client/react";
 import { screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 
 import { renderWithQuery } from "../../../../../../tests/helpers/render-with-query";
 import { DROPDOWN_FETCH_LIMIT } from "../../../../../queries/constants";
@@ -139,6 +140,31 @@ describe("build and channel cards", () => {
 
     expect(screen.getByRole("button", { name: /Start rollout/ })).toBeEnabled();
     expect(screen.queryByRole("button", { name: /Complete rollout/ })).not.toBeInTheDocument();
+  });
+
+  it("channelRolloutCard explains why a rollout cannot start without another branch", async () => {
+    const onlyMainSeed: [readonly unknown[], unknown] = [
+      branchesSeed[0],
+      {
+        items: branches.filter((branch) => branch.id === "branch-main"),
+        total: 1,
+        page: 1,
+        limit: DROPDOWN_FETCH_LIMIT,
+      },
+    ];
+    renderWithQuery(
+      <ChannelRolloutCard channel={pausedChannel} orgId="org-1" projectId="proj-1" />,
+      { seedCache: [onlyMainSeed] },
+    );
+
+    // `aria-disabled`, not `disabled`: the button stays in the tab order so the
+    // reason can be read from the keyboard.
+    const start = screen.getByRole("button", { name: "Start rollout" });
+    expect(start).toHaveAttribute("aria-disabled", "true");
+    expect(start).toHaveAccessibleDescription("Create another branch first to enable rollouts");
+
+    await userEvent.click(start);
+    expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
   });
 
   it("channelBuildsCard renders compatible builds and missing build warnings", () => {

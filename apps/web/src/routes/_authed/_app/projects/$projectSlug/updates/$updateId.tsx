@@ -1,6 +1,5 @@
 import {
   fetchUpdateSourcemapDownload,
-  updateAnalyticsQueryOptions,
   updateAssetsQueryOptions,
   updateGroupQueryOptions,
   updateQueryOptions,
@@ -42,12 +41,14 @@ import {
   ListPanelFooter,
   ListPanelHeader,
   PRIMARY_COLUMN_CLASS,
+  RowDialogHost,
   useClientPagination,
 } from "../../../../../../lib/data-table";
 import { formatBytes } from "../../../../../../lib/format-bytes";
 import { RelativeTime } from "../../../../../../lib/relative-time";
 import { RouterLink } from "../../../../../../lib/resource-link";
 import { useApiMutation } from "../../../../../../lib/use-api-mutation";
+import { PlatformVariantDownloads } from "./-platform-variant-downloads";
 
 type UpdateItem = Update;
 
@@ -217,6 +218,7 @@ const PlatformVariantAssets = ({
             <InputGroup.Input
               type="search"
               value={query}
+              aria-label="Filter assets"
               placeholder="Filter assets…"
               onChange={(event) => {
                 setQuery(event.target.value);
@@ -298,19 +300,6 @@ const SourcemapRowFallback = () => (
     <span className="text-kumo-subtle text-sm">JS bundle sourcemap</span>
   </div>
 );
-
-const PlatformVariantDownloads = ({
-  orgId,
-  projectId,
-  updateId,
-}: {
-  orgId: string;
-  projectId: string;
-  updateId: string;
-}) => {
-  const { data } = useSuspenseQuery(updateAnalyticsQueryOptions(orgId, projectId, updateId, "30d"));
-  return <>{data.totalRequests.toLocaleString()}</>;
-};
 
 const PlatformVariantCard = ({
   update,
@@ -401,16 +390,18 @@ const UpdateDetailContent = () => {
           </>
         }
         actions={
-          <UpdateActionsMenu
-            update={primary}
-            branchName={branchName}
-            slug={project.slug}
-            orgId={orgId}
-            projectId={projectId}
-            onDeleted={async () => {
-              await navigate({ to: "/projects/$projectSlug/updates", params: { projectSlug } });
-            }}
-          />
+          <RowDialogHost>
+            <UpdateActionsMenu
+              update={primary}
+              branchName={branchName}
+              slug={project.slug}
+              orgId={orgId}
+              projectId={projectId}
+              onDeleted={async () => {
+                await navigate({ to: "/projects/$projectSlug/updates", params: { projectSlug } });
+              }}
+            />
+          </RowDialogHost>
         }
       />
       <OverviewCard

@@ -28,7 +28,7 @@ const RowActions = ({
   isPending: boolean;
   onEdit: (target: EditTarget) => void;
 }) => (
-  <RowActionsMenu label="Robot account actions" isPending={isPending}>
+  <RowActionsMenu label={`Actions for ${robot.name}`} isPending={isPending}>
     <DropdownMenu.Item
       onClick={() => {
         onEdit({ id: robot.id, name: robot.name, role: robot.role });
@@ -114,6 +114,7 @@ export const ProjectRobotsTableView = ({
   const data = [...items];
   const table = useDataTable({
     data,
+    getRowId: (robot) => robot.id,
     columns: [...columns],
     enableSorting: false,
   });

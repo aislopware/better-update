@@ -5,4 +5,8 @@ const baseUrl: string = import.meta.env.VITE_API_URL ?? "";
 
 export const authClient = createBetterUpdateAuthClient(baseUrl);
 
-export { rejectOnAuthClientError } from "@better-update/auth-client";
+export {
+  AuthClientError,
+  isSessionNotFreshError,
+  rejectOnAuthClientError,
+} from "@better-update/auth-client";

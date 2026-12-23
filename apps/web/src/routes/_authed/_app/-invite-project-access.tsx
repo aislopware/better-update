@@ -69,6 +69,7 @@ const ProjectGrantPicker = ({
       query ? { limit: DROPDOWN_FETCH_LIMIT, query } : { limit: DROPDOWN_FETCH_LIMIT },
     ),
   );
+  const { refetch } = list;
   return (
     <div className="min-w-0 flex-1">
       <ServerSearchCombobox
@@ -78,6 +79,8 @@ const ProjectGrantPicker = ({
         search={list.search}
         onSearchChange={list.handleSearchChange}
         isPending={list.isPending}
+        isError={list.isError}
+        onRetry={refetch}
         defaultListTruncated={list.defaultListTruncated}
         placeholder="Select a project"
         searchPlaceholder="Search projects…"

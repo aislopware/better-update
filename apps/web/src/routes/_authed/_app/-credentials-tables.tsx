@@ -187,14 +187,14 @@ export const AscApiKeysTable = ({
           <TableCell>
             {key.appleTeamId === null ? (
               <BoundProjectsCell
-                orgId={orgId}
                 boundProjectIds={key.boundProjectIds}
+                boundProjects={key.boundProjects}
                 boundToAllProjects={key.boundToAllProjects}
               />
             ) : (
               <InheritedProjectsCell
-                orgId={orgId}
                 boundProjectIds={key.boundProjectIds}
+                boundProjects={key.boundProjects}
                 boundToAllProjects={key.boundToAllProjects}
               />
             )}
@@ -273,8 +273,8 @@ export const AppleTeamsTable = ({
           </TableCell>
           <TableCell>
             <BoundProjectsCell
-              orgId={orgId}
               boundProjectIds={team.boundProjectIds}
+              boundProjects={team.boundProjects}
               boundToAllProjects={team.boundToAllProjects}
             />
           </TableCell>

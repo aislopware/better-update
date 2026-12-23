@@ -5,6 +5,7 @@ import {
   deliveryAnalyticsQueryOptions,
   platformAnalyticsQueryOptions,
   updateAnalyticsQueryOptions,
+  updateQueryOptions,
   updatesQueryOptions,
 } from "@better-update/api-client/react";
 import {
@@ -14,7 +15,7 @@ import {
   TimeseriesChart,
 } from "@better-update/ui/components/chart";
 import { Skeleton } from "@better-update/ui/components/skeleton";
-import { useSuspenseQuery } from "@tanstack/react-query";
+import { useQuery, useSuspenseQuery } from "@tanstack/react-query";
 import { Suspense } from "react";
 
 import {
@@ -302,6 +303,7 @@ export const ChannelHealthChart = ({
       query ? { limit: DROPDOWN_FETCH_LIMIT, query } : { limit: DROPDOWN_FETCH_LIMIT },
     ),
   );
+  const { refetch } = list;
   // Same cache key as the hook's default query, so this suspends without an
   // extra fetch; fallback + empty state stay pinned to the default list.
   const { data: channelsData } = useSuspenseQuery(
@@ -315,8 +317,8 @@ export const ChannelHealthChart = ({
 
   // eslint-disable-next-line eslint-js/no-restricted-syntax -- items.length > 0 guaranteed by guard above
   const fallback = channels[0]?.name ?? "";
-  const effectiveSelected =
-    channel && channels.some((ch) => ch.name === channel) ? channel : fallback;
+  // The list is the first page only, so a channel missing from it still counts.
+  const effectiveSelected = channel || fallback;
 
   return (
     <div className="flex flex-col gap-3">
@@ -328,6 +330,8 @@ export const ChannelHealthChart = ({
           search={list.search}
           onSearchChange={list.handleSearchChange}
           isPending={list.isPending}
+          isError={list.isError}
+          onRetry={refetch}
           defaultListTruncated={list.defaultListTruncated}
           placeholder="Select channel"
           searchPlaceholder="Search channels…"
@@ -424,12 +428,21 @@ export const UpdateTrafficChart = ({
       query ? { limit: DROPDOWN_FETCH_LIMIT, query } : { limit: DROPDOWN_FETCH_LIMIT },
     ),
   );
+  const { refetch } = list;
   // Same cache key as the hook's default query, so this suspends without an
   // extra fetch; fallback + empty state stay pinned to the default list.
   const { data: updatesData } = useSuspenseQuery(
     updatesQueryOptions(orgId, projectId, { limit: DROPDOWN_FETCH_LIMIT }),
   );
   const { items } = updatesData;
+  const isOffPage = Boolean(update) && !items.some((item) => item.id === update);
+  // Only names the selection, so it must not suspend or throw: the update of an
+  // old link may be deleted, and its traffic is still there to chart.
+  const { data: offPageUpdate } = useQuery({
+    // eslint-disable-next-line eslint-js/no-restricted-syntax -- never fetched without an update: `enabled` requires one
+    ...updateQueryOptions(orgId, projectId, update ?? ""),
+    enabled: isOffPage,
+  });
 
   if (items.length === 0) {
     return <ChartEmptyState message="No updates available yet" />;
@@ -437,7 +450,10 @@ export const UpdateTrafficChart = ({
 
   // eslint-disable-next-line eslint-js/no-restricted-syntax -- items.length > 0 guaranteed by guard above
   const fallback = items[0]?.id ?? "";
-  const effectiveUpdateId = update && items.some((upd) => upd.id === update) ? update : fallback;
+  // The list is the first page only, so an update missing from it still counts.
+  const effectiveUpdateId = update || fallback;
+  // From the unfiltered page: a search can narrow the selection out of `list`.
+  const selectedUpdate = items.find((item) => item.id === effectiveUpdateId) ?? offPageUpdate;
 
   return (
     <div className="flex flex-col gap-3">
@@ -445,13 +461,15 @@ export const UpdateTrafficChart = ({
         <ServerSearchCombobox
           value={effectiveUpdateId}
           onValueChange={onUpdateChange}
-          options={list.items.map((updateItem) => ({
-            value: updateItem.id,
-            label: updateLabel(updateItem),
-          }))}
+          options={list.items.map((item) => ({ value: item.id, label: updateLabel(item) }))}
+          selectedLabel={
+            selectedUpdate ? updateLabel(selectedUpdate) : truncateId(effectiveUpdateId)
+          }
           search={list.search}
           onSearchChange={list.handleSearchChange}
           isPending={list.isPending}
+          isError={list.isError}
+          onRetry={refetch}
           defaultListTruncated={list.defaultListTruncated}
           placeholder="Select update"
           searchPlaceholder="Search updates…"

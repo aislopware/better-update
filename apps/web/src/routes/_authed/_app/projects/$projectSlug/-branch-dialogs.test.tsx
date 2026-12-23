@@ -1,140 +1,106 @@
-import { useForm } from "@tanstack/react-form";
-import { render, screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
-import { getFieldError, nameSchema } from "../../../../../lib/form-utils";
+import type { BranchItem } from "@better-update/api-client/react";
 
-// -- CreateBranchTestForm ---------------------------------------------------
+import { mockFetch } from "../../../../../../tests/helpers/mock-fetch";
+import { renderWithQuery } from "../../../../../../tests/helpers/render-with-query";
+import { CreateBranchDialog } from "./-create-branch-dialog";
+import { RenameBranchDialog } from "./-rename-branch-dialog";
 
-const CreateBranchTestForm = ({ onSubmit }: { onSubmit: (name: string) => Promise<void> }) => {
-  const form = useForm({
-    defaultValues: { name: "" },
-    onSubmit: async ({ value }) => {
-      await onSubmit(value.name);
-    },
-  });
+const branch = {
+  id: "branch-1",
+  projectId: "proj-1",
+  name: "main",
+  createdAt: "2026-01-01T00:00:00.000Z",
+  isBuiltin: false,
+  updateCount: 0,
+  channelNames: [],
+  latestUpdateAt: null,
+} satisfies BranchItem;
 
-  return (
-    <form
-      onSubmit={async (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        await form.handleSubmit();
-      }}
-    >
-      <form.Field
-        name="name"
-        validators={{
-          onBlur: ({ value }) => {
-            const result = nameSchema.safeParse(value);
-            return result.success ? undefined : result.error.issues[0]?.message;
-          },
-        }}
-      >
-        {(field) => {
-          const errorMessage = getFieldError(field);
-          return (
-            <div>
-              <label htmlFor="branch-name">Branch name</label>
-              <input
-                id="branch-name"
-                value={field.state.value}
-                onChange={(event) => field.handleChange(event.target.value)}
-                onBlur={field.handleBlur}
-              />
-              {errorMessage ? <p role="alert">{errorMessage}</p> : null}
-            </div>
-          );
-        }}
-      </form.Field>
-      <button type="submit">Create branch</button>
-    </form>
-  );
+const mockBranchWrites = () => {
+  const saved = vi.fn<(body: unknown) => void>();
+  const save = async (request: Request) => {
+    saved(await request.json());
+    return Response.json(branch);
+  };
+  mockFetch({ "POST /api/branches": save, "PATCH /api/branches/branch-1": save });
+  return saved;
 };
 
-// -- RenameBranchTestForm ---------------------------------------------------
-
-const RenameBranchTestForm = ({ onSubmit }: { onSubmit: (name: string) => Promise<void> }) => {
-  const form = useForm({
-    defaultValues: { name: "main" },
-    onSubmit: async ({ value }) => {
-      await onSubmit(value.name);
-    },
-  });
-
-  return (
-    <form
-      onSubmit={async (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        await form.handleSubmit();
-      }}
-    >
-      <form.Field
-        name="name"
-        validators={{
-          onBlur: ({ value }) => {
-            const result = nameSchema.safeParse(value);
-            return result.success ? undefined : result.error.issues[0]?.message;
-          },
-        }}
-      >
-        {(field) => {
-          const errorMessage = getFieldError(field);
-          return (
-            <div>
-              <label htmlFor="branch-name">Branch name</label>
-              <input
-                id="branch-name"
-                value={field.state.value}
-                onChange={(event) => field.handleChange(event.target.value)}
-                onBlur={field.handleBlur}
-              />
-              {errorMessage ? <p role="alert">{errorMessage}</p> : null}
-            </div>
-          );
-        }}
-      </form.Field>
-      <button type="submit">Rename</button>
-    </form>
-  );
+const openCreateDialog = async (user: ReturnType<typeof userEvent.setup>) => {
+  renderWithQuery(<CreateBranchDialog orgId="org-1" projectId="proj-1" />);
+  await user.click(screen.getByRole("button", { name: "Create branch" }));
+  return screen.getByRole("dialog");
 };
 
-// -- Tests ------------------------------------------------------------------
-
-describe("create branch form", () => {
+describe(CreateBranchDialog, () => {
   it("shows validation error when name is empty on blur", async () => {
     const user = userEvent.setup();
-    render(<CreateBranchTestForm onSubmit={vi.fn<(name: string) => Promise<void>>()} />);
+    const dialog = await openCreateDialog(user);
 
-    const input = screen.getByLabelText("Branch name");
-    await user.click(input);
+    await user.click(within(dialog).getByLabelText("Branch name"));
     await user.tab();
 
-    await waitFor(() => {
-      expect(screen.getByRole("alert")).toHaveTextContent("Name must be at least 2 characters");
-    });
+    await expect(
+      within(dialog).findByText("Name must be at least 2 characters"),
+    ).resolves.toBeInTheDocument();
   });
 
-  it("calls onSubmit with branch name", async () => {
+  it("refuses a name of spaces", async () => {
     const user = userEvent.setup();
-    const onSubmit = vi.fn<(name: string) => Promise<void>>(async () => {});
+    const saved = mockBranchWrites();
+    const dialog = await openCreateDialog(user);
 
-    render(<CreateBranchTestForm onSubmit={onSubmit} />);
+    await user.type(within(dialog).getByLabelText("Branch name"), "   {Enter}");
 
-    await user.type(screen.getByLabelText("Branch name"), "production");
-    await user.click(screen.getByRole("button", { name: "Create branch" }));
+    await expect(
+      within(dialog).findByText("Name must be at least 2 characters"),
+    ).resolves.toBeInTheDocument();
+    expect(saved).not.toHaveBeenCalled();
+  });
+
+  it("creates the branch without the spaces around its name", async () => {
+    const user = userEvent.setup();
+    const saved = mockBranchWrites();
+    const dialog = await openCreateDialog(user);
+
+    await user.type(within(dialog).getByLabelText("Branch name"), " production ");
+    await user.click(within(dialog).getByRole("button", { name: "Create branch" }));
 
     await waitFor(() => {
-      expect(onSubmit).toHaveBeenCalledWith("production");
+      expect(saved).toHaveBeenCalledWith({ projectId: "proj-1", name: "production" });
     });
   });
 });
 
-describe("rename branch form", () => {
-  it("pre-populates with current branch name", () => {
-    render(<RenameBranchTestForm onSubmit={vi.fn<(name: string) => Promise<void>>()} />);
+describe(RenameBranchDialog, () => {
+  it("starts from the current name and refreshes everything that shows it", async () => {
+    const user = userEvent.setup();
+    const saved = mockBranchWrites();
+    const { queryClient } = renderWithQuery(
+      <RenameBranchDialog branch={branch} orgId="org-1" projectId="proj-1" />,
+    );
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    await user.click(screen.getByRole("button", { name: "Rename branch" }));
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByLabelText("Branch name")).toHaveValue("main");
 
-    expect(screen.getByLabelText("Branch name")).toHaveValue("main");
+    await user.type(within(dialog).getByLabelText("Branch name"), "-2");
+    await user.click(within(dialog).getByRole("button", { name: "Rename" }));
+
+    await waitFor(() => {
+      expect(saved).toHaveBeenCalledWith({ name: "main-2" });
+    });
+    const refreshed = invalidateSpy.mock.calls.map(([filters]) => filters?.queryKey?.[4]);
+    expect(refreshed).toStrictEqual([
+      "branches",
+      "channels",
+      "updates",
+      "update",
+      "update-group",
+      "build-compatibility-matrix",
+    ]);
   });
 });

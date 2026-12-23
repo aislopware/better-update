@@ -91,8 +91,8 @@ const RootShell = ({ children }: Readonly<{ children: ReactNode }>) => {
           content="OTA updates, native builds, and store submissions for your Expo, React Native, and native apps."
         />
         <meta property="og:url" content={SITE.url} />
-        <meta property="og:image" content={`${SITE.url}/og-image.svg`} />
-        <meta property="og:image:type" content="image/svg+xml" />
+        <meta property="og:image" content={`${SITE.url}/og-image.png`} />
+        <meta property="og:image:type" content="image/png" />
         <meta property="og:image:width" content="1200" />
         <meta property="og:image:height" content="630" />
         <meta property="og:image:alt" content="Better Update — mobile release command center" />
@@ -102,7 +102,7 @@ const RootShell = ({ children }: Readonly<{ children: ReactNode }>) => {
           name="twitter:description"
           content="OTA updates, native builds, and store submissions for your Expo, React Native, and native apps."
         />
-        <meta name="twitter:image" content={`${SITE.url}/og-image.svg`} />
+        <meta name="twitter:image" content={`${SITE.url}/og-image.png`} />
         <HeadContent />
       </head>
       <body>

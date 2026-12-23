@@ -1,10 +1,9 @@
 import { linkVariants } from "@better-update/ui/components/link";
 import { cn } from "@better-update/ui/lib/utils";
 import { createLink } from "@tanstack/react-router";
-import { forwardRef } from "react";
 
 import type { KumoLinkVariant } from "@better-update/ui/components/link";
-import type { ComponentPropsWithoutRef } from "react";
+import type { ComponentProps } from "react";
 
 /**
  * A router link wearing Kumo's link skin.
@@ -24,22 +23,21 @@ import type { ComponentPropsWithoutRef } from "react";
  * Kumo's `Link` takes a plain `href`, which throws away TanStack's route typing;
  * `createLink` over an anchor that borrows `linkVariants()` keeps both.
  */
-interface ResourceLinkAnchorProps extends Omit<ComponentPropsWithoutRef<"a">, "children"> {
+interface ResourceLinkAnchorProps extends Omit<ComponentProps<"a">, "children"> {
   readonly variant?: KumoLinkVariant;
 }
 
-const ResourceLinkAnchor = forwardRef<HTMLAnchorElement, ResourceLinkAnchorProps>(
-  ({ variant = "plain", className, ...props }, ref) => (
-    // eslint-disable-next-line jsx-a11y/anchor-has-content -- children arrive through the spread below
-    <a
-      ref={ref}
-      className={cn(linkVariants({ variant }), className)}
-      // eslint-disable-next-line react/jsx-props-no-spreading -- thin styling wrapper over the anchor createLink hands us
-      {...props}
-    />
-  ),
+const ResourceLinkAnchor = ({
+  variant = "plain",
+  className,
+  ...props
+}: ResourceLinkAnchorProps) => (
+  // eslint-disable-next-line jsx-a11y/anchor-has-content -- children arrive through the spread below
+  <a
+    className={cn(linkVariants({ variant }), className)}
+    // eslint-disable-next-line react/jsx-props-no-spreading -- thin styling wrapper over the anchor createLink hands us
+    {...props}
+  />
 );
-
-ResourceLinkAnchor.displayName = "ResourceLinkAnchor";
 
 export const RouterLink = createLink(ResourceLinkAnchor);

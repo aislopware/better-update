@@ -23,7 +23,7 @@ export const BranchNameForm = ({
   const form = useForm({
     defaultValues: { name: defaultName },
     onSubmit: async ({ value }) => {
-      await onSubmit(value.name);
+      await onSubmit(value.name.trim());
     },
   });
 

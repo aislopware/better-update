@@ -1,6 +1,6 @@
 import { registrationRequestsQueryOptions } from "@better-update/api-client/react";
 import { Badge } from "@better-update/ui/components/badge";
-import { useSuspenseQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 
 import type { DeviceRegistrationRequestItem } from "@better-update/api-client/react";
 
@@ -12,7 +12,7 @@ import {
   ListPanelRow,
   useClientPagination,
 } from "../../../../lib/data-table";
-import { formatRelativeFuture } from "../../../../lib/format-relative-time";
+import { RelativeFuture } from "../../../../lib/relative-time";
 
 const InviteRow = ({ invite }: { invite: DeviceRegistrationRequestItem }) => (
   <ListPanelRow
@@ -30,7 +30,7 @@ const InviteRow = ({ invite }: { invite: DeviceRegistrationRequestItem }) => (
     actions={
       <>
         <span className="text-kumo-subtle text-xs">
-          Expires {formatRelativeFuture(invite.expiresAt)}
+          Expires <RelativeFuture value={invite.expiresAt} />
         </span>
         <CopyButton value={invite.url} label="Invite link" variant="secondary" size="base" />
       </>
@@ -39,10 +39,13 @@ const InviteRow = ({ invite }: { invite: DeviceRegistrationRequestItem }) => (
 );
 
 export const PendingInvitesList = ({ orgId }: { orgId: string }) => {
-  const { data } = useSuspenseQuery(registrationRequestsQueryOptions(orgId, true));
-  const pagination = useClientPagination(data.items, "invite");
+  // Not a suspense query: the invites sit inside the devices page, and waiting
+  // for them must not blank it.
+  const { data } = useQuery(registrationRequestsQueryOptions(orgId, true));
+  const invites = data?.items ?? [];
+  const pagination = useClientPagination(invites, "invite");
 
-  if (data.items.length === 0) {
+  if (invites.length === 0) {
     return null;
   }
 
@@ -51,7 +54,7 @@ export const PendingInvitesList = ({ orgId }: { orgId: string }) => {
       <ListPanel>
         <ListPanelHeader
           title="Pending invites"
-          actions={<Badge variant="secondary">{data.items.length}</Badge>}
+          actions={<Badge variant="secondary">{invites.length}</Badge>}
         />
         {pagination.pageItems.map((invite) => (
           <InviteRow key={invite.id} invite={invite} />

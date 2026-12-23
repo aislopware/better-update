@@ -22,8 +22,12 @@ interface ConfirmActionDialogProps {
   readonly successMessage: string;
   /** Post-action cleanup (query invalidation, navigation, etc.). */
   readonly onSuccess?: () => Promise<void>;
-  /** Trigger element that opens the dialog. */
-  readonly children: ReactElement;
+  /** Trigger element that opens the dialog. Omit when controlling via `open`. */
+  readonly children?: ReactElement | undefined;
+  /** Controlled open state (use with `onOpenChange`). */
+  readonly open?: boolean | undefined;
+  /** Controlled open-change handler (use with `open`). */
+  readonly onOpenChange?: ((next: boolean) => void) | undefined;
 }
 
 /**
@@ -43,8 +47,12 @@ export const ConfirmActionDialog = ({
   successMessage,
   onSuccess,
   children,
+  open: controlledOpen,
+  onOpenChange,
 }: ConfirmActionDialogProps) => {
-  const [open, setOpen] = useState(false);
+  const [ownOpen, setOwnOpen] = useState(false);
+  const open = controlledOpen ?? ownOpen;
+  const setOpen = onOpenChange ?? setOwnOpen;
 
   const mutation = useApiMutation({
     mutationFn: onConfirm,

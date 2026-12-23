@@ -25,6 +25,17 @@ import { ChannelStatusBadge } from "./-channel-status-badge";
 
 const RECENT_LIMIT = 5;
 
+// Each row asks for its own branch's latest update, so a project with a channel
+// per preview branch would send as many requests as it has channels.
+const LIVE_NOW_LIMIT = 8;
+
+/** Built-in channels first: production must not be the one that is left out. */
+const liveNowChannels = (channels: readonly Channel[]): readonly Channel[] =>
+  [
+    ...channels.filter((channel) => channel.isBuiltin),
+    ...channels.filter((channel) => !channel.isBuiltin),
+  ].slice(0, LIVE_NOW_LIMIT);
+
 interface OverviewScope {
   readonly orgId: string;
   readonly projectId: string;
@@ -100,9 +111,11 @@ const LiveNowRow = ({ scope, channel }: { scope: OverviewScope; channel: Channel
 const LiveNowCard = ({
   scope,
   channels,
+  total,
 }: {
   scope: OverviewScope;
   channels: readonly Channel[];
+  total: number;
 }) => (
   <ListPanel>
     <ListPanelHeader
@@ -114,7 +127,7 @@ const LiveNowCard = ({
           params={{ projectSlug: scope.projectSlug }}
           className={VIEW_ALL_LINK}
         >
-          View channels →
+          {total > channels.length ? `View all ${total} channels →` : "View channels →"}
         </Link>
       }
     />
@@ -207,7 +220,7 @@ export const OverviewContent = ({ scope }: { scope: OverviewScope }) => {
     ],
   });
 
-  const channels = channelsQ.data.items;
+  const channels = liveNowChannels(channelsQ.data.items);
   const updates = updatesQ.data;
   const builds = buildsQ.data;
 
@@ -252,7 +265,9 @@ export const OverviewContent = ({ scope }: { scope: OverviewScope }) => {
         <FirstPublishCard />
       ) : (
         <>
-          {channels.length > 0 && <LiveNowCard scope={scope} channels={channels} />}
+          {channels.length > 0 && (
+            <LiveNowCard scope={scope} channels={channels} total={channelsQ.data.total} />
+          )}
           <div className="grid gap-6 lg:grid-cols-2">
             <RecentListCard
               title="Recent updates"

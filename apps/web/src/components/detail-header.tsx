@@ -21,8 +21,9 @@ interface DetailHeaderProps {
 /**
  * The single header primitive for entity detail pages (channel, update, build,
  * runtime, fingerprint, submission): truncating title + badges, a quiet meta
- * sentence, and a trailing actions slot. Use PageHeader for list/settings
- * pages; use DetailNotFound below for the matching not-found state.
+ * sentence, and a trailing actions slot. On a phone the badges move to a line of
+ * their own. Use PageHeader for list/settings pages; use DetailNotFound below for
+ * the matching not-found state.
  */
 export const DetailHeader = ({ title, badges, meta, actions, className }: DetailHeaderProps) => (
   <header className={cn("flex flex-wrap items-start justify-between gap-4", className)}>
@@ -30,14 +31,16 @@ export const DetailHeader = ({ title, badges, meta, actions, className }: Detail
       {/* Same size as PageHeader's title: a detail page is a page, and a title
           that shrinks when you open a record reads as a sub-section of the list
           you came from rather than as the thing you navigated to. */}
-      <h1 className="font-heading flex min-w-0 items-center gap-2 text-3xl leading-tight font-semibold">
+      <h1 className="font-heading flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-3xl leading-tight font-semibold sm:flex-nowrap">
         <span className="min-w-0 truncate" title={typeof title === "string" ? title : undefined}>
           {title}
         </span>
-        {badges ? <span className="flex shrink-0 items-center gap-2">{badges}</span> : null}
+        {badges ? (
+          <span className="flex min-w-0 items-center gap-2 sm:max-w-1/2 sm:shrink-0">{badges}</span>
+        ) : null}
       </h1>
       {meta ? (
-        <div className="text-kumo-subtle flex flex-wrap items-center gap-x-3 gap-y-1 text-sm tabular-nums">
+        <div className="text-kumo-subtle flex flex-wrap items-center gap-x-3 gap-y-1 text-sm wrap-anywhere tabular-nums">
           {meta}
         </div>
       ) : null}

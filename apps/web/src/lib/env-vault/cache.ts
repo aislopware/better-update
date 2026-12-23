@@ -1,9 +1,12 @@
 import { fromBase64, toBase64 } from "@better-update/encoding";
 
+import { supportsNativeBase64 } from "./browser-support";
+
 // In-session cache for the unlocked env-vault key. sessionStorage ONLY — it is
 // cleared when the tab closes and is never written to disk (unlike localStorage),
-// so the raw vault key never outlives the browsing session. Keyed per org. The
-// independent vault.<host> origin isolates this storage from the main app origin.
+// so the raw vault key never outlives the browsing session, nor the login it was
+// unlocked under: see claimEnvVaultSession. Keyed per org. The independent
+// vault.<host> origin isolates this storage from the main app origin.
 
 interface CachedVault {
   readonly vaultKeyB64: string;
@@ -15,7 +18,16 @@ export interface UnlockedEnvVault {
   readonly envVaultVersion: number;
 }
 
-const storageKey = (orgId: string) => `bu.env-vault.${orgId}`;
+/** Every env-vault entry of this tab: the keys, and the step-up mark in ./step-up. */
+export const ENV_VAULT_STORAGE_PREFIX = "bu.env-vault.";
+
+// Outside the prefix, so locking the vault does not forget whose tab this is.
+const OWNER_KEY = "bu.env-vault-owner";
+
+const storageKey = (orgId: string) => `${ENV_VAULT_STORAGE_PREFIX}${orgId}`;
+
+// Dropping the entries is not enough: a mounted page holds the key in React state.
+const lockListeners = new Set<() => void>();
 
 const isCachedVault = (value: unknown): value is CachedVault =>
   typeof value === "object" &&
@@ -37,6 +49,11 @@ export const cacheEnvVaultKey = (orgId: string, vault: UnlockedEnvVault): void =
 };
 
 export const readCachedEnvVaultKey = (orgId: string): UnlockedEnvVault | null => {
+  // This runs while the page renders, so a browser that cannot decode the key has
+  // to see a locked vault, whose unlock then says why.
+  if (!supportsNativeBase64()) {
+    return null;
+  }
   const raw = globalThis.sessionStorage.getItem(storageKey(orgId));
   if (raw === null) {
     return null;
@@ -50,4 +67,38 @@ export const readCachedEnvVaultKey = (orgId: string): UnlockedEnvVault | null =>
 
 export const clearEnvVaultKey = (orgId: string): void => {
   globalThis.sessionStorage.removeItem(storageKey(orgId));
+};
+
+/** Run `listener` whenever the whole vault session is cleared. Returns the unsubscribe. */
+export const onEnvVaultSessionCleared = (listener: () => void): (() => void) => {
+  lockListeners.add(listener);
+  return () => {
+    lockListeners.delete(listener);
+  };
+};
+
+/** Lock every vault of this tab and forget the step-up. Signing out runs this. */
+export const clearEnvVaultSession = (): void => {
+  const { sessionStorage } = globalThis;
+  Object.keys(sessionStorage)
+    .filter((key) => key.startsWith(ENV_VAULT_STORAGE_PREFIX))
+    .forEach((key) => {
+      sessionStorage.removeItem(key);
+    });
+  lockListeners.forEach((listener) => {
+    listener();
+  });
+};
+
+/**
+ * Tie the unlocked vaults of this tab to one login session, and drop those of
+ * any other. A session can end without `logout()` running here: it expires, or
+ * the user signs out on the dashboard, whose broadcast stops at its own origin.
+ */
+export const claimEnvVaultSession = (sessionId: string): void => {
+  if (globalThis.sessionStorage.getItem(OWNER_KEY) === sessionId) {
+    return;
+  }
+  clearEnvVaultSession();
+  globalThis.sessionStorage.setItem(OWNER_KEY, sessionId);
 };

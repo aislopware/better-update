@@ -1,8 +1,9 @@
-import { deleteBuild } from "@better-update/api-client/react";
+import { buildQueryKey, deleteBuild } from "@better-update/api-client/react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import type { BuildWithArtifact } from "@better-update/api";
 
+import { rowName } from "../../../../../lib/data-table";
 import { ConfirmDeleteDialog, deleteIconTrigger } from "./-confirm-delete-dialog";
 import { invalidateBuilds } from "./-update-helpers";
 
@@ -17,23 +18,28 @@ export const DeleteBuildDialog = ({
   projectId,
   open,
   onOpenChange,
+  onDeleted,
 }: {
   build: BuildWithArtifact;
   orgId: string;
   projectId: string;
   open?: boolean | undefined;
   onOpenChange?: ((next: boolean) => void) | undefined;
+  /** The build's own page leaves here, before what it shows is dropped. */
+  onDeleted?: (() => Promise<void>) | undefined;
 }) => {
   const queryClient = useQueryClient();
 
   return (
     <ConfirmDeleteDialog
-      name={build.message ?? build.id.slice(0, 8)}
+      name={build.id.slice(0, 8)}
       title="Delete build?"
-      description="This action cannot be undone. The build and its artifact will be permanently deleted."
+      description={`This action cannot be undone. The build "${rowName(build.message, build.id)}" and its artifact will be permanently deleted.`}
       onConfirm={async () => deleteBuild(build.id)}
       successMessage="Build deleted"
       onSuccess={async () => {
+        await onDeleted?.();
+        queryClient.removeQueries({ queryKey: buildQueryKey(orgId, build.id) });
         await invalidateBuilds(queryClient, orgId, projectId);
       }}
       open={open}

@@ -1,4 +1,3 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook } from "@testing-library/react";
 
 import type { ReactNode } from "react";
@@ -8,15 +7,12 @@ import { ThemeProvider } from "./theme-context";
 import { useTheme } from "./use-theme";
 
 const createWrapper = (initialTheme?: "light" | "dark" | "system") => {
-  const Wrapper = ({ children }: { children: ReactNode }) => (
-    <QueryClientProvider client={new QueryClient()}>
-      {initialTheme ? (
-        <ThemeProvider initialTheme={initialTheme}>{children}</ThemeProvider>
-      ) : (
-        <ThemeProvider>{children}</ThemeProvider>
-      )}
-    </QueryClientProvider>
-  );
+  const Wrapper = ({ children }: { children: ReactNode }) =>
+    initialTheme ? (
+      <ThemeProvider initialTheme={initialTheme}>{children}</ThemeProvider>
+    ) : (
+      <ThemeProvider>{children}</ThemeProvider>
+    );
   return Wrapper;
 };
 
@@ -142,10 +138,7 @@ describe(ThemeProvider, () => {
 
 describe(useTheme, () => {
   it("throws when used without ThemeProvider", () => {
-    const errorWrapper = ({ children }: { children: ReactNode }) => (
-      <QueryClientProvider client={new QueryClient()}>{children}</QueryClientProvider>
-    );
-    expect(() => renderHook(() => useTheme(), { wrapper: errorWrapper })).toThrow(
+    expect(() => renderHook(() => useTheme())).toThrow(
       "useTheme must be used within a ThemeProvider",
     );
   });

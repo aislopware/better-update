@@ -4,6 +4,7 @@ import { unwrapVaultKey } from "@better-update/credentials-crypto";
 import { fromBase64 } from "@better-update/encoding";
 
 import { openAccountKeyOffMainThread } from "./account-key";
+import { assertBrowserSupport } from "./browser-support";
 import { cacheEnvVaultKey, readCachedEnvVaultKey } from "./cache";
 import { escrowToEnvelope } from "./crypto";
 
@@ -61,6 +62,8 @@ const orDecryptHint = async <T>(promise: Promise<T>, hint: string): Promise<T> =
  *      worker — the Argon2id derivation would otherwise freeze the tab),
  *   3. download the env-vault key wrapped to that account key and unwrap it.
  * The unwrapped key is cached in sessionStorage for the rest of the session.
+ * A browser without native base64 decoding is refused first: its failure inside
+ * step 2 would otherwise be reported as a wrong passphrase.
  * Every failure mode is remapped to an actionable message: a server `NotFound` at
  * step 1 (no account key) or step 3 (no env-vault wrap) names the setup step that
  * fixes it, and a local AEAD failure at step 2 (wrong passphrase) or step 4 (a
@@ -71,6 +74,7 @@ export const unlockEnvVault = async (
   orgId: string,
   passphrase: string,
 ): Promise<UnlockedEnvVault> => {
+  assertBrowserSupport();
   const escrow = await orNotFoundHint(getAccountKeyEscrow(), ACCOUNT_KEY_MISSING_HINT);
   const material = await orDecryptHint(
     openAccountKeyOffMainThread({ envelope: escrowToEnvelope(escrow), passphrase }),

@@ -33,6 +33,8 @@ const RESOURCE_TYPE_LABELS: Record<ResourceTypeValue, string> = {
   invitation: "Invitation",
   member: "Member",
   organization: "Organization",
+  apiKey: "API key",
+  credential: "Credential",
 };
 
 export const isResourceType = (value: unknown): value is ResourceTypeValue =>
@@ -78,7 +80,15 @@ export const resourceTypeLabel = (value: string): string =>
 const ACTION_LABELS: Record<string, string> = {
   "vault.web.step-up": "Env vault unlocked (passkey)",
   "vault.web.unlock": "Env vault unlocked (passkey)",
+  "cli.login": "CLI login",
   "envVar.describe": "Env var documentation edited",
+  "update.rollout": "Update rollout changed",
+  "channel.pause": "Channel paused",
+  "channel.resume": "Channel resumed",
+  "channel.rollout_create": "Channel rollout started",
+  "channel.rollout_update": "Channel rollout changed",
+  "channel.rollout_complete": "Channel rollout completed",
+  "channel.rollout_revert": "Channel rollout reverted",
   // "Project member all projects set" is what the token says and not what it
   // means: these two grant and revoke one role across every project at once.
   "projectMember.all_projects_set": "Member given a role on all projects",

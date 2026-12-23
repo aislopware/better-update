@@ -17,7 +17,10 @@ import { useInfiniteQuery, useQuery, useSuspenseQueries } from "@tanstack/react-
 import { Link, createFileRoute } from "@tanstack/react-router";
 import { Suspense } from "react";
 
+import type { ReactNode } from "react";
+
 import { PageHeader } from "../../../components/page-header";
+import { QueryErrorState } from "../../../components/query-error-state";
 import { ShippingActivityPanel } from "../../../components/shipping-activity";
 import { DetailCardSkeleton } from "../../../components/skeletons";
 import { VIEW_ALL_LINK } from "../../../lib/panel-links";
@@ -82,14 +85,9 @@ const activitySkeleton = (
   </div>
 );
 
-const ActivityBody = ({
-  isLoading,
-  items,
-}: {
-  isLoading: boolean;
-  items: readonly ActivityEntry[];
-}) => {
-  if (isLoading) {
+/** No items means they are still on their way; a failure is the card's to report. */
+const ActivityBody = ({ items }: { items: readonly ActivityEntry[] | undefined }) => {
+  if (items === undefined) {
     return activitySkeleton;
   }
   if (items.length === 0) {
@@ -107,10 +105,9 @@ const ActivityBody = ({
 const RecentActivityCard = ({ orgId }: { orgId: string }) => {
   // Only the first page of the shared audit-log infinite query — the "View
   // audit log" link is the path to the full, filterable history.
-  const { data, isLoading } = useInfiniteQuery(
+  const { data, error, refetch } = useInfiniteQuery(
     auditLogsInfiniteQueryOptions(orgId, { limit: ACTIVITY_LIMIT }),
   );
-  const items = data?.pages[0]?.items ?? [];
   return (
     <Card className="gap-4">
       <CardHeader>
@@ -122,7 +119,11 @@ const RecentActivityCard = ({ orgId }: { orgId: string }) => {
         </CardAction>
       </CardHeader>
       <CardContent className="px-2">
-        <ActivityBody isLoading={isLoading} items={items} />
+        {error && !data ? (
+          <QueryErrorState error={error} onRetry={refetch} isFrameless />
+        ) : (
+          <ActivityBody items={data?.pages.at(0)?.items} />
+        )}
       </CardContent>
     </Card>
   );
@@ -152,10 +153,14 @@ const FirstProjectCard = () => (
   />
 );
 
+/** The count of open invitations, or a dash when it could not be read. */
+const pendingInvitesFact = (count: number | undefined, isError: boolean): ReactNode =>
+  count ?? (isError ? "—" : <Skeleton className="h-3 w-4 rounded" />);
+
 const OverviewContent = ({ orgId }: { orgId: string }) => {
   const [meQ, projectsQ, membersQ] = useSuspenseQueries({
     queries: [
-      meQueryOptions(),
+      meQueryOptions(orgId),
       // One row is enough: `total` is the KPI and the top item (sorted by
       // -lastActivityAt) names where the latest activity happened.
       projectsQueryOptions(orgId, { limit: 1, sort: "-lastActivityAt", status: "active" }),
@@ -185,7 +190,7 @@ const OverviewContent = ({ orgId }: { orgId: string }) => {
             ? [
                 {
                   label: "Pending invites",
-                  value: pendingInvites ?? <Skeleton className="h-3 w-4 rounded" />,
+                  value: pendingInvitesFact(pendingInvites, invitesQ.isError),
                 },
               ]
             : []),

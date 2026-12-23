@@ -16,13 +16,13 @@ import { Textarea } from "@better-update/ui/components/input";
 import { Loader } from "@better-update/ui/components/loader";
 import { toast } from "@better-update/ui/components/toast";
 import { useForm } from "@tanstack/react-form";
-import { useState } from "react";
 
 import type { EnvVar } from "@better-update/api";
 
 import { performStepUpGatedWrite } from "../../../../lib/env-vault/step-up";
 import { getFieldError, requiredStringSchema } from "../../../../lib/form-utils";
 import { safeSubmit, useApiMutation } from "../../../../lib/use-api-mutation";
+import { useFormDialog } from "../../../../lib/use-form-dialog";
 import { StepUpGate, useGuardedEnvValue } from "./-step-up-guard";
 
 import type { UnlockedEnvVault } from "../../../../lib/env-vault/use-env-vault";
@@ -219,18 +219,10 @@ export const EnvVarEditDialog = ({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) => {
-  const [resetKey, setResetKey] = useState(0);
+  const { formKey, closeAfterSubmit, handleOpenChangeComplete } = useFormDialog(onOpenChange);
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={onOpenChange}
-      onOpenChangeComplete={(next) => {
-        if (!next) {
-          setResetKey((prev) => prev + 1);
-        }
-      }}
-    >
+    <Dialog open={open} onOpenChange={onOpenChange} onOpenChangeComplete={handleOpenChangeComplete}>
       <DialogContent size="lg">
         <DialogHeader>
           <DialogTitle>
@@ -242,14 +234,12 @@ export const EnvVarEditDialog = ({
         </DialogHeader>
         {open ? (
           <EditBody
-            key={resetKey}
+            key={formKey}
             envVar={envVar}
             orgId={orgId}
             vault={vault}
             invalidate={invalidate}
-            onSuccess={() => {
-              onOpenChange(false);
-            }}
+            onSuccess={closeAfterSubmit}
           />
         ) : null}
       </DialogContent>

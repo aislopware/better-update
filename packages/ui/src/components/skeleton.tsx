@@ -23,7 +23,7 @@ export const Skeleton = ({ className, ...props }: ComponentProps<"div">) => (
       "bg-kumo-fill relative overflow-hidden rounded-md",
       // `kumo-contrast` inverts with the theme — dark in light mode, light in
       // dark — so one highlight reads on both.
-      "after:animate-shimmer after:via-kumo-contrast/8 after:absolute after:inset-0 after:bg-gradient-to-r after:from-transparent after:to-transparent",
+      "after:animate-shimmer after:via-kumo-contrast/8 after:absolute after:inset-0 after:bg-linear-to-r after:from-transparent after:to-transparent",
       "motion-reduce:after:animate-none",
       className,
     )}

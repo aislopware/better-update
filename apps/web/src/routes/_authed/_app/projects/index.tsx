@@ -7,7 +7,6 @@ import { Skeleton } from "@better-update/ui/components/skeleton";
 import { ArchiveIcon, CaretRightIcon, FolderIcon } from "@phosphor-icons/react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { Link, createFileRoute } from "@tanstack/react-router";
-import { zodValidator } from "@tanstack/zod-adapter";
 import { differenceInDays } from "date-fns";
 import { z } from "zod";
 
@@ -26,6 +25,7 @@ import {
   IN_PLACE,
   ListSortMenu,
   PAGE_SIZE,
+  PageOverflowRedirect,
   computePagination,
   enumArrayParam,
   fireAndForget,
@@ -161,14 +161,14 @@ const ProjectCard = ({
   colors,
 }: {
   project: ProjectItem;
-  /** Absent while the series is still in flight — the slot stays empty, not zero. */
+  /** Absent while there is no answer for it — the slot stays empty, not zero. */
   activity: readonly ActivityPoint[] | undefined;
   colors: SeriesColors;
 }) => (
   <Link
     to="/projects/$projectSlug"
     params={{ projectSlug: project.slug }}
-    className="group/card focus-visible:ring-kumo-focus block rounded-lg no-underline outline-none focus-visible:ring-2"
+    className="group/card focus-visible:ring-kumo-focus block rounded-lg no-underline outline-hidden focus-visible:ring-2"
   >
     <LayerCard className="group-hover/card:ring-kumo-fill">
       <LayerCard.Primary>
@@ -235,18 +235,38 @@ const projectsSkeleton = (
  * chart. The filter already draws a count against each option, so the numbers
  * go where the choice is.
  *
- * `limit: 1` — these queries are here for their totals.
+ * `limit: 1` — these queries are here for their totals. The archived one also
+ * tells an organization with no projects from one that has archived them all.
  */
-const useStatusOptions = (orgId: string): readonly FacetedFilterOption[] => {
+const useStatusOptions = (
+  orgId: string,
+  /** When the list beside the filter got its answer. */
+  listUpdatedAt: number,
+): {
+  readonly options: readonly FacetedFilterOption[];
+  readonly archivedTotal: number | undefined;
+  readonly isArchivedPending: boolean;
+} => {
   const active = useQuery(projectsQueryOptions(orgId, { limit: 1, status: "active" }));
   const archived = useQuery(projectsQueryOptions(orgId, { limit: 1, status: "archived" }));
+  // After a failed refetch the cached total is from before whatever caused the
+  // refetch, such as a project that was just archived.
+  const archivedTotal = archived.isError ? undefined : archived.data?.total;
+  // A zero older than the list is not an answer about it: the project missing
+  // from the list may be the one that went to the archive.
+  const isZeroOutdated =
+    archivedTotal === 0 && archived.isFetching && archived.dataUpdatedAt < listUpdatedAt;
   // The count is left off until it arrives rather than shown as a zero: an
   // option reading "Archived 0" while the answer is still in flight is wrong,
   // not pending.
-  return [
-    { label: "Active", value: "active", ...compact({ count: active.data?.total }) },
-    { label: "Archived", value: "archived", ...compact({ count: archived.data?.total }) },
-  ];
+  return {
+    options: [
+      { label: "Active", value: "active", ...compact({ count: active.data?.total }) },
+      { label: "Archived", value: "archived", ...compact({ count: archivedTotal }) },
+    ],
+    archivedTotal,
+    isArchivedPending: archived.isPending || isZeroOutdated,
+  };
 };
 
 const ProjectsShell = ({ orgId, children }: { orgId: string; children: ReactNode }) => (
@@ -266,30 +286,22 @@ const ProjectsShell = ({ orgId, children }: { orgId: string; children: ReactNode
  * One request for the page rather than one per row: twenty cards asking
  * separately is twenty round trips for a shape you read all at once. Projects
  * with nothing in the window come back absent, so `get` returning `undefined`
- * has to be told apart from the query still being in flight — hence the
- * `isPending` flag rather than an empty map standing for both.
+ * has to be told apart from having no answer — still in flight, or failed —
+ * hence no map at all then, rather than an empty one standing for both.
  */
 const usePageActivity = (
   orgId: string,
   projects: readonly ProjectItem[],
-): {
-  readonly byProject: ReadonlyMap<string, readonly ActivityPoint[]>;
-  readonly isPending: boolean;
-} => {
+): ReadonlyMap<string, readonly ActivityPoint[]> | undefined => {
   const projectIds = projects.map((project) => project.id);
-  const { data, isPending } = useQuery(projectActivityQueryOptions(orgId, projectIds, "30d"));
-  return {
-    byProject: new Map((data?.projects ?? []).map((entry) => [entry.projectId, entry.series])),
-    isPending: isPending && projectIds.length > 0,
-  };
+  const { data } = useQuery(projectActivityQueryOptions(orgId, projectIds, "30d"));
+  return data && new Map(data.projects.map((entry) => [entry.projectId, entry.series]));
 };
 
 const Projects = () => {
   const { activeOrg } = Route.useRouteContext();
   const routeNavigate = Route.useNavigate();
   const { page, sort, query: urlQuery, status } = Route.useSearch();
-
-  const statusOptions = useStatusOptions(activeOrg.id);
 
   const { apiSort, onSortChange, onPageChange } = useDataTableSearch({
     sortColumns: SORT_COLUMNS,
@@ -312,22 +324,29 @@ const Projects = () => {
     },
   });
 
-  const { data, error, isPlaceholderData, isLoading, refetch } = useQuery({
-    ...projectsQueryOptions(activeOrg.id, {
-      page,
-      limit: PAGE_SIZE,
-      ...(urlQuery ? { query: urlQuery } : {}),
-      sort: apiSort,
-      // Both statuses selected ≡ "all" — the API keeps its tri-state param.
-      status: status.length === 1 ? (status[0] ?? "all") : "all",
-    }),
-    placeholderData: keepPreviousData,
-  });
+  const { data, dataUpdatedAt, error, isFetching, isPlaceholderData, isLoading, refetch } =
+    useQuery({
+      ...projectsQueryOptions(activeOrg.id, {
+        page,
+        limit: PAGE_SIZE,
+        ...(urlQuery ? { query: urlQuery } : {}),
+        sort: apiSort,
+        // Both statuses selected ≡ "all" — the API keeps its tri-state param.
+        status: status.length === 1 ? (status[0] ?? "all") : "all",
+      }),
+      placeholderData: keepPreviousData,
+    });
+
+  const {
+    options: statusOptions,
+    archivedTotal,
+    isArchivedPending,
+  } = useStatusOptions(activeOrg.id, dataUpdatedAt);
 
   // Both hooks run on every render, so they sit above the early returns; the
   // activity query is disabled until there is a page of ids to ask about.
   const seriesColors = useSeriesColors();
-  const activity = usePageActivity(activeOrg.id, data?.items ?? []);
+  const activityByProject = usePageActivity(activeOrg.id, data?.items ?? []);
 
   const handleStatusChange = (next: readonly string[]): void => {
     fireAndForget(
@@ -358,19 +377,20 @@ const Projects = () => {
     );
   }
 
-  // Only the true "no projects at all" case (active filter, no search) gets the
-  // create-your-first-project CTA. An empty archived/all view or empty search
-  // keeps the toolbar so the user can change the filter.
-  const showsGlobalEmpty =
+  // Only the true "no projects at all" case gets the create-your-first-project
+  // CTA. An empty archived/all view, an empty search or an organization whose
+  // projects are all archived keeps the toolbar, so the filter can be changed.
+  const hasNoActiveProjects =
+    !isPlaceholderData &&
     data.total === 0 &&
     urlQuery.length === 0 &&
     searchDraft.length === 0 &&
     isDefaultStatus(status);
 
-  if (showsGlobalEmpty) {
+  if (hasNoActiveProjects && (isArchivedPending || archivedTotal === 0)) {
     return (
       <ProjectsShell orgId={activeOrg.id}>
-        <EmptyState />
+        {isArchivedPending ? projectsSkeleton : <EmptyState />}
       </ProjectsShell>
     );
   }
@@ -398,6 +418,12 @@ const Projects = () => {
             onChange={handleStatusChange}
           />
         </DataTableToolbar>
+        <PageOverflowRedirect
+          page={page}
+          safePage={safePage}
+          isFetching={isFetching}
+          isPlaceholderData={isPlaceholderData}
+        />
         <CardList
           items={data.items}
           getKey={(project) => project.id}
@@ -406,15 +432,19 @@ const Projects = () => {
               project={project}
               // Absent from the response means the project shipped nothing this
               // month, which is a flat axis — not the same as "not answered yet".
-              activity={
-                activity.isPending ? undefined : (activity.byProject.get(project.id) ?? NO_ACTIVITY)
-              }
+              activity={activityByProject && (activityByProject.get(project.id) ?? NO_ACTIVITY)}
               colors={seriesColors}
             />
           )}
           isPlaceholderData={isPlaceholderData}
           filteredEmpty={{ entity: "projects", isFiltered, onClear: handleReset }}
-          emptyMessage="No projects to show."
+          // Without a filter the list is the active projects, and an empty one
+          // got past the first-project state above.
+          emptyMessage={
+            isPlaceholderData
+              ? "Loading projects…"
+              : "No active projects. The Status filter shows the archived ones."
+          }
           pagination={{
             page: safePage,
             perPage: PAGE_SIZE,
@@ -430,6 +460,6 @@ const Projects = () => {
 };
 
 export const Route = createFileRoute("/_authed/_app/projects/")({
-  validateSearch: zodValidator(projectsSearchSchema),
+  validateSearch: projectsSearchSchema,
   component: Projects,
 });

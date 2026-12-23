@@ -8,7 +8,7 @@ import { Badge } from "@better-update/ui/components/badge";
 import { Empty } from "@better-update/ui/components/empty";
 import { Select } from "@better-update/ui/components/select";
 import { CheckCircleIcon, KeyIcon } from "@phosphor-icons/react";
-import { useSuspenseQuery } from "@tanstack/react-query";
+import { useSuspenseQueries, useSuspenseQuery } from "@tanstack/react-query";
 import { useState } from "react";
 
 import type {
@@ -37,7 +37,7 @@ const KeystoreProtectionSwitch = ({
   orgId: string;
   keystore: AndroidUploadKeystoreItem;
 }) => {
-  const { data: me } = useSuspenseQuery(meQueryOptions());
+  const { data: me } = useSuspenseQuery(meQueryOptions(orgId));
   return (
     <AndroidUploadKeystoreProtectionSwitch
       orgId={orgId}
@@ -57,7 +57,7 @@ const KeystoreBindingActions = ({
   orgId: string;
   keystore: AndroidUploadKeystoreItem;
 }) => {
-  const { data: me } = useSuspenseQuery(meQueryOptions());
+  const { data: me } = useSuspenseQuery(meQueryOptions(orgId));
   return isOrgAdmin(me.orgRole) ? (
     <BindingRowActions
       orgId={orgId}
@@ -114,8 +114,8 @@ const KeystoreCard = ({
         </DetailStat>
         <DetailStat label="Projects" className="sm:col-span-2">
           <BoundProjectsCell
-            orgId={orgId}
             boundProjectIds={keystore.boundProjectIds}
+            boundProjects={keystore.boundProjects}
             boundToAllProjects={keystore.boundToAllProjects}
           />
         </DetailStat>
@@ -205,10 +205,12 @@ export const AndroidBuildCredentialsSection = ({
   );
   const identifier = identifiersResult.items.find((item) => item.packageName === packageName);
 
-  const { data: groupsResult } = useSuspenseQuery(
-    androidBuildCredentialsQueryOptions(orgId, identifier === undefined ? "" : identifier.id),
-  );
-  const { data: keystoresResult } = useSuspenseQuery(androidUploadKeystoresQueryOptions(orgId));
+  const [{ data: groupsResult }, { data: keystoresResult }] = useSuspenseQueries({
+    queries: [
+      androidBuildCredentialsQueryOptions(orgId, identifier === undefined ? "" : identifier.id),
+      androidUploadKeystoresQueryOptions(orgId),
+    ],
+  });
 
   const groups = sortGroupsByDefault(groupsResult.items);
   const [selectedId, setSelectedId, group] = useSelectedGroup(groups);

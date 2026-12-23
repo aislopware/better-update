@@ -4,18 +4,23 @@ import type { MemberProjectMembershipsItem } from "@better-update/api-client/rea
 import type { SortingState } from "@tanstack/react-table";
 
 import { StatusDot } from "../../../components/status-dot";
-import { DataTableView, PAGE_SIZE, useDataTable } from "../../../lib/data-table";
+import { DataTableView, useClientPagedTable } from "../../../lib/data-table";
 import { onPicked } from "../../../lib/form-utils";
-import { formatRelativeFuture } from "../../../lib/format-relative-time";
-import { pluralize } from "../../../lib/pluralize";
-import { RelativeTime } from "../../../lib/relative-time";
+import { RelativeFuture, RelativeTime } from "../../../lib/relative-time";
+import { useNow } from "../../../lib/use-now";
 import { MemberProjectsCell } from "./-member-projects-cell";
 import { MemberRowActions } from "./-member-row-actions";
 import { buildRows } from "./-members-row";
 
 import type { DataTableColumnDef, FilteredEmptyProps } from "../../../lib/data-table";
 import type { ManageProjectsTarget } from "./-member-projects-cell";
-import type { InvitationInput, MemberInput, MemberStatus, Row } from "./-members-row";
+import type {
+  InvitationInput,
+  InvitationRow,
+  MemberInput,
+  MemberStatus,
+  Row,
+} from "./-members-row";
 
 export type { InvitationInput, MemberInput };
 
@@ -63,16 +68,35 @@ const MemberCell = ({ row }: { row: Row }) => {
 // quiet text next to a colored word. The dot also keeps the labels on a shared
 // left edge, which a badge's own padding would have broken. Colour marks the
 // exception: an active member is the ordinary case and needs none, while a
-// pending invite is waiting on someone, so its dot is amber and pulses.
-const StatusCell = ({ status }: { status: MemberStatus }) =>
-  status === "active" ? (
+// pending invite is waiting on someone, so its dot is amber and pulses. Nobody can
+// act on an expired one any more: its link is dead until they are invited again.
+const InvitationStatus = ({ expiresAt }: Pick<InvitationRow, "expiresAt">) =>
+  expiresAt.getTime() <= useNow() ? (
     <StatusDot tone="muted" className="text-kumo-subtle">
-      Active
+      Expired
     </StatusDot>
   ) : (
     <StatusDot tone="warning" pulse>
       Pending
     </StatusDot>
+  );
+
+const StatusCell = ({ row }: { row: Row }) =>
+  row.kind === "member" ? (
+    <StatusDot tone="muted" className="text-kumo-subtle">
+      Active
+    </StatusDot>
+  ) : (
+    <InvitationStatus expiresAt={row.expiresAt} />
+  );
+
+const InvitationExpiry = ({ expiresAt }: Pick<InvitationRow, "expiresAt">) =>
+  expiresAt.getTime() <= useNow() ? (
+    "Expired"
+  ) : (
+    <>
+      Expires <RelativeFuture value={expiresAt} />
+    </>
   );
 
 const JoinedCell = ({ row }: { row: Row }) => {
@@ -87,7 +111,7 @@ const JoinedCell = ({ row }: { row: Row }) => {
         Invited <RelativeTime value={row.invitedAt} />
       </span>
       <span className="text-kumo-subtle text-xs">
-        Expires {formatRelativeFuture(row.expiresAt)}
+        <InvitationExpiry expiresAt={row.expiresAt} />
       </span>
     </div>
   );
@@ -96,13 +120,16 @@ const JoinedCell = ({ row }: { row: Row }) => {
 interface BuildColumnsParams {
   currentUserId: string;
   canRemoveMembers: boolean;
+  canRemoveAdmins: boolean;
   canEditOrgRoles: boolean;
   canManageProjects: boolean;
+  canOwnerLeave: boolean;
   membershipsByPrincipal: ReadonlyMap<string, MemberProjectMembershipsItem>;
   pendingMemberId: string | undefined;
   pendingInvitationId: string | undefined;
   pendingRoleMemberId: string | undefined;
   onRemove: (memberId: string) => void;
+  onLeave: ((memberId: string) => void) | undefined;
   onCancelInvitation: (invitationId: string) => void;
   onRoleChange: (memberId: string, role: EditableOrgRole) => void;
   onManageProjects: (target: ManageProjectsTarget) => void;
@@ -219,7 +246,7 @@ const buildColumns = (params: BuildColumnsParams): DataTableColumnDef<Row>[] => 
     id: "status",
     accessorFn: (row) => STATUS_RANK[row.status],
     header: "Status",
-    cell: ({ row }) => <StatusCell status={row.original.status} />,
+    cell: ({ row }) => <StatusCell row={row.original} />,
     enableSorting: true,
   },
   {
@@ -237,10 +264,13 @@ const buildColumns = (params: BuildColumnsParams): DataTableColumnDef<Row>[] => 
       const {
         currentUserId,
         canRemoveMembers,
+        canRemoveAdmins,
         canManageProjects,
+        canOwnerLeave,
         pendingMemberId,
         pendingInvitationId,
         onRemove: handleRemove,
+        onLeave: handleLeave,
         onCancelInvitation: handleCancelInvitation,
         onManageProjects: handleManageProjects,
       } = params;
@@ -253,9 +283,12 @@ const buildColumns = (params: BuildColumnsParams): DataTableColumnDef<Row>[] => 
           row={row.original}
           currentUserId={currentUserId}
           canRemoveMembers={canRemoveMembers}
+          canRemoveAdmins={canRemoveAdmins}
           canManageProjects={canManageProjects}
+          canOwnerLeave={canOwnerLeave}
           isPending={isPending}
           onRemove={handleRemove}
+          onLeave={handleLeave}
           onCancelInvitation={handleCancelInvitation}
           onManageProjects={handleManageProjects}
         />
@@ -271,8 +304,10 @@ export const MembersTableView = ({
   invitations,
   currentUserId,
   canRemoveMembers,
+  canRemoveAdmins = false,
   canEditOrgRoles = false,
   canManageProjects = false,
+  canOwnerLeave = false,
   membershipsByPrincipal = EMPTY_MEMBERSHIPS,
   pendingMemberId,
   pendingInvitationId,
@@ -282,6 +317,7 @@ export const MembersTableView = ({
   sorting,
   onSortingChange,
   onRemove,
+  onLeave,
   onCancelInvitation,
   onRoleChange,
   onManageProjects = NOOP_MANAGE_PROJECTS,
@@ -290,8 +326,12 @@ export const MembersTableView = ({
   invitations: readonly InvitationInput[];
   currentUserId: string;
   canRemoveMembers: boolean;
+  /** Removing an admin takes an owner or a platform superadmin. */
+  canRemoveAdmins?: boolean;
   canEditOrgRoles?: boolean;
   canManageProjects?: boolean;
+  /** Whether the organization has another owner; `members` may be filtered, so it cannot tell. */
+  canOwnerLeave?: boolean;
   membershipsByPrincipal?: ReadonlyMap<string, MemberProjectMembershipsItem>;
   pendingMemberId?: string | undefined;
   pendingInvitationId?: string | undefined;
@@ -302,6 +342,8 @@ export const MembersTableView = ({
   sorting: SortingState;
   onSortingChange: (updater: SortingState | ((prev: SortingState) => SortingState)) => void;
   onRemove: (memberId: string) => void;
+  /** Offers "Leave organization" on the viewer's own row. */
+  onLeave?: (memberId: string) => void;
   onCancelInvitation: (invitationId: string) => void;
   onRoleChange: (memberId: string, role: EditableOrgRole) => void;
   onManageProjects?: (target: ManageProjectsTarget) => void;
@@ -310,45 +352,39 @@ export const MembersTableView = ({
   const columns = buildColumns({
     currentUserId,
     canRemoveMembers,
+    canRemoveAdmins,
     canEditOrgRoles,
     canManageProjects,
+    canOwnerLeave,
     membershipsByPrincipal,
     pendingMemberId,
     pendingInvitationId,
     pendingRoleMemberId,
     onRemove,
+    onLeave,
     onCancelInvitation,
     onRoleChange,
     onManageProjects,
   });
 
-  const table = useDataTable({
-    data: tableData,
-    columns,
-    state: { sorting },
-    initialState: { pagination: { pageIndex: 0, pageSize: PAGE_SIZE } },
-    onSortingChange,
-    enableMultiSort: false,
-    enableSortingRemoval: false,
-  });
-
-  // The footer counts what the table holds, filters included — the page
-  // upstream no longer has to thread a label down for it.
-  const rowCount = table.getPrePaginatedRowModel().rows.length;
+  const { table, pagination } = useClientPagedTable(
+    {
+      data: tableData,
+      getRowId: (row) => row.id,
+      columns,
+      state: { sorting },
+      onSortingChange,
+      enableMultiSort: false,
+      enableSortingRemoval: false,
+    },
+    "member",
+  );
 
   return (
     <DataTableView
       table={table}
       columnsCount={columns.length}
-      pagination={{
-        page: table.state.pagination.pageIndex + 1,
-        perPage: PAGE_SIZE,
-        totalCount: rowCount,
-        entity: pluralize(rowCount, "member"),
-        onChange: (next) => {
-          table.setPageIndex(next - 1);
-        },
-      }}
+      pagination={pagination}
       emptyMessage={emptyMessage}
       filteredEmpty={filteredEmpty}
     />

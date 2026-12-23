@@ -16,6 +16,7 @@ import { PRIMARY_COLUMN_CLASS } from "../../../lib/data-table";
 import { EntityAvatar } from "../../../lib/entity-avatar";
 import { formatTimeShort, formatWeekdayShort } from "../../../lib/format-date";
 import { formatRelativeTime } from "../../../lib/format-relative-time";
+import { useNow } from "../../../lib/use-now";
 import {
   actionLabel,
   parseAuditMetadata,
@@ -190,6 +191,7 @@ export const AuditLogRow = ({
   readonly entry: AuditLogEntry;
   readonly projectSlug: string | undefined;
 }) => {
+  const now = useNow();
   const parsed = parseAuditMetadata(entry.metadata);
   const resourceName = readAuditResourceName(parsed);
 
@@ -220,7 +222,7 @@ export const AuditLogRow = ({
       </TableCell>
       <TableCell className="text-kumo-subtle text-right whitespace-nowrap">
         <span title={`${formatWeekdayShort(entry.createdAt)} ${formatTimeShort(entry.createdAt)}`}>
-          {formatRelativeTime(entry.createdAt)}
+          {formatRelativeTime(entry.createdAt, now)}
         </span>
       </TableCell>
       <TableCell className="text-right last:pe-4">

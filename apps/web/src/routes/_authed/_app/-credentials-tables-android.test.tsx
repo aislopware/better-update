@@ -1,10 +1,8 @@
-import { projectsQueryOptions } from "@better-update/api-client/react";
 import { screen, within } from "@testing-library/react";
 
 import type { AndroidUploadKeystoreItem } from "@better-update/api-client/react";
 
 import { renderWithQuery } from "../../../../tests/helpers/render-with-query";
-import { DROPDOWN_FETCH_LIMIT } from "../../../queries/constants";
 import { AndroidUploadKeystoresTable } from "./-credentials-tables-android";
 
 const SHA1 = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD";
@@ -21,21 +19,15 @@ const makeKeystore = (
   sha1Fingerprint: SHA1,
   sha256Fingerprint: SHA256,
   keystoreType: "JKS",
-  validUntil: "2036-08-06T06:41:43.000Z",
+  validUntil: "2036-08-06T12:00:00.000Z",
   protected: false,
   boundProjectIds: [],
+  boundProjects: [],
   boundToAllProjects: false,
   createdAt: "2026-01-01T00:00:00Z",
   updatedAt: "2026-01-01T00:00:00Z",
   ...overrides,
 });
-
-const seedProjects = (): [readonly unknown[], unknown][] => [
-  [
-    projectsQueryOptions("org-1", { limit: DROPDOWN_FETCH_LIMIT, status: "all" }).queryKey,
-    { items: [{ id: "project-1", name: "My App" }] },
-  ],
-];
 
 const renderTable = (
   items: readonly AndroidUploadKeystoreItem[],
@@ -47,7 +39,6 @@ const renderTable = (
       orgId="org-1"
       canManageProtection={canManageProtection}
     />,
-    { seedCache: seedProjects() },
   );
 };
 

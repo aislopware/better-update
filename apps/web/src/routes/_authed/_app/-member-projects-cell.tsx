@@ -1,7 +1,6 @@
 import {
   addProjectMember,
-  memberProjectMembershipsQueryKey,
-  projectMembersQueryKey,
+  invalidateProjectMemberships,
   projectsQueryOptions,
   removeMemberAllProjectsRole,
   removeProjectMember,
@@ -33,6 +32,7 @@ import type {
   ProjectMemberRoleValue,
 } from "@better-update/api-client/react";
 
+import { SearchLoadError } from "../../../components/search-load-error";
 import { useServerSearchList } from "../../../components/server-search-combobox";
 import { onPicked } from "../../../lib/form-utils";
 import { useApiMutation } from "../../../lib/use-api-mutation";
@@ -187,7 +187,7 @@ const AllProjectsSection = ({
           ? "Org-wide membership removed — per-project memberships still apply"
           : `Member joined all projects as ${PROJECT_ROLE_LABELS[next]}`,
       );
-      await queryClient.invalidateQueries({ queryKey: memberProjectMembershipsQueryKey(orgId) });
+      await invalidateProjectMemberships(queryClient, orgId);
     },
   });
 
@@ -226,10 +226,22 @@ const AllProjectsSection = ({
 
 // The search runs server-side, so an in-flight query has a distinct
 // "Searching…" state before the definitive no-match copy.
-const ChecklistEmptyState = ({ query, isPending }: { query: string; isPending: boolean }) => {
-  if (isPending) {
+const ChecklistEmptyState = ({
+  list,
+}: {
+  list: Pick<
+    ReturnType<typeof useServerSearchList>,
+    "search" | "isPending" | "isError" | "refetch"
+  >;
+}) => {
+  const { refetch } = list;
+  if (list.isPending) {
     return <p className="text-kumo-subtle text-sm">Searching…</p>;
   }
+  if (list.isError) {
+    return <SearchLoadError message="Could not load projects." onRetry={refetch} />;
+  }
+  const query = list.search.trim();
   if (query === "") {
     return <p className="text-kumo-subtle text-sm">No projects in this organization yet.</p>;
   }
@@ -281,10 +293,7 @@ const MembershipChecklist = ({
     },
     onSuccess: async (_result, change) => {
       toast.success(membershipToast(change));
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: memberProjectMembershipsQueryKey(orgId) }),
-        queryClient.invalidateQueries({ queryKey: projectMembersQueryKey(change.projectId) }),
-      ]);
+      await invalidateProjectMemberships(queryClient, orgId);
     },
   });
 
@@ -292,11 +301,14 @@ const MembershipChecklist = ({
 
   return (
     <div className="grid gap-3">
-      {visibleProjects.length > CHECKLIST_FILTER_THRESHOLD || list.defaultListTruncated ? (
+      {/* The unfiltered count: the search narrows `list.items`, and the box
+          must not vanish under the person typing in it. */}
+      {list.defaultListCount > CHECKLIST_FILTER_THRESHOLD ? (
         <InputGroup>
           <InputGroup.Input
             type="search"
             value={list.search}
+            aria-label="Filter projects"
             placeholder="Filter projects…"
             onChange={(event) => {
               list.handleSearchChange(event.target.value);
@@ -309,7 +321,7 @@ const MembershipChecklist = ({
       ) : null}
       <div className="grid max-h-[40vh] gap-2 overflow-y-auto">
         {visibleProjects.length === 0 ? (
-          <ChecklistEmptyState query={list.search.trim()} isPending={list.isPending} />
+          <ChecklistEmptyState list={list} />
         ) : (
           visibleProjects.map((project) => {
             const role = roleByProjectId.get(project.id);
@@ -317,6 +329,7 @@ const MembershipChecklist = ({
               <div key={project.id} className="flex min-h-8 items-center gap-2">
                 <label className="flex min-w-0 flex-1 items-center gap-2 text-sm">
                   <Checkbox
+                    aria-label={project.name}
                     checked={role !== undefined}
                     disabled={toggleMutation.isPending}
                     onCheckedChange={(next) => {

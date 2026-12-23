@@ -9,6 +9,8 @@ import { useState } from "react";
 
 import type { Icon } from "@phosphor-icons/react";
 
+import { SearchLoadError } from "../../components/search-load-error";
+
 export interface FacetedFilterOption {
   readonly label: string;
   readonly value: string;
@@ -30,6 +32,9 @@ export interface DataTableFacetedFilterProps {
   readonly search?: string;
   readonly onSearchChange?: (next: string) => void;
   readonly isPending?: boolean;
+  /** The option list could not be loaded; replaces the empty message. */
+  readonly isError?: boolean;
+  readonly onRetry?: () => unknown;
   /** Show the "type to search all" hint when the default list is truncated. */
   readonly defaultListTruncated?: boolean;
 }
@@ -101,6 +106,8 @@ export const DataTableFacetedFilter = ({
   search = "",
   onSearchChange,
   isPending = false,
+  isError = false,
+  onRetry,
   defaultListTruncated = false,
 }: DataTableFacetedFilterProps) => {
   const [open, setOpen] = useState(false);
@@ -165,6 +172,7 @@ export const DataTableFacetedFilter = ({
         {selected.length > 0 ? <SelectedSummary options={options} selected={selected} /> : null}
       </Popover.Trigger>
       <Popover.Content className="w-56 p-0" align="start">
+        <Popover.Title className="sr-only">{title}</Popover.Title>
         <Palette.Panel
           items={groups}
           value={query}
@@ -223,7 +231,10 @@ export const DataTableFacetedFilter = ({
                 </Palette.Group>
               )}
             </Palette.Results>
-            {visible.length === 0 ? (
+            {isError ? (
+              <SearchLoadError className="justify-center px-3 py-4" onRetry={onRetry} />
+            ) : null}
+            {visible.length === 0 && !isError ? (
               <p className="text-kumo-subtle py-6 text-center text-sm">
                 {serverSearched && isPending ? "Searching…" : "No results found."}
               </p>

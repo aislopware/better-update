@@ -1,5 +1,6 @@
 import {
   cancelInvitation as cancelInvitationRequest,
+  invalidateProjectMemberships,
   removeMember as removeMemberRequest,
   updateMemberRole as updateMemberRoleRequest,
 } from "@better-update/api-client/react";
@@ -13,7 +14,7 @@ import { invitationsQueryOptions, membersQueryOptions } from "../../../queries/o
 import type { ManageProjectsTarget } from "./-member-projects-cell";
 import type { EditableOrgRole } from "./-members-table";
 
-const useMembersMutations = (orgId: string, onMemberRemoved: () => void) => {
+const useMembersMutations = (orgId: string, onMemberRemoved: (memberId: string) => void) => {
   const queryClient = useQueryClient();
 
   // Removal goes through the IAM-gated DELETE /api/members/:id endpoint
@@ -21,10 +22,13 @@ const useMembersMutations = (orgId: string, onMemberRemoved: () => void) => {
   // organization.removeMember.
   const removeMember = useApiMutation({
     mutationFn: async (memberId: string) => removeMemberRequest(memberId),
-    onSuccess: async () => {
-      onMemberRemoved();
+    onSuccess: async (_result, memberId) => {
+      onMemberRemoved(memberId);
       toast.success("Member removed");
-      await queryClient.invalidateQueries({ queryKey: membersQueryOptions(orgId).queryKey });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: membersQueryOptions(orgId).queryKey }),
+        invalidateProjectMemberships(queryClient, orgId),
+      ]);
     },
   });
 
@@ -73,8 +77,9 @@ export const useMembersHandlers = (orgId: string) => {
     setManageProjectsTarget(null);
   };
 
-  const handleMemberRemoved = () => {
-    setRemoveMemberId(null);
+  const handleMemberRemoved = (memberId: string) => {
+    // By now the question on screen may be about another member.
+    setRemoveMemberId((prev) => (prev === memberId ? null : prev));
   };
 
   const { removeMember, updateMemberRole, cancelInvitation } = useMembersMutations(

@@ -1,6 +1,7 @@
+import { useMountEffect } from "@better-update/react-hooks";
 import { useState } from "react";
 
-import { clearEnvVaultKey } from "./cache";
+import { clearEnvVaultKey, onEnvVaultSessionCleared } from "./cache";
 import { isVaultHost } from "./host";
 import { clearStepUp } from "./step-up";
 import { getUnlockedEnvVault } from "./unlock";
@@ -46,6 +47,12 @@ export const useEnvVault = (orgId: string): EnvVaultController => {
   if (tracked.orgId !== orgId) {
     setTracked({ orgId, unlocked: enabled ? getUnlockedEnvVault(orgId) : null });
   }
+
+  useMountEffect(() =>
+    onEnvVaultSessionCleared(() => {
+      setTracked((prev) => ({ ...prev, unlocked: null }));
+    }),
+  );
 
   const onUnlocked = (vault: UnlockedEnvVault) => {
     setTracked({ orgId, unlocked: vault });

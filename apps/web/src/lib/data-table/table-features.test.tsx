@@ -21,6 +21,8 @@ interface TestRow {
   readonly count: number;
 }
 
+const getRowId = (row: TestRow): string => row.id;
+
 const columns: DataTableColumnDef<TestRow>[] = [
   { id: "name", accessorKey: "name", header: "Name" },
   { id: "count", accessorKey: "count", header: "Count", enableHiding: true },
@@ -38,8 +40,8 @@ const rowNames = (): string[] =>
     .slice(1)
     .map((row) => row.querySelectorAll("td")[0]?.textContent ?? "");
 
-const SortableTable = () => {
-  const table = useDataTable({ data: rows, columns, enableSortingRemoval: false });
+const SortableTable = ({ data = rows }: { data?: TestRow[] }) => {
+  const table = useDataTable({ data, getRowId, columns, enableSortingRemoval: false });
   return <DataTableView table={table} columnsCount={columns.length} />;
 };
 
@@ -55,6 +57,7 @@ const ServerSortedTable = ({
 }) => {
   const table = useDataTable({
     data: rows,
+    getRowId,
     columns,
     state: { sorting },
     onSortingChange,
@@ -68,7 +71,9 @@ const ServerSortedTable = ({
 const PagedTable = () => {
   const table = useDataTable({
     data: rows,
+    getRowId,
     columns,
+    manualPagination: false,
     initialState: { pagination: { pageIndex: 0, pageSize: 2 } },
   });
   return <DataTableView table={table} columnsCount={columns.length} />;
@@ -79,6 +84,7 @@ const PagedTable = () => {
 const HidableTable = () => {
   const table = useDataTable({
     data: rows,
+    getRowId,
     columns,
     initialState: { columnVisibility: { count: false } },
   });
@@ -107,8 +113,29 @@ describe("dataTableFeatures", () => {
     await user.click(screen.getByRole("button", { name: /Name/ }));
     expect(rowNames()).toStrictEqual(["Apple", "Banana", "Cherry"]);
 
+    expect(screen.getByRole("columnheader", { name: /Name/ })).toHaveAttribute(
+      "aria-sort",
+      "ascending",
+    );
+
     await user.click(screen.getByRole("button", { name: /Name/ }));
     expect(rowNames()).toStrictEqual(["Cherry", "Banana", "Apple"]);
+    expect(screen.getByRole("columnheader", { name: /Name/ })).toHaveAttribute(
+      "aria-sort",
+      "descending",
+    );
+  });
+
+  it("sorts names that mix letters, digits, blanks and accents in a stable order", async () => {
+    const user = userEvent.setup();
+    const names = ["v10", "v2", "ab", "a1", "", "Éclair"];
+    render(
+      <SortableTable data={names.map((name, count) => ({ id: `row-${count}`, name, count }))} />,
+    );
+
+    await user.click(screen.getByRole("button", { name: /Name/ }));
+
+    expect(rowNames()).toStrictEqual(["", "a1", "ab", "v2", "v10", "Éclair"]);
   });
 
   it("reports header clicks to a controlled sorting owner without reordering rows", async () => {
@@ -128,6 +155,20 @@ describe("dataTableFeatures", () => {
     expect(rowNames()).toStrictEqual(["Cherry", "Apple", "Banana"]);
   });
 
+  it("shows every row it is given unless it is asked to paginate", () => {
+    render(
+      <SortableTable
+        data={Array.from({ length: 20 }, (_, count) => ({
+          id: `row-${count}`,
+          name: `Row ${count}`,
+          count,
+        }))}
+      />,
+    );
+
+    expect(rowNames()).toHaveLength(20);
+  });
+
   it("paginates client-side down to the page size", () => {
     render(<PagedTable />);
 
@@ -139,9 +180,11 @@ describe("dataTableFeatures", () => {
     render(<HidableTable />);
 
     expect(screen.queryByRole("columnheader", { name: /Count/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("cell", { name: "3" })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Show count" }));
 
     expect(screen.getByRole("columnheader", { name: /Count/ })).toBeInTheDocument();
+    expect(screen.getByRole("cell", { name: "3" })).toBeInTheDocument();
   });
 });

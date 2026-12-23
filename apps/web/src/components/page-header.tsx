@@ -26,7 +26,9 @@ export const PageHeader = ({ title, description, actions, className }: PageHeade
       className,
     )}
   >
-    <div className="flex flex-col gap-1.5">
+    {/* A project's page is titled with a name someone else chose: one long word
+        breaks here rather than widening the page. */}
+    <div className="flex min-w-0 flex-col gap-1.5 wrap-anywhere">
       {/* No `tracking-*`: Kumo's type is drawn at its natural spacing, and
           tightening a heading against untouched body text reads as a mismatch
           rather than as emphasis. */}

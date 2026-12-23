@@ -2,12 +2,14 @@ import { Button } from "@better-update/ui/components/button";
 import { Combobox } from "@better-update/ui/components/combobox";
 import { CaretDownIcon } from "@phosphor-icons/react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { useDeferredValue, useState } from "react";
+import { useState } from "react";
 
 import type { QueryFunction } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 
+import { useDebouncedValue } from "../lib/use-debounced-value";
 import { DROPDOWN_FETCH_LIMIT } from "../queries/constants";
+import { SearchLoadError } from "./search-load-error";
 
 interface PageOf<T> {
   readonly items: readonly T[];
@@ -17,7 +19,13 @@ interface ServerSearchListResult<T> {
   readonly search: string;
   readonly handleSearchChange: (next: string) => void;
   readonly items: readonly T[];
+  /** The answer to what is typed is still to come; `items` may be an earlier one. */
   readonly isPending: boolean;
+  /** The request failed and there is nothing to show: `items` says nothing. */
+  readonly isError: boolean;
+  readonly refetch: () => Promise<unknown>;
+  /** Size of the unfiltered first page, whatever is typed. */
+  readonly defaultListCount: number;
   /** The unfiltered first page is full — more items exist than the picker shows. */
   readonly defaultListTruncated: boolean;
 }
@@ -56,24 +64,29 @@ const asQueryOptions = <T,>(options: ListQueryOptions<T>) => ({
 export const useServerSearchList = <T,>(
   makeOptions: (query: string | undefined) => ListQueryOptions<T>,
 ): ServerSearchListResult<T> => {
-  const [search, setSearch] = useState("");
-  const deferredSearch = useDeferredValue(search.trim());
-  const isSearching = deferredSearch.length > 0;
+  const { draft, setDraft, settled, isSettling } = useDebouncedValue();
+  // Not `draft`: the current list stays up until the search is sent.
+  const isSearching = settled !== "";
 
   const base = useQuery(asQueryOptions(makeOptions(undefined)));
   const searched = useQuery({
-    ...asQueryOptions(makeOptions(deferredSearch)),
+    ...asQueryOptions(makeOptions(settled)),
     enabled: isSearching,
     placeholderData: keepPreviousData,
   });
   const active = isSearching ? searched : base;
+  const isPending = isSettling || active.isPending || active.isPlaceholderData;
+  const defaultListCount = base.data?.items.length ?? 0;
 
   return {
-    search,
-    handleSearchChange: setSearch,
+    search: draft,
+    handleSearchChange: setDraft,
     items: active.data?.items ?? [],
-    isPending: active.isPending,
-    defaultListTruncated: (base.data?.items.length ?? 0) >= DROPDOWN_FETCH_LIMIT,
+    isPending,
+    isError: !isPending && active.isError && active.data === undefined,
+    refetch: active.refetch,
+    defaultListCount,
+    defaultListTruncated: defaultListCount >= DROPDOWN_FETCH_LIMIT,
   };
 };
 
@@ -91,6 +104,14 @@ interface ServerSearchComboboxProps {
   readonly search: string;
   readonly onSearchChange: (next: string) => void;
   readonly isPending: boolean;
+  /** The list could not be loaded; replaces the empty message. */
+  readonly isError: boolean;
+  readonly onRetry?: () => unknown;
+  /**
+   * Trigger label for a `value` that is on no page this picker has shown, when
+   * the caller knows the item. Without it the raw value stands in.
+   */
+  readonly selectedLabel?: string | undefined;
   /** Show the "type to search all" hint when the default list is truncated. */
   readonly defaultListTruncated?: boolean;
   readonly placeholder: string;
@@ -113,6 +134,9 @@ export const ServerSearchCombobox = ({
   search,
   onSearchChange,
   isPending,
+  isError,
+  onRetry,
+  selectedLabel,
   defaultListTruncated = false,
   placeholder,
   searchPlaceholder = "Search…",
@@ -125,12 +149,12 @@ export const ServerSearchCombobox = ({
   // trigger label from an explicit `label` on that object before consulting
   // `items` — so remembering the option picked keeps the trigger meaningful
   // once the search narrows it out of `options`. A value set from outside (URL
-  // state) that is beyond the fetched page falls back to the raw value —
-  // honest, if less pretty than a label.
+  // state, a swap with another picker) that is beyond the fetched page takes
+  // `selectedLabel`, else the raw value — honest, if less pretty than a label.
   const [picked, setPicked] = useState<ComboboxOption | null>(null);
   const selected = value
     ? (options.find((option) => option.value === value) ??
-      (picked?.value === value ? picked : { value, label: value }))
+      (picked?.value === value ? picked : { value, label: selectedLabel ?? value }))
     : null;
 
   return (
@@ -186,7 +210,11 @@ export const ServerSearchCombobox = ({
           so a narrow field still gets a readable list. */}
       <Combobox.Content className="w-(--anchor-width) min-w-56">
         <Combobox.Input placeholder={searchPlaceholder} />
-        <Combobox.Empty>{isPending ? "Searching…" : emptyMessage}</Combobox.Empty>
+        {isError ? (
+          <SearchLoadError className="px-3 py-2" onRetry={onRetry} />
+        ) : (
+          <Combobox.Empty>{isPending ? "Searching…" : emptyMessage}</Combobox.Empty>
+        )}
         <Combobox.List>
           {(option: ComboboxOption) => (
             // Kumo lays the row out as `grid-cols-[1fr_16px]` — label, then room

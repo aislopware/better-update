@@ -53,10 +53,6 @@ const installFakeWorker = (
   return { received, terminated: () => terminatedFlag.value };
 };
 
-afterEach(() => {
-  vi.unstubAllGlobals();
-});
-
 describe("running the account-key ceremony off the main thread", () => {
   it("returns the worker's result and terminates it", async () => {
     const material = await generateAccountKey();

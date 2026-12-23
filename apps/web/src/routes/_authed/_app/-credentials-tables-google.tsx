@@ -62,8 +62,8 @@ export const GoogleServiceAccountKeysTable = ({
           </TableCell>
           <TableCell>
             <BoundProjectsCell
-              orgId={orgId}
               boundProjectIds={key.boundProjectIds}
+              boundProjects={key.boundProjects}
               boundToAllProjects={key.boundToAllProjects}
             />
           </TableCell>

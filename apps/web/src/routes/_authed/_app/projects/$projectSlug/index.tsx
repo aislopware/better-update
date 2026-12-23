@@ -1,5 +1,4 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { zodValidator } from "@tanstack/zod-adapter";
 import { Suspense } from "react";
 
 import { PageHeader, SectionHeader } from "../../../../../components/page-header";
@@ -52,6 +51,6 @@ const ProjectOverview = () => {
 };
 
 export const Route = createFileRoute("/_authed/_app/projects/$projectSlug/")({
-  validateSearch: zodValidator(analyticsSearchSchema),
+  validateSearch: analyticsSearchSchema,
   component: ProjectOverview,
 });

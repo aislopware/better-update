@@ -9,6 +9,12 @@ export const queryParam = () => z.string().catch("").default("");
 
 export const optionalStringParam = () => z.string().optional().catch(undefined);
 
+/**
+ * An instant as `toISOString()` writes it. Anything else means "no filter": the
+ * server refuses what is no date, and a date picker cannot draw it.
+ */
+export const optionalDateTimeParam = () => z.iso.datetime().optional().catch(undefined);
+
 export const enumParam = <T extends string>(values: readonly [T, ...T[]], defaultValue: T) =>
   z.enum(values).catch(defaultValue).default(defaultValue);
 

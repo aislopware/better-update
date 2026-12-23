@@ -12,39 +12,24 @@ import { Field } from "@better-update/ui/components/field";
 import { FieldGroup } from "@better-update/ui/components/field-layout";
 import { Input } from "@better-update/ui/components/input";
 import { useForm } from "@tanstack/react-form";
-import { useQueryClient } from "@tanstack/react-query";
-import { useRouter } from "@tanstack/react-router";
-import { useRef, useState } from "react";
+import { useRef } from "react";
 
 import { SlugInput } from "../../components/slug-input";
-import { generateSlug, getFieldError, nameSchema, slugSchema } from "../../lib/form-utils";
+import { getFieldError, nameSchema, setDerivedSlug, slugSchema } from "../../lib/form-utils";
 import { useCreateAndActivateOrgMutation } from "../../lib/org-mutations";
 import { SITE } from "../../lib/site-config";
 import { safeSubmit } from "../../lib/use-api-mutation";
-import { orgsQueryOptions, sessionQueryOptions } from "../../queries/auth";
+import { useFormDialog } from "../../lib/use-form-dialog";
 
 const CreateOrgForm = ({ onSuccess }: { onSuccess: () => void }) => {
-  const router = useRouter();
-  const queryClient = useQueryClient();
   const slugEdited = useRef(false);
 
-  const createOrg = useCreateAndActivateOrgMutation({
-    onSuccess: async () => {
-      // Prime session + orgs before navigating so the redirect chain reads warm
-      // cache instead of suspending mid-transition (router `undefined` throw).
-      await Promise.all([
-        queryClient.refetchQueries({ queryKey: sessionQueryOptions.queryKey, type: "all" }),
-        queryClient.refetchQueries({ queryKey: orgsQueryOptions.queryKey, type: "all" }),
-      ]);
-      onSuccess();
-      await router.navigate({ to: "/" });
-    },
-  });
+  const createOrg = useCreateAndActivateOrgMutation({ onSuccess });
 
   const form = useForm({
     defaultValues: { name: "", slug: "" },
     onSubmit: async ({ value }) => {
-      await safeSubmit(createOrg.mutateAsync(value));
+      await safeSubmit(createOrg.mutateAsync({ ...value, name: value.name.trim() }));
     },
   });
 
@@ -79,10 +64,7 @@ const CreateOrgForm = ({ onSuccess }: { onSuccess: () => void }) => {
                 onChange={(event) => {
                   field.handleChange(event.target.value);
                   if (!slugEdited.current) {
-                    form.setFieldValue("slug", generateSlug(event.target.value), {
-                      dontUpdateMeta: true,
-                      dontValidate: true,
-                    });
+                    setDerivedSlug(form, event.target.value);
                   }
                 }}
                 onBlur={field.handleBlur}
@@ -153,31 +135,16 @@ export const CreateOrgDialog = ({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) => {
-  const [resetKey, setResetKey] = useState(0);
+  const { formKey, closeAfterSubmit, handleOpenChangeComplete } = useFormDialog(onOpenChange);
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={onOpenChange}
-      onOpenChangeComplete={(next) => {
-        if (!next) {
-          setResetKey((prev) => prev + 1);
-        }
-      }}
-    >
+    <Dialog open={open} onOpenChange={onOpenChange} onOpenChangeComplete={handleOpenChangeComplete}>
       <DialogContent size="lg">
         <DialogHeader>
           <DialogTitle>Create organization</DialogTitle>
-          <DialogDescription>
-            Where a team shares its projects, credentials, and API keys.
-          </DialogDescription>
+          <DialogDescription>Where a team shares its projects and credentials.</DialogDescription>
         </DialogHeader>
-        <CreateOrgForm
-          key={resetKey}
-          onSuccess={() => {
-            onOpenChange(false);
-          }}
-        />
+        <CreateOrgForm key={formKey} onSuccess={closeAfterSubmit} />
       </DialogContent>
     </Dialog>
   );

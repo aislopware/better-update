@@ -18,7 +18,7 @@ import { PlusIcon } from "@phosphor-icons/react";
 import { useForm } from "@tanstack/react-form";
 import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { z } from "zod/v4";
+import { z } from "zod";
 
 import type { DeviceClassValue } from "@better-update/api-client/react";
 
@@ -28,6 +28,7 @@ import {
   onPicked,
 } from "../../../../lib/form-utils";
 import { safeSubmit, useApiMutation } from "../../../../lib/use-api-mutation";
+import { useFormDialog } from "../../../../lib/use-form-dialog";
 import { APPLE_TEAM_NONE, AppleTeamField } from "./-apple-team-field";
 
 const IDENTIFIER_PATTERN =
@@ -35,10 +36,8 @@ const IDENTIFIER_PATTERN =
 
 const identifierSchema = z
   .string()
-  .check(
-    z.minLength(1, "UDID is required"),
-    z.regex(IDENTIFIER_PATTERN, "Not a valid Apple UDID (40 hex, 8-16 hex, or UUID format)"),
-  );
+  .min(1, "UDID is required")
+  .regex(IDENTIFIER_PATTERN, "Not a valid Apple UDID (40 hex, 8-16 hex, or UUID format)");
 
 const MAC_UUID = /^[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}$/u;
 
@@ -132,8 +131,10 @@ const RegisterDeviceForm = ({ orgId, onSuccess }: { orgId: string; onSuccess: ()
                 onChange={(event) => {
                   const next = event.target.value;
                   field.handleChange(next);
+                  // iPhones and iPads share their UDID formats, so the guess
+                  // never replaces a class the user picked.
                   const inferred = inferClass(next);
-                  if (inferred !== null) {
+                  if (inferred !== null && form.getFieldMeta("deviceClass")?.isDirty !== true) {
                     form.setFieldValue("deviceClass", inferred, {
                       dontUpdateMeta: true,
                       dontValidate: true,
@@ -240,18 +241,10 @@ const RegisterDeviceForm = ({ orgId, onSuccess }: { orgId: string; onSuccess: ()
 
 export const RegisterDeviceDialog = ({ orgId }: { orgId: string }) => {
   const [open, setOpen] = useState(false);
-  const [resetKey, setResetKey] = useState(0);
+  const { formKey, closeAfterSubmit, handleOpenChangeComplete } = useFormDialog(setOpen);
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={setOpen}
-      onOpenChangeComplete={(next) => {
-        if (!next) {
-          setResetKey((prev) => prev + 1);
-        }
-      }}
-    >
+    <Dialog open={open} onOpenChange={setOpen} onOpenChangeComplete={handleOpenChangeComplete}>
       <DialogTrigger render={<Button variant="primary" icon={<PlusIcon weight="bold" />} />}>
         Add device
       </DialogTrigger>
@@ -263,13 +256,7 @@ export const RegisterDeviceDialog = ({ orgId }: { orgId: string }) => {
             Window &gt; Devices and Simulators.
           </DialogDescription>
         </DialogHeader>
-        <RegisterDeviceForm
-          key={resetKey}
-          orgId={orgId}
-          onSuccess={() => {
-            setOpen(false);
-          }}
-        />
+        <RegisterDeviceForm key={formKey} orgId={orgId} onSuccess={closeAfterSubmit} />
       </DialogContent>
     </Dialog>
   );

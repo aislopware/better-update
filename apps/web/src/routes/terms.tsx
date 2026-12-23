@@ -54,7 +54,7 @@ const SECTIONS: readonly LegalSectionData[] = [
     blocks: [
       {
         kind: "p",
-        text: "You sign in through a third-party identity provider (currently GitHub). You are responsible for the security of your account and for all activity that occurs under it.",
+        text: "You sign in through a third-party identity provider (currently GitHub or Google). You are responsible for the security of your account and for all activity that occurs under it.",
       },
       {
         kind: "p",
@@ -127,7 +127,7 @@ const SECTIONS: readonly LegalSectionData[] = [
     blocks: [
       {
         kind: "p",
-        text: "The Service integrates with third parties, including GitHub for authentication, Apple and Google for app distribution, and Cloudflare for hosting and content delivery. Your use of those services is governed by their own terms, and we are not responsible for them.",
+        text: "The Service integrates with third parties, including GitHub and Google for authentication, Apple and Google for app distribution, and Cloudflare for hosting and content delivery. Your use of those services is governed by their own terms, and we are not responsible for them.",
       },
     ],
   },
@@ -220,7 +220,7 @@ const SECTIONS: readonly LegalSectionData[] = [
 const TermsPage = () => (
   <LegalLayout
     title="Terms of Service"
-    lastUpdated="27 July 2026"
+    lastUpdated="22 December 2026"
     intro="These terms govern your access to and use of Better Update — a free, MIT-licensed service with no paid plans. Please read them carefully."
     sections={SECTIONS}
   />

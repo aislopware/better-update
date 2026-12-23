@@ -68,8 +68,8 @@ export const AndroidUploadKeystoresTable = ({
             </TableCell>
             <TableCell>
               <BoundProjectsCell
-                orgId={orgId}
                 boundProjectIds={keystore.boundProjectIds}
+                boundProjects={keystore.boundProjects}
                 boundToAllProjects={keystore.boundToAllProjects}
               />
             </TableCell>

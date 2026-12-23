@@ -46,6 +46,7 @@ const adminMember = makeMember({
 
 describe(MembersTableView, () => {
   const onRemove = vi.fn<(memberId: string) => void>();
+  const onLeave = vi.fn<(memberId: string) => void>();
   const onCancelInvitation = vi.fn<(invitationId: string) => Promise<void>>(async () => {});
   const onRoleChange = vi.fn<(memberId: string, role: "admin" | "member") => void>();
 
@@ -100,11 +101,11 @@ describe(MembersTableView, () => {
       />,
     );
 
-    const actionButtons = screen.getAllByRole("button", { name: "Member actions" });
+    const actionButtons = screen.getAllByRole("button", { name: /^Actions for / });
     expect(actionButtons).toHaveLength(2);
   });
 
-  it("never renders actions for the owner row", () => {
+  it("never renders actions for a sole owner's row", () => {
     renderWithQuery(
       <MembersTableView
         members={[ownerMember]}
@@ -114,17 +115,54 @@ describe(MembersTableView, () => {
         onRemove={onRemove}
         onCancelInvitation={onCancelInvitation}
         onRoleChange={onRoleChange}
+        onLeave={onLeave}
         currentUserId="user-owner"
         canRemoveMembers
+        canRemoveAdmins
+        canManageProjects
       />,
     );
 
     // Sortable column headers render dropdown buttons, so scope the assertion
-    // to row action menus ("Member actions" / "Invitation actions").
+    // to row action menus ("Actions for <name>").
     expect(screen.queryByRole("button", { name: /actions/i })).not.toBeInTheDocument();
   });
 
-  it("an actor with no member-management capability sees NO action dropdowns", () => {
+  it("one of two owners can only leave, and has no actions on the other", async () => {
+    const user = userEvent.setup();
+    const otherOwner = makeMember({
+      id: "member-owner-2",
+      userId: "user-owner-2",
+      role: "owner",
+      user: { id: "user-owner-2", name: "Erin Owner", email: "erin@example.com" },
+    });
+    renderWithQuery(
+      <MembersTableView
+        members={[ownerMember, otherOwner]}
+        invitations={[]}
+        sorting={noopSorting}
+        onSortingChange={noopOnSortingChange}
+        onRemove={onRemove}
+        onCancelInvitation={onCancelInvitation}
+        onRoleChange={onRoleChange}
+        onLeave={onLeave}
+        currentUserId="user-owner"
+        canRemoveMembers
+        canRemoveAdmins
+        canManageProjects
+        canOwnerLeave
+      />,
+    );
+
+    // `getByRole` also proves the other owner's row has no menu.
+    await user.click(screen.getByRole("button", { name: /^Actions for / }));
+    await expect(screen.findAllByRole("menuitem")).resolves.toHaveLength(1);
+    await user.click(screen.getByRole("menuitem", { name: "Leave organization" }));
+    expect(onLeave).toHaveBeenCalledWith("member-owner");
+  });
+
+  it("an actor with no member-management capability can only leave", async () => {
+    const user = userEvent.setup();
     renderWithQuery(
       <MembersTableView
         members={allMembers}
@@ -134,15 +172,21 @@ describe(MembersTableView, () => {
         onRemove={onRemove}
         onCancelInvitation={onCancelInvitation}
         onRoleChange={onRoleChange}
+        onLeave={onLeave}
         currentUserId="user-regular"
         canRemoveMembers={false}
       />,
     );
 
-    expect(screen.queryByRole("button", { name: /actions/i })).not.toBeInTheDocument();
+    const [ownActions, ...others] = screen.getAllByRole("button", { name: /^Actions for / });
+    expect(others).toHaveLength(0);
+    await user.click(ownActions!);
+    await expect(screen.findAllByRole("menuitem")).resolves.toHaveLength(1);
+    await user.click(screen.getByRole("menuitem", { name: "Leave organization" }));
+    expect(onLeave).toHaveBeenCalledWith("member-regular");
   });
 
-  it("a capable non-owner never sees actions on their own row (no self-remove)", () => {
+  it("a capable non-owner is never offered to remove themselves", () => {
     renderWithQuery(
       <MembersTableView
         members={allMembers}
@@ -157,10 +201,8 @@ describe(MembersTableView, () => {
       />,
     );
 
-    // The capable actor can act on the OTHER non-owner member only: never the
-    // owner row (owner is undeniable root) and never their own row (no
-    // self-remove) — so exactly one action menu renders.
-    const actionButtons = screen.getAllByRole("button", { name: "Member actions" });
+    // Without a way to leave, only the OTHER non-owner member has a menu.
+    const actionButtons = screen.getAllByRole("button", { name: /^Actions for / });
     expect(actionButtons).toHaveLength(1);
   });
 
@@ -181,11 +223,57 @@ describe(MembersTableView, () => {
     );
 
     // The only menu is the OTHER non-owner member (Carol) — Remove is available there.
-    const actionButtons = screen.getAllByRole("button", { name: "Member actions" });
+    const actionButtons = screen.getAllByRole("button", { name: /^Actions for / });
     await user.click(actionButtons[0]!);
     await user.click(await screen.findByRole("menuitem", { name: /remove member/i }));
 
     expect(onRemove).toHaveBeenCalledWith("member-regular");
+  });
+
+  it.each([
+    { canRemoveAdmins: false, menus: ["Actions for Carol Member"] },
+    { canRemoveAdmins: true, menus: ["Actions for Dave Admin", "Actions for Carol Member"] },
+  ])("offers to remove an admin: $canRemoveAdmins", ({ canRemoveAdmins, menus }) => {
+    renderWithQuery(
+      <MembersTableView
+        members={[adminMember, regularMember]}
+        invitations={[]}
+        sorting={noopSorting}
+        onSortingChange={noopOnSortingChange}
+        onRemove={onRemove}
+        onCancelInvitation={onCancelInvitation}
+        onRoleChange={onRoleChange}
+        currentUserId="user-capable"
+        canRemoveMembers
+        canRemoveAdmins={canRemoveAdmins}
+      />,
+    );
+
+    expect(
+      screen
+        .getAllByRole("button", { name: /^Actions for / })
+        .map((button) => button.getAttribute("aria-label")),
+    ).toStrictEqual(menus);
+  });
+
+  it("shows an invitation past its deadline as expired, not as pending", () => {
+    renderWithQuery(
+      <MembersTableView
+        members={[]}
+        invitations={[makeInvitation({ expiresAt: new Date("2020-01-01") })]}
+        sorting={noopSorting}
+        onSortingChange={noopOnSortingChange}
+        onRemove={onRemove}
+        onCancelInvitation={onCancelInvitation}
+        onRoleChange={onRoleChange}
+        currentUserId="user-owner"
+        canRemoveMembers
+      />,
+    );
+
+    // Once as the status, once in place of the deadline.
+    expect(screen.getAllByText("Expired")).toHaveLength(2);
+    expect(screen.queryByText("Pending")).not.toBeInTheDocument();
   });
 
   it("renders invitation rows with email, status, and expiry", () => {
@@ -357,13 +445,14 @@ describe(MembersTableView, () => {
         onRoleChange={onRoleChange}
         currentUserId="user-owner"
         canRemoveMembers
+        canRemoveAdmins
         canManageProjects
       />,
     );
 
-    // Owner rows have no menu at all, so only the member and the admin do; of
+    // A sole owner's row has no menu, so only the member and the admin do; of
     // those, the admin is an implicit maintainer with no memberships to edit.
-    const [memberMenu, adminMenu] = screen.getAllByRole("button", { name: /member actions/i });
+    const [memberMenu, adminMenu] = screen.getAllByRole("button", { name: /^Actions for / });
     await user.click(memberMenu!);
     await expect(
       screen.findByRole("menuitem", { name: /manage projects/i }),
@@ -395,7 +484,7 @@ describe(MembersTableView, () => {
       />,
     );
 
-    await user.click(screen.getByRole("button", { name: /invitation actions/i }));
+    await user.click(screen.getByRole("button", { name: "Actions for invited@example.com" }));
     await user.click(await screen.findByRole("menuitem", { name: /cancel invitation/i }));
 
     expect(onCancelInvitation).toHaveBeenCalledWith("inv-42");

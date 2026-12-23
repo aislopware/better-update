@@ -34,7 +34,7 @@ import {
 
 const GoogleServiceAccountSection = ({ orgId }: { orgId: string }) => {
   const { data } = useSuspenseQuery(googleServiceAccountKeysQueryOptions(orgId));
-  const { data: me } = useSuspenseQuery(meQueryOptions());
+  const { data: me } = useSuspenseQuery(meQueryOptions(orgId));
 
   return (
     <CredentialPanel
@@ -61,7 +61,7 @@ const GoogleServiceAccountSection = ({ orgId }: { orgId: string }) => {
 // not yet bound to anything appears nowhere else on the web.
 const AndroidUploadKeystoresSection = ({ orgId }: { orgId: string }) => {
   const { data } = useSuspenseQuery(androidUploadKeystoresQueryOptions(orgId));
-  const { data: me } = useSuspenseQuery(meQueryOptions());
+  const { data: me } = useSuspenseQuery(meQueryOptions(orgId));
 
   return (
     <CredentialPanel
@@ -137,7 +137,7 @@ const Credentials = () => {
 
 export const Route = createFileRoute("/_authed/_app/credentials")({
   beforeLoad: async ({ context }) => {
-    await assertCapability(context.queryClient, "canViewCredentials");
+    await assertCapability(context.queryClient, context.activeOrg.id, "canViewCredentials");
   },
   component: Credentials,
 });

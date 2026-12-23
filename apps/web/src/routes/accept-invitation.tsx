@@ -1,18 +1,20 @@
 import { useMountEffect } from "@better-update/react-hooks";
 import { LinkButton } from "@better-update/ui/components/button";
 import { Loader } from "@better-update/ui/components/loader";
+import { toast } from "@better-update/ui/components/toast";
 import { CheckCircleIcon, EnvelopeSimpleIcon } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
-import { createFileRoute, redirect } from "@tanstack/react-router";
-import { zodValidator } from "@tanstack/zod-adapter";
+import { createFileRoute, redirect, useRouter } from "@tanstack/react-router";
 import { z } from "zod";
 
 import { CenteredCardBody, CenteredCardPage } from "../components/centered-card-page";
 import { GlobalLoading } from "../components/global-loading";
 import { StatusMedallion } from "../components/status-medallion";
-import { authClient, rejectOnAuthClientError } from "../lib/auth-client";
+import { openActiveOrganization } from "../lib/active-organization";
+import { AuthClientError } from "../lib/auth-client";
+import { acceptInvitationAndActivateOrg } from "../lib/org-mutations";
 import { useApiMutation } from "../lib/use-api-mutation";
-import { orgsQueryOptions, sessionQueryOptions } from "../queries/auth";
+import { sessionQueryOptions } from "../queries/auth";
 
 const acceptSearchSchema = z.object({
   id: z.string().min(1),
@@ -20,18 +22,16 @@ const acceptSearchSchema = z.object({
 
 const AcceptInvitationPage = () => {
   const { id } = Route.useSearch();
-  const navigate = Route.useNavigate();
+  const router = useRouter();
   const queryClient = useQueryClient();
 
   const accept = useApiMutation({
-    mutationFn: async () =>
-      rejectOnAuthClientError(
-        authClient.organization.acceptInvitation({ invitationId: id }),
-        "Failed to accept invitation",
-      ),
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: orgsQueryOptions.queryKey });
-      await navigate({ to: "/" });
+    mutationFn: async () => acceptInvitationAndActivateOrg(queryClient, id),
+    onSuccess: async ({ wasMember }) => {
+      await openActiveOrganization(queryClient, router, "/");
+      if (wasMember) {
+        toast.success("You are already a member of this organization");
+      }
     },
   });
 
@@ -57,13 +57,17 @@ interface BodyProps {
   readonly error: unknown;
 }
 
+// Better Auth gives one answer for every link that is no longer open.
+const failureMessage = (error: unknown): string => {
+  if (error instanceof AuthClientError && error.code === "INVITATION_NOT_FOUND") {
+    return "This invitation was replaced, canceled, already used, or has expired. Open the newest invitation email, or ask for a new one.";
+  }
+  return error instanceof Error ? error.message : "Failed to accept invitation";
+};
+
 const Body = ({ isError, isSuccess, isPending, error }: BodyProps) => {
   if (isError) {
-    return (
-      <FailedState
-        message={error instanceof Error ? error.message : "Failed to accept invitation"}
-      />
-    );
+    return <FailedState message={failureMessage(error)} />;
   }
   if (isSuccess) {
     return <SuccessState />;
@@ -113,12 +117,15 @@ const FailedState = ({ message }: { readonly message: string }) => (
 );
 
 export const Route = createFileRoute("/accept-invitation")({
-  validateSearch: zodValidator(acceptSearchSchema),
+  validateSearch: acceptSearchSchema,
   ssr: false,
   beforeLoad: async ({ context, location }) => {
-    const session = await context.queryClient
-      .query({ ...sessionQueryOptions, staleTime: "static" })
-      .catch(() => null);
+    // A failed request rejects and reaches the error screen: only a session that
+    // is really absent leads to the login page.
+    const session = await context.queryClient.query({
+      ...sessionQueryOptions,
+      staleTime: "static",
+    });
     if (!session?.user) {
       // eslint-disable-next-line functional/no-throw-statements, functional/no-promise-reject, typescript/only-throw-error -- TanStack Router idiom: throw redirect preserves typed search-param inference
       throw redirect({

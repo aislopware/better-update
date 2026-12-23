@@ -1,4 +1,4 @@
-import { branchesQueryKey, renameBranch } from "@better-update/api-client/react";
+import { renameBranch } from "@better-update/api-client/react";
 import { Button } from "@better-update/ui/components/button";
 import {
   Dialog,
@@ -17,7 +17,9 @@ import { useState } from "react";
 import type { BranchItem } from "@better-update/api-client/react";
 
 import { safeSubmit, useApiMutation } from "../../../../../lib/use-api-mutation";
+import { useFormDialog } from "../../../../../lib/use-form-dialog";
 import { BranchNameForm } from "./-branch-name-form";
+import { invalidateBranches } from "./-update-helpers";
 
 /**
  * Pass `open`/`onOpenChange` when the dialog is opened from a menu: picking the
@@ -40,29 +42,18 @@ export const RenameBranchDialog = ({
   const [ownOpen, setOwnOpen] = useState(false);
   const isOpen = open ?? ownOpen;
   const setIsOpen = onOpenChange ?? setOwnOpen;
-  const [resetKey, setResetKey] = useState(0);
+  const { formKey, closeAfterSubmit, handleOpenChangeComplete } = useFormDialog(setIsOpen);
   const queryClient = useQueryClient();
   const renameBranchMutation = useApiMutation({
     mutationFn: async (name: string) => renameBranch(branch.id, { name }),
     onSuccess: async () => {
       toast.success("Branch renamed");
-      await queryClient.invalidateQueries({
-        queryKey: branchesQueryKey(orgId, projectId),
-      });
-      setIsOpen(false);
+      await invalidateBranches(queryClient, orgId, projectId);
     },
   });
 
   return (
-    <Dialog
-      open={isOpen}
-      onOpenChange={setIsOpen}
-      onOpenChangeComplete={(next) => {
-        if (!next) {
-          setResetKey((prev) => prev + 1);
-        }
-      }}
-    >
+    <Dialog open={isOpen} onOpenChange={setIsOpen} onOpenChangeComplete={handleOpenChangeComplete}>
       {open === undefined ? (
         <Tooltip
           content="Rename branch"
@@ -81,10 +72,12 @@ export const RenameBranchDialog = ({
           <DialogDescription>Change the name of this branch.</DialogDescription>
         </DialogHeader>
         <BranchNameForm
-          key={resetKey}
+          key={formKey}
           defaultName={branch.name}
           submitLabel="Rename"
-          onSubmit={async (name) => safeSubmit(renameBranchMutation.mutateAsync(name))}
+          onSubmit={async (name) =>
+            safeSubmit(renameBranchMutation.mutateAsync(name, { onSuccess: closeAfterSubmit }))
+          }
         />
       </DialogContent>
     </Dialog>

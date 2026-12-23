@@ -21,6 +21,14 @@ const PasskeysList = () => {
   const { data: passkeys } = useSuspenseQuery(passkeysQueryOptions);
   const [active, setActive] = useState<ActiveDialog>(null);
 
+  // A request answered late closes the dialog it came from, never one opened
+  // since then.
+  const closeActive = (next: boolean) => {
+    if (!next) {
+      setActive((prev) => (prev === active ? null : prev));
+    }
+  };
+
   // invalidate (not reset) so the list refetches in the background without
   // re-suspending the card to its skeleton on every add/rename/remove.
   const invalidate = async () => {
@@ -88,11 +96,7 @@ const PasskeysList = () => {
           passkey={active.passkey}
           invalidate={invalidate}
           open
-          onOpenChange={(next) => {
-            if (!next) {
-              setActive(null);
-            }
-          }}
+          onOpenChange={closeActive}
         />
       ) : null}
       {active?.mode === "delete" ? (
@@ -100,11 +104,7 @@ const PasskeysList = () => {
           passkey={active.passkey}
           invalidate={invalidate}
           open
-          onOpenChange={(next) => {
-            if (!next) {
-              setActive(null);
-            }
-          }}
+          onOpenChange={closeActive}
         />
       ) : null}
     </>

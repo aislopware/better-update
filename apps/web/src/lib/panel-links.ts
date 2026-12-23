@@ -15,7 +15,7 @@
  * first and last row of a panel.
  */
 export const ROW_LINK =
-  "hover:bg-kumo-tint focus-visible:ring-kumo-focus no-underline outline-none focus-visible:ring-2 focus-visible:ring-inset";
+  "hover:bg-kumo-tint focus-visible:ring-kumo-focus no-underline outline-hidden focus-visible:ring-2 focus-visible:ring-inset";
 
 /** `ROW_LINK` for a list that rules its own rows rather than dividing them. */
 export const ROW_LINK_DIVIDED = `${ROW_LINK} border-kumo-line border-b last:border-0`;
@@ -33,4 +33,4 @@ export const ROW_LINK_DIVIDED = `${ROW_LINK} border-kumo-line border-b last:bord
  * ring at all.
  */
 export const VIEW_ALL_LINK =
-  "text-kumo-subtle hover:text-kumo-default focus-visible:ring-kumo-focus rounded-sm text-sm no-underline outline-none focus-visible:ring-2";
+  "text-kumo-subtle hover:text-kumo-default focus-visible:ring-kumo-focus rounded-sm text-sm no-underline outline-hidden focus-visible:ring-2";

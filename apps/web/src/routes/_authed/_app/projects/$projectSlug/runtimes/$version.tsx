@@ -1,6 +1,6 @@
 import { buildsQueryOptions, updatesQueryOptions } from "@better-update/api-client/react";
 import { CloudArrowUpIcon, PackageIcon, StackIcon } from "@phosphor-icons/react";
-import { useSuspenseQuery } from "@tanstack/react-query";
+import { useSuspenseQueries } from "@tanstack/react-query";
 import { Link, createFileRoute } from "@tanstack/react-router";
 import { Suspense } from "react";
 
@@ -71,18 +71,13 @@ const RuntimeDetailContent = () => {
   const orgId = activeOrg.id;
   const { id: projectId, slug: projectSlug } = project;
 
-  const { data: buildsData } = useSuspenseQuery(
-    buildsQueryOptions(orgId, projectId, {
-      runtimeVersion: version,
-      limit: RUNTIME_PREVIEW_LIMIT,
-    }),
-  );
-  const { data: updatesData } = useSuspenseQuery(
-    updatesQueryOptions(orgId, projectId, {
-      runtimeVersion: version,
-      limit: RUNTIME_PREVIEW_LIMIT,
-    }),
-  );
+  const filters = { runtimeVersion: version, limit: RUNTIME_PREVIEW_LIMIT };
+  const [{ data: buildsData }, { data: updatesData }] = useSuspenseQueries({
+    queries: [
+      buildsQueryOptions(orgId, projectId, filters),
+      updatesQueryOptions(orgId, projectId, filters),
+    ],
+  });
 
   const buildsCount = buildsData.total;
   const updatesCount = updatesData.total;
@@ -99,6 +94,7 @@ const RuntimeDetailContent = () => {
   const buildsTableData = [...buildsData.items];
   const buildsTable = useDataTable({
     data: buildsTableData,
+    getRowId: (build) => build.id,
     columns: [...buildColumns],
     enableMultiSort: false,
     // Match the Builds page defaults — secondary numeric columns stay hidden
@@ -113,6 +109,7 @@ const RuntimeDetailContent = () => {
   const updatesTableData = [...updatesData.items];
   const updatesTable = useDataTable({
     data: updatesTableData,
+    getRowId: (update) => update.id,
     columns: [...updateColumns],
     enableMultiSort: false,
     initialState: { columnVisibility: { runtimeVersion: false, size: false } },

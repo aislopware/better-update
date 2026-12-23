@@ -1,14 +1,16 @@
+import { Banner } from "@better-update/ui/components/banner";
 import { Button } from "@better-update/ui/components/button";
 import { Link } from "@better-update/ui/components/link";
-import { ArrowRightIcon, CheckIcon } from "@phosphor-icons/react";
+import { ArrowRightIcon, CheckIcon, WarningIcon } from "@phosphor-icons/react";
 import { createFileRoute, redirect } from "@tanstack/react-router";
-import { zodValidator } from "@tanstack/zod-adapter";
 import { z } from "zod";
 
 import { BrandWordmark } from "../../components/brand-mark";
 import { HeroMotion } from "../../components/hero-motion";
 import { authClient, rejectOnAuthClientError } from "../../lib/auth-client";
+import { SITE } from "../../lib/site-config";
 import { useApiMutation } from "../../lib/use-api-mutation";
+import { loginErrorCallbackUrl, loginErrorMessage } from "./-login-error";
 
 const isSafeRedirect = (value: string): boolean =>
   value.startsWith("/") && !value.startsWith("//") && !value.startsWith("/\\");
@@ -16,6 +18,11 @@ const isSafeRedirect = (value: string): boolean =>
 const loginSearchSchema = z.object({
   // eslint-disable-next-line unicorn/prefer-top-level-await -- zod's .catch() is a sync validator fallback, not a Promise handler
   redirectTo: z.string().refine(isSafeRedirect).catch("/").default("/"),
+  // Set by a failed provider sign-in.
+  // eslint-disable-next-line unicorn/prefer-top-level-await -- zod's .catch() is a sync validator fallback, not a Promise handler
+  error: z.string().optional().catch(undefined),
+  // eslint-disable-next-line unicorn/prefer-top-level-await -- zod's .catch() is a sync validator fallback, not a Promise handler
+  error_description: z.string().optional().catch(undefined),
 });
 
 type LoginSearch = z.infer<typeof loginSearchSchema>;
@@ -93,10 +100,6 @@ const HeroMeta = () => (
       ·
     </span>
     <span className="text-kumo-subtle">330+ edge cities</span>
-    <span className="text-kumo-line" aria-hidden="true">
-      ·
-    </span>
-    <span className="text-kumo-subtle">99.99% SLA</span>
   </div>
 );
 
@@ -111,19 +114,39 @@ const LiveIndicator = () => (
 );
 
 interface AuthPanelProps {
+  readonly errorCode: string | undefined;
   readonly onGithub: () => void | Promise<void>;
   readonly onGoogle: () => void | Promise<void>;
   readonly isGithubPending: boolean;
   readonly isGooglePending: boolean;
 }
 
-const AuthPanel = ({ onGithub, onGoogle, isGithubPending, isGooglePending }: AuthPanelProps) => (
+const AuthPanel = ({
+  errorCode,
+  onGithub,
+  onGoogle,
+  isGithubPending,
+  isGooglePending,
+}: AuthPanelProps) => (
   <section className="relative flex items-center justify-center px-6 py-12 sm:px-10 lg:px-12">
     <div className="flex w-full max-w-sm flex-col gap-8">
       <AuthHeader />
+      {errorCode === undefined ? null : (
+        <Banner
+          variant="error"
+          role="alert"
+          icon={<WarningIcon weight="fill" />}
+          title="Sign-in failed"
+          description={loginErrorMessage(errorCode)}
+        />
+      )}
       <div className="flex flex-col gap-3">
-        <GithubButton onClick={onGithub} isPending={isGithubPending} />
-        <GoogleButton onClick={onGoogle} isPending={isGooglePending} />
+        {SITE.socialLogin.github ? (
+          <GithubButton onClick={onGithub} isPending={isGithubPending} />
+        ) : null}
+        {SITE.socialLogin.google ? (
+          <GoogleButton onClick={onGoogle} isPending={isGooglePending} />
+        ) : null}
       </div>
       <SecureDivider />
       <TrustPoints />
@@ -247,6 +270,7 @@ const LoginPage = () => {
         authClient.signIn.social({
           provider: "github",
           callbackURL: `${globalThis.location.origin}${redirectTo}`,
+          errorCallbackURL: loginErrorCallbackUrl(globalThis.location.origin, redirectTo),
         }),
         "Failed to start sign-in",
       ),
@@ -258,6 +282,7 @@ const LoginPage = () => {
         authClient.signIn.social({
           provider: "google",
           callbackURL: `${globalThis.location.origin}${redirectTo}`,
+          errorCallbackURL: loginErrorCallbackUrl(globalThis.location.origin, redirectTo),
         }),
         "Failed to start sign-in",
       ),
@@ -268,6 +293,7 @@ const LoginPage = () => {
       <div className="relative grid min-h-dvh lg:grid-cols-[1.15fr_1fr]">
         <LeftHero />
         <AuthPanel
+          errorCode={search.error}
           onGithub={() => {
             githubSignInMutation.mutate();
           }}
@@ -283,7 +309,7 @@ const LoginPage = () => {
 };
 
 export const Route = createFileRoute("/auth/login")({
-  validateSearch: zodValidator(loginSearchSchema),
+  validateSearch: loginSearchSchema,
   beforeLoad: ({ context, search }) => {
     if (context.session?.user) {
       // eslint-disable-next-line functional/no-throw-statements, typescript/only-throw-error -- TanStack Router idiom: throw redirect preserves typed search-param inference

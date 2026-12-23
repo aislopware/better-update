@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 
 import type { ReactNode } from "react";
 
@@ -20,14 +21,21 @@ const { apiModule, orgModule, routerModule, accountModule, unlockModule, state }
       me: { user: { id: "u-1" } },
       accountKeys: { items: [] as { id: string; userId: string }[] },
       wraps: { recipients: [] as { recipientKind: string; recipientId: string }[] },
+      failing: [] as string[],
+      failure: undefined as Error | undefined,
     },
   }),
 );
 
+const answer = async <T,>(name: string, data: T): Promise<T> =>
+  state.failing.includes(name)
+    ? Promise.reject(state.failure ?? new Error(`${name} is down`))
+    : data;
+
 vi.mock(apiModule, () => ({
   accountKeysQueryOptions: (orgId: string) => ({
     queryKey: ["org", orgId, "account-keys"],
-    queryFn: async () => state.accountKeys,
+    queryFn: async () => answer("accountKeys", state.accountKeys),
   }),
   envVaultWrapsQueryOptions: (orgId: string) => ({
     queryKey: ["org", orgId, "env-vault-wraps"],
@@ -36,7 +44,10 @@ vi.mock(apiModule, () => ({
 }));
 
 vi.mock(orgModule, () => ({
-  meQueryOptions: () => ({ queryKey: ["me"], queryFn: async () => state.me }),
+  meQueryOptions: (orgId: string) => ({
+    queryKey: ["org", orgId, "me"],
+    queryFn: async () => answer("me", state.me),
+  }),
 }));
 
 vi.mock(accountModule, () => ({
@@ -69,6 +80,42 @@ describe(VaultSetupActions, () => {
     state.me = { user: { id: "u-1" } };
     state.accountKeys = { items: [] };
     state.wraps = { recipients: [] };
+    state.failing = [];
+    state.failure = undefined;
+  });
+
+  it.each(["me", "accountKeys"])(
+    "does not offer enrollment while the %s request fails",
+    async (name) => {
+      state.accountKeys = { items: [ACCOUNT_KEY] };
+      state.wraps = { recipients: [{ recipientKind: "account", recipientId: "ak-1" }] };
+      state.failing = [name];
+      const user = userEvent.setup();
+      renderActions();
+
+      const retry = await screen.findByRole("button", { name: /Could not check vault access/ });
+      expect(screen.queryByText("enroll-account-key-cta")).not.toBeInTheDocument();
+
+      state.failing = [];
+      await user.click(retry);
+
+      await expect(screen.findByText("unlock-dialog")).resolves.toBeInTheDocument();
+    },
+  );
+
+  it("gives the server's reason, and nothing to click, when vault access is refused", async () => {
+    state.failing = ["accountKeys"];
+    state.failure = Object.assign(new Error("Vault access requires the Developer role"), {
+      _tag: "Forbidden",
+    });
+    renderActions();
+
+    await expect(
+      screen.findByText("Vault access requires the Developer role"),
+    ).resolves.toBeInTheDocument();
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+    expect(screen.queryByText("enroll-account-key-cta")).not.toBeInTheDocument();
+    expect(screen.queryByText("unlock-dialog")).not.toBeInTheDocument();
   });
 
   it("offers self-enrollment when the user has no account key", async () => {

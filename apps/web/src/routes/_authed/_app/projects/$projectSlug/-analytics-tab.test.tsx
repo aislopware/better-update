@@ -1,18 +1,24 @@
 import {
   adoptionQueryOptions,
+  channelAnalyticsQueryOptions,
   channelsQueryOptions,
   deliveryAnalyticsQueryOptions,
   desktopAnalyticsQueryOptions,
   platformAnalyticsQueryOptions,
+  updateAnalyticsQueryOptions,
+  updateQueryOptions,
   updatesQueryOptions,
 } from "@better-update/api-client/react";
 import { screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 
 import type { DesktopAnalyticsResult } from "@better-update/api";
 
 import { renderWithQuery } from "../../../../../../tests/helpers/render-with-query";
 import { ThemeContext } from "../../../../../lib/theme-context-value";
 import { AnalyticsTab } from "./-analytics-tab";
+
+import type { AnalyticsSearch } from "./-analytics-tab";
 
 // ECharts draws to a canvas jsdom does not have, and these tests are about
 // which of the two section shapes renders — not about what the charts draw.
@@ -80,13 +86,13 @@ const seed = (
 // fixed light theme stands in for the provider the app mounts.
 const THEME = { theme: "light", resolvedTheme: "light", updateTheme: () => {} } as const;
 
-const renderTab = (seedCache: [readonly unknown[], unknown][]) =>
+const renderTab = (seedCache: [readonly unknown[], unknown][], search: AnalyticsSearch = SEARCH) =>
   renderWithQuery(
     <ThemeContext value={THEME}>
       <AnalyticsTab
         orgId={ORG_ID}
         projectId={PROJECT_ID}
-        search={SEARCH}
+        search={search}
         onSearchChange={() => {}}
       />
     </ThemeContext>,
@@ -141,5 +147,118 @@ describe(AnalyticsTab, () => {
     expect(screen.getByText(/42 checks · 7 installs · 3 downloads/u)).toBeInTheDocument();
     expect(screen.queryByText("Update adoption")).not.toBeInTheDocument();
     expect(screen.queryByText("No analytics in this period")).not.toBeInTheDocument();
+    expect(screen.queryByText(/unavailable/iu)).not.toBeInTheDocument();
+  });
+
+  it("keeps the desktop card when only the OTA queries fail, and says so", async () => {
+    renderTab(
+      seed(
+        { updates: [], unavailable: true },
+        { platforms: [], unavailable: true },
+        { checks: 42, installs: 7 },
+      ),
+    );
+
+    await expect(screen.findByText("Desktop updates")).resolves.toBeInTheDocument();
+    expect(screen.getByText("OTA update analytics unavailable")).toBeInTheDocument();
+    expect(screen.queryByText("Update adoption")).not.toBeInTheDocument();
+  });
+
+  it("does not report a desktop outage as no desktop traffic", async () => {
+    renderTab(seed({ updates: [] }, { platforms: [] }, { unavailable: true }));
+
+    await expect(screen.findByText("No analytics in this period")).resolves.toBeInTheDocument();
+    expect(screen.getByText(/desktop traffic is unknown/u)).toBeInTheDocument();
+  });
+
+  describe("the channel and update pickers", () => {
+    const traffic = (totalRequests: number) => ({
+      totalRequests,
+      uniqueDevices: 1,
+      byResponseType: { manifest: totalRequests, directive: 0, no_update: 0 },
+      responseTypeDistribution: { manifest: totalRequests, directive: 0, no_update: 0 },
+      timeSeries: [],
+      unavailable: false,
+    });
+
+    // The first page holds only the newest of each, whose numbers must not show.
+    const seedPickers = (): [readonly unknown[], unknown][] => [
+      ...seed({ updates: [] }, { platforms: [{ platform: "ios", devices: 1, requests: 1 }] }),
+      [
+        channelsQueryOptions(ORG_ID, PROJECT_ID, DROPDOWN_LIMIT).queryKey,
+        { items: [{ id: "chan-new", name: "newest" }], total: 101 },
+      ],
+      [
+        updatesQueryOptions(ORG_ID, PROJECT_ID, DROPDOWN_LIMIT).queryKey,
+        { items: [{ id: "upd-new", message: "Newest update" }], total: 101 },
+      ],
+      [
+        channelAnalyticsQueryOptions(ORG_ID, PROJECT_ID, "newest", PERIOD).queryKey,
+        { channel: "newest", ...traffic(111) },
+      ],
+      [
+        channelAnalyticsQueryOptions(ORG_ID, PROJECT_ID, "feature/old", PERIOD).queryKey,
+        { channel: "feature/old", ...traffic(222) },
+      ],
+      [
+        updateAnalyticsQueryOptions(ORG_ID, PROJECT_ID, "upd-new", PERIOD).queryKey,
+        { updateId: "upd-new", ...traffic(333) },
+      ],
+      [
+        updateAnalyticsQueryOptions(ORG_ID, PROJECT_ID, "upd-old", PERIOD).queryKey,
+        { updateId: "upd-old", ...traffic(444) },
+      ],
+      [
+        updateQueryOptions(ORG_ID, PROJECT_ID, "upd-old").queryKey,
+        { id: "upd-old", message: "Old hotfix" },
+      ],
+    ];
+
+    it("charts the channel and the update the URL names", async () => {
+      renderTab(seedPickers(), { period: PERIOD, channel: "feature/old", update: "upd-old" });
+
+      await expect(screen.findByText(/^222 requests/u)).resolves.toBeInTheDocument();
+      await expect(screen.findByText(/^444 requests/u)).resolves.toBeInTheDocument();
+      expect(screen.getByRole("combobox", { name: "Channel" })).toHaveTextContent("feature/old");
+      expect(screen.getByRole("combobox", { name: "Update" })).toHaveTextContent("Old hotfix");
+    });
+
+    it("charts the first item of each picker when the URL names none", async () => {
+      renderTab(seedPickers());
+
+      await expect(screen.findByText(/^111 requests/u)).resolves.toBeInTheDocument();
+      await expect(screen.findByText(/^333 requests/u)).resolves.toBeInTheDocument();
+    });
+
+    it.each([
+      { from: "the default", update: undefined },
+      { from: "the URL", update: "upd-new" },
+    ])(
+      "keeps the name of a first-page update from $from while a search excludes it",
+      async ({ update }) => {
+        const user = userEvent.setup();
+        renderTab(
+          [
+            ...seedPickers(),
+            [
+              updatesQueryOptions(ORG_ID, PROJECT_ID, { ...DROPDOWN_LIMIT, query: "hotfix" })
+                .queryKey,
+              { items: [{ id: "upd-old", message: "Old hotfix" }], total: 1 },
+            ],
+          ],
+          { ...SEARCH, update },
+        );
+
+        const trigger = await screen.findByRole("combobox", { name: "Update" });
+        await user.click(trigger);
+        await user.type(await screen.findByPlaceholderText("Search updates…"), "hotfix");
+
+        await expect(
+          screen.findByRole("option", { name: "Old hotfix" }),
+        ).resolves.toBeInTheDocument();
+        expect(screen.queryByRole("option", { name: "Newest update" })).not.toBeInTheDocument();
+        expect(trigger).toHaveTextContent("Newest update");
+      },
+    );
   });
 });

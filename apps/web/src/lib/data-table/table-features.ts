@@ -35,9 +35,10 @@ import type { DataTableColumnMeta } from "./column-meta";
  * set written for one page works on any other.
  *
  * The three registered features are the three these lists actually use. Sorting
- * and pagination are client-side on the small lists and server-side on the
- * large ones (`manualSorting`), but both paths need the feature's state and
- * APIs. Column visibility backs `DataTableViewOptions`.
+ * is client-side on the small lists and server-side on the large ones
+ * (`manualSorting`), but both paths need the feature's state and APIs. Slicing
+ * into pages is for `useClientPagedTable` alone. Column visibility backs
+ * `DataTableViewOptions`.
  */
 export const dataTableFeatures = tableFeatures({
   columnVisibilityFeature,
@@ -70,8 +71,14 @@ export type DataTableCell<TData extends RowData> = Cell<DataTableFeatures, TData
 
 export type DataTableOptions<TData extends RowData> = Omit<
   TableOptions<DataTableFeatures, TData>,
-  "features"
->;
+  "features" | "getRowId"
+> & {
+  /**
+   * What makes a row itself. Without it v9 names rows by index, and a dialog
+   * opened from a row would act on whichever row a refetch moved to that index.
+   */
+  readonly getRowId: (row: TData) => string;
+};
 
 /**
  * `useTable` with this module's features pre-bound.
@@ -79,6 +86,10 @@ export type DataTableOptions<TData extends RowData> = Omit<
  * The core row model is implicit in v9 — there is no `getCoreRowModel()` to
  * pass — and the sorted/paginated models come from the registry above, so a
  * call site is left stating only what is particular to its list.
+ *
+ * `data` is taken to be one page already, from the server or from
+ * `useClientPagination`: left on, the table's own pagination would cut every
+ * list to its default of ten rows. `useClientPagedTable` turns it back on.
  */
 export const useDataTable = <TData extends RowData>(options: DataTableOptions<TData>) =>
-  useTable({ ...options, features: dataTableFeatures });
+  useTable({ manualPagination: true, ...options, features: dataTableFeatures });

@@ -13,7 +13,6 @@ import { Field } from "@better-update/ui/components/field";
 import { InputGroup } from "@better-update/ui/components/input-group";
 import { Separator } from "@better-update/ui/components/separator";
 import { toast } from "@better-update/ui/components/toast";
-import { Tooltip } from "@better-update/ui/components/tooltip";
 import { ArrowCounterClockwiseIcon, CheckCircleIcon, RocketIcon } from "@phosphor-icons/react";
 import { useForm } from "@tanstack/react-form";
 import { useQueryClient } from "@tanstack/react-query";
@@ -29,8 +28,11 @@ import {
 import { safeSubmit, useApiMutation } from "../../../../../lib/use-api-mutation";
 import { DROPDOWN_FETCH_LIMIT } from "../../../../../queries/constants";
 import { parseRolloutState } from "./-channel-rollout-state";
+import { ConfirmActionDialog } from "./-confirm-action-dialog";
 import { RolloutSplitDiagram } from "./-rollout-split-diagram";
 import { invalidateChannels as invalidateChannelsHelper } from "./-update-helpers";
+
+import type { RolloutState } from "./-channel-rollout-state";
 
 // Server-searched branch picker: default list = first page, typing searches all branches.
 const useBranchSearchList = (orgId: string, projectId: string) =>
@@ -54,7 +56,7 @@ const ActiveRolloutSection = ({
   rolloutState,
   invalidateChannels,
 }: RolloutSectionProps & {
-  readonly rolloutState: { targetBranchId: string; percentage: number };
+  readonly rolloutState: RolloutState;
 }) => {
   const [rolloutDraft, setRolloutDraft] = useState<string | undefined>(undefined);
   const currentPercentage = String(rolloutState.percentage);
@@ -67,26 +69,7 @@ const ActiveRolloutSection = ({
       await invalidateChannels();
     },
   });
-  const completeBranchRolloutMutation = useApiMutation({
-    mutationFn: async () => completeBranchRollout(channel.id),
-    onSuccess: async () => {
-      setRolloutDraft(undefined);
-      toast.success("Rollout completed — channel now serves the new branch");
-      await invalidateChannels();
-    },
-  });
-  const revertBranchRolloutMutation = useApiMutation({
-    mutationFn: async () => revertBranchRollout(channel.id),
-    onSuccess: async () => {
-      setRolloutDraft(undefined);
-      toast.success("Rollout reverted — channel restored to original branch");
-      await invalidateChannels();
-    },
-  });
-  const isUpdatingRollout =
-    updateBranchRolloutMutation.isPending ||
-    completeBranchRolloutMutation.isPending ||
-    revertBranchRolloutMutation.isPending;
+  const isUpdatingRollout = updateBranchRolloutMutation.isPending;
 
   const handleUpdateRollout = () => {
     const percentage = Number.parseInt(rolloutInput, 10);
@@ -99,19 +82,37 @@ const ActiveRolloutSection = ({
 
   const oldBranchName = channel.branchName ?? channel.branchId.slice(0, 8);
   const newBranchName = channel.rolloutTargetBranchName ?? rolloutState.targetBranchId.slice(0, 8);
+  const { runtimeVersion } = rolloutState;
+  const audience =
+    runtimeVersion === undefined ? "clients" : `clients on runtime ${runtimeVersion}`;
+  // Completing relinks the channel, which no longer looks at the runtime.
+  const completeScope =
+    runtimeVersion === undefined
+      ? `every client on ${channel.name}`
+      : `every client on ${channel.name}, on any runtime,`;
 
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm font-medium">Branch rollout</span>
         <Badge variant="secondary">Active</Badge>
+        {runtimeVersion === undefined ? null : (
+          <Badge variant="outline">Runtime {runtimeVersion} only</Badge>
+        )}
       </div>
       <RolloutSplitDiagram
         oldBranchName={oldBranchName}
         newBranchName={newBranchName}
         newBranchPercentage={rolloutState.percentage}
       />
-      <Field label="Rollout percentage" description={<>Share of clients served {newBranchName}.</>}>
+      <Field
+        label="Rollout percentage"
+        description={
+          <>
+            Share of {audience} served {newBranchName}.
+          </>
+        }
+      >
         <div className="flex items-center gap-2">
           <InputGroup className="w-28" disabled={isUpdatingRollout}>
             <InputGroup.Input
@@ -141,33 +142,44 @@ const ActiveRolloutSection = ({
       <Separator />
       <div className="flex flex-col gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <Button
-            variant="primary"
-            type="button"
-            disabled={isUpdatingRollout}
-            onClick={() => {
-              completeBranchRolloutMutation.mutate();
-            }}
-            loading={completeBranchRolloutMutation.isPending}
-            icon={<CheckCircleIcon weight="bold" />}
+          <ConfirmActionDialog
+            title={`Complete the rollout on ${channel.name}?`}
+            description={`${newBranchName} is served to ${rolloutState.percentage}% of ${audience} now. Completing serves it to ${completeScope} and stops serving ${oldBranchName}.`}
+            confirmLabel="Serve to everyone"
+            onConfirm={async () => completeBranchRollout(channel.id)}
+            successMessage="Rollout completed — channel now serves the new branch"
+            onSuccess={invalidateChannels}
           >
-            Complete rollout
-          </Button>
-          <Button
-            type="button"
-            variant="secondary"
-            disabled={isUpdatingRollout}
-            onClick={() => {
-              revertBranchRolloutMutation.mutate();
-            }}
-            loading={revertBranchRolloutMutation.isPending}
-            icon={<ArrowCounterClockwiseIcon weight="bold" />}
+            <Button
+              variant="primary"
+              type="button"
+              disabled={isUpdatingRollout}
+              icon={<CheckCircleIcon weight="bold" />}
+            >
+              Complete rollout
+            </Button>
+          </ConfirmActionDialog>
+          <ConfirmActionDialog
+            title={`Revert the rollout on ${channel.name}?`}
+            description={`${newBranchName} is served to ${rolloutState.percentage}% of ${audience} now. Reverting takes it to 0% and serves ${oldBranchName} to every client on ${channel.name}.`}
+            confirmLabel="Revert rollout"
+            onConfirm={async () => revertBranchRollout(channel.id)}
+            successMessage="Rollout reverted — channel restored to original branch"
+            onSuccess={invalidateChannels}
           >
-            Revert
-          </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              disabled={isUpdatingRollout}
+              icon={<ArrowCounterClockwiseIcon weight="bold" />}
+            >
+              Revert
+            </Button>
+          </ConfirmActionDialog>
         </div>
         <p className="text-kumo-subtle text-sm">
-          Complete switches every client to {newBranchName}. Revert restores {oldBranchName}.
+          Complete switches every client{runtimeVersion === undefined ? "" : ", on any runtime,"} to{" "}
+          {newBranchName}. Revert restores {oldBranchName}.
         </p>
       </div>
     </div>
@@ -211,6 +223,7 @@ const StartRolloutForm = ({
     },
   });
 
+  const { refetch } = branchList;
   const targetBranchOptions = branchList.items
     .filter((branch) => branch.id !== channel.branchId)
     .map((branch) => ({ value: branch.id, label: branch.name }));
@@ -237,6 +250,8 @@ const StartRolloutForm = ({
                 search={branchList.search}
                 onSearchChange={branchList.handleSearchChange}
                 isPending={branchList.isPending}
+                isError={branchList.isError}
+                onRetry={refetch}
                 defaultListTruncated={branchList.defaultListTruncated}
                 placeholder="Select a branch"
                 searchPlaceholder="Search branches…"
@@ -307,6 +322,7 @@ const StartRolloutSection = (
   // Only a settled, untruncated default page with no other branch proves there is no target.
   const hasNoTargets =
     !branchList.isPending &&
+    !branchList.isError &&
     !branchList.defaultListTruncated &&
     !branchList.items.some((branch) => branch.id !== props.channel.branchId);
   const noTargetsReason = hasNoTargets
@@ -331,21 +347,19 @@ const StartRolloutSection = (
           }}
         />
       ) : (
-        <Tooltip
-          content={noTargetsReason ?? "Start a branch rollout"}
-          render={<span className="inline-flex w-fit" />}
+        <Button
+          variant="secondary"
+          icon={<RocketIcon weight="bold" />}
+          // A disabled button with a title stays focusable, so the reason
+          // reaches keyboard and screen-reader users too.
+          title={noTargetsReason}
+          disabled={noTargetsReason !== undefined}
+          onClick={() => {
+            setIsStartingRollout(true);
+          }}
         >
-          <Button
-            variant="secondary"
-            icon={<RocketIcon weight="bold" />}
-            disabled={noTargetsReason !== undefined}
-            onClick={() => {
-              setIsStartingRollout(true);
-            }}
-          >
-            Start rollout
-          </Button>
-        </Tooltip>
+          Start rollout
+        </Button>
       )}
     </div>
   );
@@ -355,54 +369,78 @@ const LinkedBranchField = ({
   channel,
   orgId,
   projectId,
-  disabled,
   isRolloutActive,
-  onRelink,
+  invalidateChannels,
 }: {
   readonly channel: Channel;
   readonly orgId: string;
   readonly projectId: string;
-  readonly disabled: boolean;
   readonly isRolloutActive: boolean;
-  readonly onRelink: (branchId: string) => void;
+  readonly invalidateChannels: () => Promise<void>;
 }) => {
+  // Holds the dialog's whole text, which must not change once the channel has
+  // moved and the dialog is on its way out.
+  const [picked, setPicked] = useState<
+    { readonly id: string; readonly name: string; readonly from: string } | undefined
+  >();
+  const [confirmOpen, setConfirmOpen] = useState(false);
   const branchList = useBranchSearchList(orgId, projectId);
+  const { refetch } = branchList;
   const options = branchList.items.map((branch) => ({ value: branch.id, label: branch.name }));
+  const currentBranchName = channel.branchName ?? channel.branchId;
   // Seed the current selection so its embedded name renders even off-page.
   const optionsWithCurrent = options.some((option) => option.value === channel.branchId)
     ? options
-    : [{ value: channel.branchId, label: channel.branchName ?? channel.branchId }, ...options];
+    : [{ value: channel.branchId, label: currentBranchName }, ...options];
 
   return (
-    <Field
-      label="Linked branch"
-      description={
-        isRolloutActive
-          ? "Locked while a rollout is active — complete or revert the rollout first."
-          : "Clients on this channel receive updates published to this branch."
-      }
-    >
-      <div className="w-full sm:max-w-xs">
-        <ServerSearchCombobox
-          value={channel.branchId}
-          onValueChange={(next) => {
-            if (next !== channel.branchId) {
-              onRelink(next);
-            }
-          }}
-          options={optionsWithCurrent}
-          search={branchList.search}
-          onSearchChange={branchList.handleSearchChange}
-          isPending={branchList.isPending}
-          defaultListTruncated={branchList.defaultListTruncated}
-          placeholder="Select a branch"
-          searchPlaceholder="Search branches…"
-          emptyMessage="No branches found."
-          ariaLabel="Linked branch"
-          disabled={disabled}
+    <>
+      <Field
+        label="Linked branch"
+        description={
+          isRolloutActive
+            ? "Locked while a rollout is active — complete or revert the rollout first."
+            : "Clients on this channel receive updates published to this branch."
+        }
+      >
+        <div className="w-full min-w-0 sm:max-w-xs">
+          <ServerSearchCombobox
+            value={channel.branchId}
+            onValueChange={(next) => {
+              if (next !== channel.branchId) {
+                const name = options.find((option) => option.value === next)?.label;
+                setPicked({ id: next, name: name ?? next, from: currentBranchName });
+                setConfirmOpen(true);
+              }
+            }}
+            options={optionsWithCurrent}
+            search={branchList.search}
+            onSearchChange={branchList.handleSearchChange}
+            isPending={branchList.isPending}
+            isError={branchList.isError}
+            onRetry={refetch}
+            defaultListTruncated={branchList.defaultListTruncated}
+            placeholder="Select a branch"
+            searchPlaceholder="Search branches…"
+            emptyMessage="No branches found."
+            ariaLabel="Linked branch"
+            disabled={isRolloutActive}
+          />
+        </div>
+      </Field>
+      {picked ? (
+        <ConfirmActionDialog
+          open={confirmOpen}
+          onOpenChange={setConfirmOpen}
+          title={`Serve ${picked.name} to every client on ${channel.name}?`}
+          description={`The channel serves ${picked.from} now. Clients move to ${picked.name} on their next update check.`}
+          confirmLabel="Relink channel"
+          onConfirm={async () => updateChannel(channel.id, { branchId: picked.id })}
+          successMessage="Channel relinked"
+          onSuccess={invalidateChannels}
         />
-      </div>
-    </Field>
+      ) : null}
+    </>
   );
 };
 
@@ -421,13 +459,6 @@ export const ChannelRolloutCard = ({ channel, orgId, projectId }: ChannelRollout
 
   const invalidateChannels = async (): Promise<void> =>
     invalidateChannelsHelper(queryClient, orgId, projectId);
-  const updateChannelMutation = useApiMutation({
-    mutationFn: async (branchId: string) => updateChannel(channel.id, { branchId }),
-    onSuccess: async () => {
-      toast.success("Channel relinked");
-      await invalidateChannels();
-    },
-  });
 
   return (
     <Card>
@@ -443,11 +474,8 @@ export const ChannelRolloutCard = ({ channel, orgId, projectId }: ChannelRollout
           channel={channel}
           orgId={orgId}
           projectId={projectId}
-          disabled={rolloutState !== null || updateChannelMutation.isPending}
           isRolloutActive={rolloutState !== null}
-          onRelink={(branchId) => {
-            updateChannelMutation.mutate(branchId);
-          }}
+          invalidateChannels={invalidateChannels}
         />
         <Separator />
         {rolloutState ? (

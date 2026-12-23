@@ -12,36 +12,29 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@better-update/ui/components/dialog";
+import { Field } from "@better-update/ui/components/field";
 import { InputGroup } from "@better-update/ui/components/input-group";
 import { Loader } from "@better-update/ui/components/loader";
 import { cn } from "@better-update/ui/lib/utils";
 import { DeviceMobileIcon, WarningCircleIcon } from "@phosphor-icons/react";
 import { differenceInMinutes } from "date-fns";
 import { QRCodeSVG } from "qrcode.react";
-import { useSyncExternalStore, useState } from "react";
+import { useState } from "react";
 
 import type { BuildWithArtifact } from "@better-update/api";
 import type { ComponentProps } from "react";
 
 import { CopyButton } from "../../../../../lib/copy-button";
 import { useApiMutation } from "../../../../../lib/use-api-mutation";
-
-const minutesRemaining = (expiresUnix: number) =>
-  Math.max(0, differenceInMinutes(expiresUnix * 1000, Date.now()));
-
-const subscribeMinuteTick = (onStoreChange: () => void) => {
-  const id = setInterval(onStoreChange, 60_000);
-  return () => {
-    clearInterval(id);
-  };
-};
-
-const getMinuteSnapshot = () => Math.floor(Date.now() / 60_000);
+import { useNow } from "../../../../../lib/use-now";
 
 const ExpiryBadge = ({ expires }: { expires: number }) => {
-  useSyncExternalStore(subscribeMinuteTick, getMinuteSnapshot);
+  const now = useNow();
+  const expiresAt = expires * 1000;
   return (
-    <span className="text-kumo-subtle text-xs">Expires in {minutesRemaining(expires)} min</span>
+    <span className="text-kumo-subtle text-xs">
+      {now >= expiresAt ? "Expired" : `Expires in ${differenceInMinutes(expiresAt, now)} min`}
+    </span>
   );
 };
 
@@ -78,6 +71,17 @@ const LINK_BADGES = {
   "desktop-download": { variant: "secondary", label: "Desktop download" },
   download: { variant: "outline", label: "Download link" },
 } as const;
+
+const LinkField = ({ label, value }: { label: string; value: string }) => (
+  <Field label={label}>
+    <InputGroup>
+      <InputGroup.Input readOnly aria-label={label} value={value} className="font-mono text-xs" />
+      <InputGroup.Addon align="end">
+        <CopyButton value={value} label={label} size="xs" />
+      </InputGroup.Addon>
+    </InputGroup>
+  </Field>
+);
 
 const InstallLinkBody = ({ build }: { build: BuildWithArtifact }) => {
   const fetchInstallLinkMutation = useApiMutation({
@@ -147,7 +151,12 @@ const InstallLinkBody = ({ build }: { build: BuildWithArtifact }) => {
           {/* A phone cannot do anything with a DMG. */}
           {kind === "desktop-download" ? null : (
             <div className="rounded-md border bg-white p-4">
-              <QRCodeSVG value={primaryUrl} size={200} level="M" />
+              <QRCodeSVG
+                title="QR code of the install link"
+                value={primaryUrl}
+                size={200}
+                level="M"
+              />
             </div>
           )}
 
@@ -157,21 +166,14 @@ const InstallLinkBody = ({ build }: { build: BuildWithArtifact }) => {
           </div>
 
           <div className="flex w-full flex-col gap-2">
-            <InputGroup>
-              <InputGroup.Input readOnly value={primaryUrl} className="font-mono text-xs" />
-              <InputGroup.Addon align="end">
-                <CopyButton value={primaryUrl} label="Install link" size="xs" />
-              </InputGroup.Addon>
-            </InputGroup>
+            <LinkField
+              label={
+                kind === "ios-install" || kind === "android-apk" ? "Install link" : "Download link"
+              }
+              value={primaryUrl}
+            />
 
-            {showArtifactUrl ? (
-              <InputGroup>
-                <InputGroup.Input readOnly value={data.artifactUrl} className="font-mono text-xs" />
-                <InputGroup.Addon align="end">
-                  <CopyButton value={data.artifactUrl} label="Artifact URL" size="xs" />
-                </InputGroup.Addon>
-              </InputGroup>
-            ) : null}
+            {showArtifactUrl ? <LinkField label="Artifact URL" value={data.artifactUrl} /> : null}
           </div>
         </div>
       ) : null}

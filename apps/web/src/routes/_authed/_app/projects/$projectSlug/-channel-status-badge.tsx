@@ -15,13 +15,16 @@ export const ChannelStatusBadge = ({ channel }: { channel: Channel }) => {
     ? parseRolloutState(channel.branchMappingJson)
     : null;
   if (rolloutState) {
+    // The percentage is a share of that runtime's clients, not of every client.
+    const scope =
+      rolloutState.runtimeVersion === undefined ? "" : ` of runtime ${rolloutState.runtimeVersion}`;
     return (
       <StatusDot tone="info" pulse>
         {/* Name the branch when the server could resolve it; when it could not,
             say less rather than printing an opaque id at someone. */}
         {channel.rolloutTargetBranchName === undefined
-          ? `Rolling out ${rolloutState.percentage}%`
-          : `Rolling out to ${channel.rolloutTargetBranchName} ${rolloutState.percentage}%`}
+          ? `Rolling out ${rolloutState.percentage}%${scope}`
+          : `Rolling out to ${channel.rolloutTargetBranchName} ${rolloutState.percentage}%${scope}`}
       </StatusDot>
     );
   }

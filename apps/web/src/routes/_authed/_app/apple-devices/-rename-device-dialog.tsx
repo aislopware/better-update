@@ -22,6 +22,7 @@ import type { ReactElement } from "react";
 
 import { deviceNameSchema as nameSchema, getFieldError } from "../../../../lib/form-utils";
 import { safeSubmit, useApiMutation } from "../../../../lib/use-api-mutation";
+import { useFormDialog } from "../../../../lib/use-form-dialog";
 
 const RenameForm = ({
   orgId,
@@ -119,7 +120,6 @@ export const RenameDeviceDialog = ({
 }) => {
   const isControlled = controlledOpen !== undefined;
   const [internalOpen, setInternalOpen] = useState(false);
-  const [resetKey, setResetKey] = useState(0);
   const open = isControlled ? controlledOpen : internalOpen;
 
   const setOpen = (next: boolean) => {
@@ -129,31 +129,17 @@ export const RenameDeviceDialog = ({
       setInternalOpen(next);
     }
   };
+  const { formKey, closeAfterSubmit, handleOpenChangeComplete } = useFormDialog(setOpen);
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={setOpen}
-      onOpenChangeComplete={(next) => {
-        if (!next) {
-          setResetKey((prev) => prev + 1);
-        }
-      }}
-    >
+    <Dialog open={open} onOpenChange={setOpen} onOpenChangeComplete={handleOpenChangeComplete}>
       {children ? <DialogTrigger render={children} /> : null}
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Rename device</DialogTitle>
           <DialogDescription>Give this device a clearer label.</DialogDescription>
         </DialogHeader>
-        <RenameForm
-          key={resetKey}
-          orgId={orgId}
-          device={device}
-          onSuccess={() => {
-            setOpen(false);
-          }}
-        />
+        <RenameForm key={formKey} orgId={orgId} device={device} onSuccess={closeAfterSubmit} />
       </DialogContent>
     </Dialog>
   );

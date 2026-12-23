@@ -36,33 +36,32 @@ import { MagnifyingGlassIcon, PencilSimpleIcon, PlusIcon, TrashIcon } from "@pho
 import { useForm } from "@tanstack/react-form";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { z } from "zod/v4";
+import { z } from "zod";
 
 import type { EnvironmentItem } from "@better-update/api-client/react";
 import type { ReactNode } from "react";
 
 import { ConfirmDialog } from "../../../../components/confirm-dialog";
+import { QueryErrorState } from "../../../../components/query-error-state";
 import { TablePanelSkeleton } from "../../../../components/skeletons";
 import { TablePanel } from "../../../../components/table-panel";
 import {
   ROW_ACTION_DISCLOSURE,
   RowActionsMenu,
+  RowDialogHost,
   useClientPagination,
+  useRowDialog,
 } from "../../../../lib/data-table";
 import { getFieldError } from "../../../../lib/form-utils";
 import { RelativeTime } from "../../../../lib/relative-time";
 import { safeSubmit, useApiMutation } from "../../../../lib/use-api-mutation";
+import { useFormDialog } from "../../../../lib/use-form-dialog";
 
 const environmentNameSchema = z
   .string()
-  .check(
-    z.minLength(1, "Name is required"),
-    z.maxLength(64, "Max 64 characters"),
-    z.regex(
-      /^[a-z][a-z0-9-]*$/u,
-      "Lowercase letters, digits, and hyphens; must start with a letter",
-    ),
-  );
+  .min(1, "Name is required")
+  .max(64, "Max 64 characters")
+  .regex(/^[a-z][a-z0-9-]*$/u, "Lowercase letters, digits, and hyphens; must start with a letter");
 
 const EnvironmentNameForm = ({
   defaultName,
@@ -138,27 +137,18 @@ const EnvironmentNameForm = ({
 
 const CreateEnvironmentDialog = ({ orgId }: { orgId: string }) => {
   const [open, setOpen] = useState(false);
-  const [resetKey, setResetKey] = useState(0);
+  const { formKey, closeAfterSubmit, handleOpenChangeComplete } = useFormDialog(setOpen);
   const queryClient = useQueryClient();
   const createMutation = useApiMutation({
     mutationFn: async (name: string) => createEnvironment({ name }),
     onSuccess: async () => {
       toast.success("Environment created");
       await queryClient.invalidateQueries({ queryKey: environmentsQueryKey(orgId) });
-      setOpen(false);
     },
   });
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={setOpen}
-      onOpenChangeComplete={(next) => {
-        if (!next) {
-          setResetKey((prev) => prev + 1);
-        }
-      }}
-    >
+    <Dialog open={open} onOpenChange={setOpen} onOpenChangeComplete={handleOpenChangeComplete}>
       {/* Secondary inside a panel header: primary belongs to the page's own
           action, and two competing primaries on one screen read as a choice. */}
       <DialogTrigger render={<Button variant="secondary" icon={<PlusIcon weight="bold" />} />}>
@@ -172,10 +162,12 @@ const CreateEnvironmentDialog = ({ orgId }: { orgId: string }) => {
           </DialogDescription>
         </DialogHeader>
         <EnvironmentNameForm
-          key={resetKey}
+          key={formKey}
           defaultName=""
           submitLabel="Create environment"
-          onSubmit={async (name) => safeSubmit(createMutation.mutateAsync(name))}
+          onSubmit={async (name) =>
+            safeSubmit(createMutation.mutateAsync(name, { onSuccess: closeAfterSubmit }))
+          }
         />
       </DialogContent>
     </Dialog>
@@ -193,39 +185,34 @@ const RenameEnvironmentDialog = ({
   open: boolean;
   onOpenChange: (next: boolean) => void;
 }) => {
-  const [resetKey, setResetKey] = useState(0);
+  const { formKey, closeAfterSubmit, handleOpenChangeComplete } = useFormDialog(onOpenChange);
   const queryClient = useQueryClient();
   const renameMutation = useApiMutation({
     mutationFn: async (name: string) => renameEnvironment(environment.name, { name }),
     onSuccess: async () => {
       toast.success("Environment renamed");
       await queryClient.invalidateQueries({ queryKey: environmentsQueryKey(orgId) });
-      onOpenChange(false);
     },
   });
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={onOpenChange}
-      onOpenChangeComplete={(next) => {
-        if (!next) {
-          setResetKey((prev) => prev + 1);
-        }
-      }}
-    >
+    <Dialog open={open} onOpenChange={onOpenChange} onOpenChangeComplete={handleOpenChangeComplete}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Rename {environment.name}</DialogTitle>
           <DialogDescription>
-            Environment variables bound to this environment are re-pointed to the new name.
+            Only an environment with no variables can be renamed: values are encrypted for the name
+            they were saved under. To move variables, create the new environment, set them there,
+            then delete this one.
           </DialogDescription>
         </DialogHeader>
         <EnvironmentNameForm
-          key={resetKey}
+          key={formKey}
           defaultName={environment.name}
           submitLabel="Rename environment"
-          onSubmit={async (name) => safeSubmit(renameMutation.mutateAsync(name))}
+          onSubmit={async (name) =>
+            safeSubmit(renameMutation.mutateAsync(name, { onSuccess: closeAfterSubmit }))
+          }
         />
       </DialogContent>
     </Dialog>
@@ -305,8 +292,7 @@ const EnvironmentRowActions = ({
   orgId: string;
   environment: EnvironmentItem;
 }) => {
-  const [renameOpen, setRenameOpen] = useState(false);
-  const [deleteOpen, setDeleteOpen] = useState(false);
+  const openDialog = useRowDialog();
 
   if (environment.isBuiltin) {
     return null;
@@ -321,7 +307,14 @@ const EnvironmentRowActions = ({
         <DropdownMenu.Item
           icon={PencilSimpleIcon}
           onClick={() => {
-            setRenameOpen(true);
+            openDialog(`rename:${environment.id}`, ({ open, onOpenChange }) => (
+              <RenameEnvironmentDialog
+                orgId={orgId}
+                environment={environment}
+                open={open}
+                onOpenChange={onOpenChange}
+              />
+            ));
           }}
         >
           Rename environment
@@ -330,24 +323,19 @@ const EnvironmentRowActions = ({
           variant="danger"
           icon={TrashIcon}
           onClick={() => {
-            setDeleteOpen(true);
+            openDialog(`delete:${environment.id}`, ({ open, onOpenChange }) => (
+              <DeleteEnvironmentDialog
+                orgId={orgId}
+                environment={environment}
+                open={open}
+                onOpenChange={onOpenChange}
+              />
+            ));
           }}
         >
           Delete environment
         </DropdownMenu.Item>
       </RowActionsMenu>
-      <RenameEnvironmentDialog
-        orgId={orgId}
-        environment={environment}
-        open={renameOpen}
-        onOpenChange={setRenameOpen}
-      />
-      <DeleteEnvironmentDialog
-        orgId={orgId}
-        environment={environment}
-        open={deleteOpen}
-        onOpenChange={setDeleteOpen}
-      />
     </div>
   );
 };
@@ -416,23 +404,25 @@ const EnvironmentsPanel = ({
       pagination={emptyMessage === undefined ? pagination : undefined}
     >
       {emptyMessage === undefined ? (
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>Name</TableHead>
-              <TableHead>Created</TableHead>
-              <TableHead>Protected</TableHead>
-              <TableHead className="w-px text-right">
-                <span className="sr-only">Actions</span>
-              </TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {pagination.pageItems.map((environment) => (
-              <EnvironmentRow key={environment.name} orgId={orgId} environment={environment} />
-            ))}
-          </TableBody>
-        </Table>
+        <RowDialogHost>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Name</TableHead>
+                <TableHead>Created</TableHead>
+                <TableHead>Protected</TableHead>
+                <TableHead className="w-px text-right">
+                  <span className="sr-only">Actions</span>
+                </TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {pagination.pageItems.map((environment) => (
+                <EnvironmentRow key={environment.name} orgId={orgId} environment={environment} />
+              ))}
+            </TableBody>
+          </Table>
+        </RowDialogHost>
       ) : (
         <p className="text-kumo-subtle m-0 px-4 py-3 text-sm">{emptyMessage}</p>
       )}
@@ -441,7 +431,7 @@ const EnvironmentsPanel = ({
 };
 
 export const EnvironmentsManager = ({ orgId }: { orgId: string }) => {
-  const { data, isLoading } = useQuery(environmentsQueryOptions(orgId));
+  const { data, error, refetch } = useQuery(environmentsQueryOptions(orgId));
   const [query, setQuery] = useState("");
   const items = data?.items ?? [];
   const normalizedQuery = query.trim().toLowerCase();
@@ -458,6 +448,7 @@ export const EnvironmentsManager = ({ orgId }: { orgId: string }) => {
           <InputGroup.Input
             type="search"
             value={query}
+            aria-label="Filter environments"
             placeholder="Filter environments…"
             onChange={(event) => {
               setQuery(event.target.value);
@@ -472,10 +463,18 @@ export const EnvironmentsManager = ({ orgId }: { orgId: string }) => {
     </>
   );
 
+  if (error && !data) {
+    return (
+      <TablePanel title="Environments">
+        <QueryErrorState error={error} onRetry={refetch} isFrameless />
+      </TablePanel>
+    );
+  }
+
   // An org always has its three built-ins, so an empty table here means the
   // answer has not arrived yet — and a frame with a header, no rows and a
   // "1-0 of 0" footer reads as a list that came back empty.
-  if (isLoading || !data) {
+  if (!data) {
     return <TablePanelSkeleton columns={4} rows={3} />;
   }
 

@@ -3,7 +3,6 @@ import { Empty } from "@better-update/ui/components/empty";
 import { StackIcon } from "@phosphor-icons/react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { Link, createFileRoute } from "@tanstack/react-router";
-import { zodValidator } from "@tanstack/zod-adapter";
 import { z } from "zod";
 
 import type { RuntimeAggregate } from "@better-update/api";
@@ -16,6 +15,7 @@ import {
   DataTableView,
   IN_PLACE,
   PAGE_SIZE,
+  PageOverflowRedirect,
   computePagination,
   fireAndForget,
   pageParam,
@@ -109,7 +109,7 @@ const RuntimesContent = () => {
 
   const { page } = Route.useSearch();
 
-  const { data, error, isPlaceholderData, isLoading, refetch } = useQuery({
+  const { data, error, isFetching, isPlaceholderData, isLoading, refetch } = useQuery({
     ...runtimesQueryOptions(orgId, projectId, { page, limit: PAGE_SIZE }),
     placeholderData: keepPreviousData,
   });
@@ -118,6 +118,7 @@ const RuntimesContent = () => {
 
   const table = useDataTable({
     data: tableData,
+    getRowId: (runtime) => runtime.version,
     columns: [...columns],
     enableSorting: false,
   });
@@ -162,6 +163,12 @@ const RuntimesContent = () => {
         title="Runtimes"
         description="Native runtime versions this project's builds report, and what can target them."
       />
+      <PageOverflowRedirect
+        page={page}
+        safePage={safePage}
+        isFetching={isFetching}
+        isPlaceholderData={isPlaceholderData}
+      />
       <DataTableView
         table={table}
         columnsCount={columns.length}
@@ -188,6 +195,6 @@ const RuntimesContent = () => {
 };
 
 export const Route = createFileRoute("/_authed/_app/projects/$projectSlug/runtimes/")({
-  validateSearch: zodValidator(runtimesSearchSchema),
+  validateSearch: runtimesSearchSchema,
   component: RuntimesContent,
 });

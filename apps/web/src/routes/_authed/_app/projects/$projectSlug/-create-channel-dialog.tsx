@@ -24,6 +24,7 @@ import {
 } from "../../../../../components/server-search-combobox";
 import { getFieldError, requiredStringSchema } from "../../../../../lib/form-utils";
 import { safeSubmit, useApiMutation } from "../../../../../lib/use-api-mutation";
+import { useFormDialog } from "../../../../../lib/use-form-dialog";
 import { DROPDOWN_FETCH_LIMIT } from "../../../../../queries/constants";
 import { invalidateChannels } from "./-update-helpers";
 
@@ -60,6 +61,7 @@ const BranchField = ({
       query ? { limit: DROPDOWN_FETCH_LIMIT, query } : { limit: DROPDOWN_FETCH_LIMIT },
     ),
   );
+  const { refetch } = list;
   return (
     <form.Field
       name="branchId"
@@ -83,6 +85,8 @@ const BranchField = ({
               search={list.search}
               onSearchChange={list.handleSearchChange}
               isPending={list.isPending}
+              isError={list.isError}
+              onRetry={refetch}
               defaultListTruncated={list.defaultListTruncated}
               placeholder="Select a branch"
               searchPlaceholder="Search branches…"
@@ -189,18 +193,10 @@ const CreateChannelForm = ({
 
 export const CreateChannelDialog = ({ orgId, projectId }: { orgId: string; projectId: string }) => {
   const [open, setOpen] = useState(false);
-  const [resetKey, setResetKey] = useState(0);
+  const { formKey, closeAfterSubmit, handleOpenChangeComplete } = useFormDialog(setOpen);
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={setOpen}
-      onOpenChangeComplete={(next) => {
-        if (!next) {
-          setResetKey((prev) => prev + 1);
-        }
-      }}
-    >
+    <Dialog open={open} onOpenChange={setOpen} onOpenChangeComplete={handleOpenChangeComplete}>
       <Button
         variant="primary"
         icon={<PlusIcon weight="bold" />}
@@ -218,12 +214,10 @@ export const CreateChannelDialog = ({ orgId, projectId }: { orgId: string; proje
           </DialogDescription>
         </DialogHeader>
         <CreateChannelForm
-          key={resetKey}
+          key={formKey}
           orgId={orgId}
           projectId={projectId}
-          onSuccess={() => {
-            setOpen(false);
-          }}
+          onSuccess={closeAfterSubmit}
         />
       </DialogContent>
     </Dialog>

@@ -38,6 +38,29 @@ describe(parseRolloutState, () => {
     });
   });
 
+  it("parses a rollout limited to one runtime version", () => {
+    const json = JSON.stringify({
+      data: [
+        {
+          branchId: "branch-next",
+          branchMappingLogic: [
+            "and",
+            { clientKey: "runtimeVersion", branchMappingOperator: "==", operand: "1.2.0" },
+            { clientKey: "rolloutToken", branchMappingOperator: "hash_lt", operand: 0.1 },
+          ],
+        },
+        { branchId: "branch-main", branchMappingLogic: "true" },
+      ],
+      salt: "salt",
+    });
+
+    expect(parseRolloutState(json)).toStrictEqual({
+      targetBranchId: "branch-next",
+      percentage: 10,
+      runtimeVersion: "1.2.0",
+    });
+  });
+
   it("returns null when no rollout leaf is present", () => {
     const json = JSON.stringify({
       data: [{ branchId: "branch-main", branchMappingLogic: "true" }],

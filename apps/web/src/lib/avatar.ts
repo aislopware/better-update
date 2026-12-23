@@ -1,4 +1,11 @@
-export const getInitial = (seed: string): string => (seed.trim()[0] ?? "?").toUpperCase();
+// What a reader sees as one character can be several code points, or half of one
+// when a string is indexed.
+const segmenter = new Intl.Segmenter("en", { granularity: "grapheme" });
+
+export const getInitial = (seed: string): string => {
+  const [first] = segmenter.segment(seed.trim());
+  return (first?.segment ?? "?").toUpperCase();
+};
 
 const AVATAR_PALETTE = [
   "#ef4444",
@@ -15,11 +22,9 @@ const AVATAR_PALETTE = [
   "#e11d48",
 ] as const;
 
-// Djb2 hash seed + modulus; iterate code points (not code units) so surrogate pairs count once
+// Djb2 hash seed + modulus
 const HASH_SEED = 5381;
 const HASH_MOD = 2_147_483_647;
-
-const segmenter = new Intl.Segmenter("en", { granularity: "grapheme" });
 
 const hashString = (value: string): number =>
   [...segmenter.segment(value)].reduce(

@@ -1,141 +1,120 @@
-import { Badge } from "@better-update/ui/components/badge";
-import { Card, CardContent, CardHeader, CardTitle } from "@better-update/ui/components/card";
-import { useSuspenseQuery } from "@tanstack/react-query";
-import { screen } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 
 import type { BranchItem } from "@better-update/api-client/react";
 
-import { makeBranch, makeOrg, makeSession } from "../../../../../../tests/helpers/fixtures";
-import { renderWithQuery } from "../../../../../../tests/helpers/render-with-query";
+import { makeBranch } from "../../../../../../tests/helpers/fixtures";
+import { mockFetch } from "../../../../../../tests/helpers/mock-fetch";
+import { renderRoute } from "../../../../../../tests/helpers/render-route";
+import { Route as BranchesRoute } from "./branches/index";
 
-/**
- * These tests verify the rendering patterns of the branches page.
- * Since the Route component is not exported, we replicate the
- * data-fetching + rendering logic as standalone components.
- */
+const page = (items: readonly BranchItem[]) =>
+  Response.json({ items, total: items.length, page: 1, limit: 25 });
 
-const BranchCard = ({ branch }: { branch: BranchItem }) => (
-  <Card>
-    <CardHeader className="pb-2">
-      <CardTitle className="text-base">{branch.name}</CardTitle>
-    </CardHeader>
-    <CardContent>
-      <Badge variant="outline">{new Date(branch.createdAt).toLocaleDateString()}</Badge>
-    </CardContent>
-  </Card>
-);
-
-const EmptyState = () => (
-  <Card className="border-dashed">
-    <CardContent className="flex flex-col items-center justify-center py-12">
-      <p className="text-lg font-medium">No branches yet</p>
-      <p className="text-kumo-subtle mt-1 text-sm">
-        Create your first branch to start organizing updates.
-      </p>
-    </CardContent>
-  </Card>
-);
-
-const BranchesTestPage = () => {
-  const { data: session } = useSuspenseQuery({
-    queryKey: ["auth", "session"],
-    queryFn: async () => null as ReturnType<typeof makeSession> | null,
+const renderBranches = (answer: (request: Request) => Response, search = "") => {
+  mockFetch({ "/api/branches": answer });
+  return renderRoute(BranchesRoute, {
+    path: "/projects/$projectSlug/branches",
+    url: `/projects/demo/branches${search}`,
+    context: { project: { id: "proj-1", slug: "demo" } },
   });
-  const { data: orgs } = useSuspenseQuery({
-    queryKey: ["auth", "orgs"],
-    queryFn: async () => [] as ReturnType<typeof makeOrg>[],
-  });
-
-  const activeOrgId = session?.session.activeOrganizationId ?? "";
-  const activeOrg = orgs.find((org) => org.id === activeOrgId) ?? orgs[0];
-  const orgId = activeOrg?.id ?? "";
-
-  const { data } = useSuspenseQuery({
-    queryKey: ["org", orgId, "projects", "proj-1", "branches"],
-    queryFn: async () => ({
-      items: [] as BranchItem[],
-      total: 0,
-      page: 1,
-      limit: 20,
-    }),
-  });
-
-  if (data.items.length === 0) {
-    return <EmptyState />;
-  }
-
-  return (
-    <div className="grid gap-4 sm:grid-cols-2">
-      {data.items.map((branch) => (
-        <BranchCard key={branch.id} branch={branch} />
-      ))}
-    </div>
-  );
 };
 
-describe("branches page rendering", () => {
-  it("shows empty state message when no branches", () => {
-    const session = makeSession();
-    const org = makeOrg();
+const rowOf = async (name: string) => screen.findByRole("row", { name: new RegExp(name, "u") });
 
-    renderWithQuery(<BranchesTestPage />, {
-      seedCache: [
-        [["auth", "session"], session],
-        [["auth", "orgs"], [org]],
-        [
-          ["org", "org-1", "projects", "proj-1", "branches"],
-          { items: [], total: 0, page: 1, limit: 20 },
-        ],
-      ],
-    });
+describe("branches page", () => {
+  it("names the channels that serve a branch, and says when none does", async () => {
+    renderBranches(() =>
+      page([
+        makeBranch({ id: "b1", name: "main", channelNames: ["production", "beta"] }),
+        makeBranch({ id: "b2", name: "feature" }),
+      ]),
+    );
 
-    expect(screen.getByText("No branches yet")).toBeInTheDocument();
+    const main = within(await rowOf("main"));
+    expect(main.getByText("Served by production, beta")).toBeInTheDocument();
+    const feature = within(await rowOf("feature"));
+    expect(feature.getByText("No channel points here")).toBeInTheDocument();
+  });
+
+  it("marks the built-in branch, and tells a published one from one never used", async () => {
+    renderBranches(() =>
+      page([
+        makeBranch({
+          id: "b1",
+          name: "main",
+          isBuiltin: true,
+          updateCount: 4,
+          latestUpdateAt: new Date().toISOString(),
+        }),
+        makeBranch({ id: "b2", name: "feature" }),
+      ]),
+    );
+
+    const main = within(await rowOf("main"));
+    expect(main.getByText("Built-in")).toBeInTheDocument();
+    expect(main.queryByText("Never")).not.toBeInTheDocument();
+    const feature = within(await rowOf("feature"));
+    expect(feature.getByText("Never")).toBeInTheDocument();
+    expect(feature.queryByText("Built-in")).not.toBeInTheDocument();
+  });
+
+  it("invites a first branch when the project has none", async () => {
+    renderBranches(() => page([]));
+
+    await expect(screen.findByText("No branches yet")).resolves.toBeInTheDocument();
     expect(
-      screen.getByText("Create your first branch to start organizing updates."),
+      screen.getByText("Create your first branch to start managing deployments."),
     ).toBeInTheDocument();
   });
 
-  it("renders branch cards with names", () => {
-    const session = makeSession();
-    const org = makeOrg();
-    const branches = [
-      makeBranch({ id: "branch-1", name: "main" }),
-      makeBranch({ id: "branch-2", name: "staging" }),
-    ];
+  it("says that the search matches nothing, and clears it", async () => {
+    renderBranches(
+      (request) =>
+        page(new URL(request.url).searchParams.has("query") ? [] : [makeBranch({ name: "main" })]),
+      "?query=missing",
+    );
+    const user = userEvent.setup();
 
-    renderWithQuery(<BranchesTestPage />, {
-      seedCache: [
-        [["auth", "session"], session],
-        [["auth", "orgs"], [org]],
-        [
-          ["org", "org-1", "projects", "proj-1", "branches"],
-          { items: branches, total: 2, page: 1, limit: 20 },
-        ],
-      ],
-    });
+    await expect(screen.findByText("No branches match your filters.")).resolves.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Clear filters" }));
 
-    expect(screen.getByText("main")).toBeInTheDocument();
-    expect(screen.getByText("staging")).toBeInTheDocument();
+    await expect(screen.findByText("main")).resolves.toBeInTheDocument();
   });
 
-  it("renders creation date on branch cards", () => {
-    const session = makeSession();
-    const org = makeOrg();
-    const branch = makeBranch({ createdAt: "2026-03-15T00:00:00Z" });
+  it("reports a failed request, and tries again", async () => {
+    const respond = vi
+      .fn<() => Response>()
+      .mockReturnValueOnce(new Response("down", { status: 503 }))
+      .mockImplementation(() => page([makeBranch({ name: "main" })]));
+    renderBranches(respond);
+    const user = userEvent.setup();
 
-    renderWithQuery(<BranchesTestPage />, {
-      seedCache: [
-        [["auth", "session"], session],
-        [["auth", "orgs"], [org]],
-        [
-          ["org", "org-1", "projects", "proj-1", "branches"],
-          { items: [branch], total: 1, page: 1, limit: 20 },
-        ],
-      ],
-    });
+    await user.click(await screen.findByRole("button", { name: "Try again" }));
 
-    expect(
-      screen.getByText(new Date("2026-03-15T00:00:00Z").toLocaleDateString()),
-    ).toBeInTheDocument();
+    await expect(screen.findByText("main")).resolves.toBeInTheDocument();
   });
+
+  it.each(["Rename branch", "Delete branch"])(
+    "keeps the %s dialog open when its row moves to the next page",
+    async (item) => {
+      let items = [makeBranch({ id: "b1", name: "older" })];
+      const { queryClient } = renderBranches(() => page(items));
+      const user = userEvent.setup();
+      await user.click(await screen.findByRole("button", { name: "Actions for older" }));
+      await user.click(await screen.findByRole("menuitem", { name: item }));
+      await user.type(await screen.findByRole("textbox"), "-draft");
+      const typed = screen.getByRole<HTMLInputElement>("textbox").value;
+
+      items = [makeBranch({ id: "b2", name: "newer" })];
+      await act(async () => {
+        await queryClient.invalidateQueries();
+      });
+      await waitFor(() => {
+        expect(screen.getByText("newer")).toBeInTheDocument();
+      });
+
+      expect(screen.getByRole("textbox")).toHaveValue(typed);
+    },
+  );
 });

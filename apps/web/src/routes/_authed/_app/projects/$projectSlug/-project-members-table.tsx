@@ -6,14 +6,8 @@ import { UserMinusIcon } from "@phosphor-icons/react";
 import type { ProjectMemberItem, ProjectMemberRoleValue } from "@better-update/api-client/react";
 import type { SortingState } from "@tanstack/react-table";
 
-import {
-  DataTableView,
-  PAGE_SIZE,
-  RowActionsMenu,
-  useDataTable,
-} from "../../../../../lib/data-table";
+import { DataTableView, RowActionsMenu, useClientPagedTable } from "../../../../../lib/data-table";
 import { onPicked } from "../../../../../lib/form-utils";
-import { pluralize } from "../../../../../lib/pluralize";
 import { RelativeTime } from "../../../../../lib/relative-time";
 
 import type { DataTableColumnDef } from "../../../../../lib/data-table";
@@ -113,7 +107,7 @@ const RowActions = ({
   isPending: boolean;
   onRemove: (target: RemoveTarget) => void;
 }) => (
-  <RowActionsMenu label="Project member actions" isPending={isPending}>
+  <RowActionsMenu label={`Actions for ${principalDisplayName(row)}`} isPending={isPending}>
     <DropdownMenu.Item
       variant="danger"
       onClick={() => {
@@ -216,33 +210,18 @@ export const ProjectMembersTableView = ({
   const tableData = [...items];
   const columns = buildColumns({ canManage, pendingPrincipalId, onRoleChange, onRemove });
 
-  const table = useDataTable({
-    data: tableData,
-    columns,
-    state: { sorting },
-    initialState: { pagination: { pageIndex: 0, pageSize: PAGE_SIZE } },
-    onSortingChange,
-    enableMultiSort: false,
-    enableSortingRemoval: false,
-  });
-
-  // The footer counts what the table holds, filters included — the page
-  // upstream no longer has to thread a label down for it.
-  const rowCount = table.getPrePaginatedRowModel().rows.length;
-
-  return (
-    <DataTableView
-      table={table}
-      columnsCount={columns.length}
-      pagination={{
-        page: table.state.pagination.pageIndex + 1,
-        perPage: PAGE_SIZE,
-        totalCount: rowCount,
-        entity: pluralize(rowCount, "member"),
-        onChange: (next) => {
-          table.setPageIndex(next - 1);
-        },
-      }}
-    />
+  const { table, pagination } = useClientPagedTable(
+    {
+      data: tableData,
+      getRowId: (member) => member.principalId,
+      columns,
+      state: { sorting },
+      onSortingChange,
+      enableMultiSort: false,
+      enableSortingRemoval: false,
+    },
+    "member",
   );
+
+  return <DataTableView table={table} columnsCount={columns.length} pagination={pagination} />;
 };

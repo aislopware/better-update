@@ -5,8 +5,9 @@
 // wherever it appears, and so Kumo's compound parts keep the flat names the app
 // already reads.
 import { Table as KumoTable } from "@cloudflare/kumo/components/table";
+import { useState } from "react";
 
-import type { ComponentProps } from "react";
+import type { ComponentProps, ReactNode } from "react";
 
 import { cn } from "#/lib/utils";
 
@@ -32,6 +33,45 @@ export const TableCell = KumoTable.Cell;
 export const TableCheckHead = KumoTable.CheckHead;
 export const TableCheckCell = KumoTable.CheckCell;
 
+const TableContainer = ({
+  className,
+  children,
+}: {
+  readonly className: string | undefined;
+  readonly children: ReactNode;
+}) => {
+  const [overflows, setOverflows] = useState(false);
+  // The answer changes with the window and with the rows, so both are watched.
+  const watchWidths = (container: HTMLDivElement) => {
+    const observer = new ResizeObserver(() => {
+      setOverflows(container.scrollWidth > container.clientWidth);
+    });
+    [container, ...container.children].forEach((element) => {
+      observer.observe(element);
+    });
+    return () => {
+      observer.disconnect();
+    };
+  };
+  return (
+    <div
+      ref={watchWidths}
+      data-slot="table-container"
+      // Without a mouse, a table that scrolls has to take the focus before the
+      // arrow keys can move it. One that fits must not: it would only be one
+      // more stop on the way through the page.
+      role={overflows ? "group" : undefined}
+      aria-label={overflows ? "Scrollable table" : undefined}
+      tabIndex={overflows ? 0 : undefined}
+      // `overflow-x-auto` is what makes a sticky column or a sticky header stick
+      // to something; without a scrollport they are inert.
+      className={cn("relative w-full overflow-x-auto", className)}
+    >
+      {children}
+    </div>
+  );
+};
+
 export const Table = ({
   className,
   containerClassName,
@@ -40,12 +80,7 @@ export const Table = ({
   /** Classes for the scroll container — where a height cap or a border belongs. */
   readonly containerClassName?: string;
 }) => (
-  <div
-    data-slot="table-container"
-    // `overflow-x-auto` is what makes a sticky column or a sticky header stick
-    // to something; without a scrollport they are inert.
-    className={cn("relative w-full overflow-x-auto", containerClassName)}
-  >
+  <TableContainer className={containerClassName}>
     <KumoTable
       // eslint-disable-next-line react/jsx-props-no-spreading -- chrome wrapper over Kumo's Table
       {...props}
@@ -85,8 +120,10 @@ export const Table = ({
         "[&_tbody_tr:first-child_td]:shadow-[inset_0_1px_0_var(--color-kumo-fill),inset_0_-1px_0_var(--color-kumo-fill)]",
         // Kumo leaves rows inert. A dashboard table is scanned row-wise, so the
         // row under the pointer — or the one whose action menu is open — reads
-        // as the active one.
-        "[&_tbody_tr:hover]:bg-kumo-tint [&_tbody_tr:has([aria-expanded=true])]:bg-kumo-tint",
+        // as the active one. `:nth-child(n)` matches every row and is there only
+        // to outrank the reset of the even rows above.
+        "[&_tbody_tr:nth-child(n):hover]:bg-kumo-tint",
+        "[&_tbody_tr:nth-child(n):has([aria-expanded=true])]:bg-kumo-tint",
         // Wrapping is what makes a wide table unreadable: it ripples one long
         // value into every row's height. Cells keep to one line and the
         // container scrolls instead.
@@ -116,5 +153,5 @@ export const Table = ({
         className,
       )}
     />
-  </div>
+  </TableContainer>
 );

@@ -3,7 +3,7 @@ import {
   androidBuildCredentialsQueryOptions,
   googleServiceAccountKeysQueryOptions,
 } from "@better-update/api-client/react";
-import { useSuspenseQuery } from "@tanstack/react-query";
+import { useSuspenseQueries, useSuspenseQuery } from "@tanstack/react-query";
 
 import type { GoogleServiceAccountKeyItem } from "@better-update/api-client/react";
 
@@ -75,10 +75,12 @@ export const AndroidServiceCredentialsSection = ({
   );
   const identifier = identifiersResult.items.find((item) => item.packageName === packageName);
 
-  const { data: groupsResult } = useSuspenseQuery(
-    androidBuildCredentialsQueryOptions(orgId, identifier === undefined ? "" : identifier.id),
-  );
-  const { data: gsaResult } = useSuspenseQuery(googleServiceAccountKeysQueryOptions(orgId));
+  const [{ data: groupsResult }, { data: gsaResult }] = useSuspenseQueries({
+    queries: [
+      androidBuildCredentialsQueryOptions(orgId, identifier === undefined ? "" : identifier.id),
+      googleServiceAccountKeysQueryOptions(orgId),
+    ],
+  });
 
   if (identifier === undefined) {
     return null;

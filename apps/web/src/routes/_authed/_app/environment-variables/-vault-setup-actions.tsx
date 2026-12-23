@@ -1,11 +1,14 @@
+import { getApiError, getTypedApiError } from "@better-update/api-client";
 import {
   accountKeysQueryOptions,
   envVaultWrapsQueryOptions,
 } from "@better-update/api-client/react";
 import { Button } from "@better-update/ui/components/button";
 import { Link } from "@better-update/ui/components/link";
+import { ArrowClockwiseIcon } from "@phosphor-icons/react";
 import { useQuery } from "@tanstack/react-query";
 
+import { fireAndForget } from "../../../../lib/data-table";
 import { meQueryOptions } from "../../../../queries/org";
 import { EnrollAccountKeyDialog } from "../account/-account-key-dialogs";
 import { EnvVaultUnlockDialog } from "./-env-vault-unlock-dialog";
@@ -27,23 +30,38 @@ export const VaultSetupActions = ({
   orgId: string;
   onUnlocked: (vault: UnlockedEnvVault) => void;
 }) => {
-  const meQuery = useQuery(meQueryOptions());
+  const meQuery = useQuery(meQueryOptions(orgId));
   const accountKeysQuery = useQuery(accountKeysQueryOptions(orgId));
   const wrapsQuery = useQuery(envVaultWrapsQueryOptions(orgId));
 
-  const userId = meQuery.data?.user?.id;
-  const myAccountKey =
-    userId === undefined
-      ? undefined
-      : accountKeysQuery.data?.items.find((key) => key.userId === userId);
-
-  if (meQuery.isPending || accountKeysQuery.isPending) {
-    return (
+  // Enrolling is offered only to someone known to have no key. A request that
+  // failed says nothing about it, so it gets a retry instead. A refusal is an
+  // answer that asking again does not change, so it gets the server's reason.
+  if (!meQuery.data || !accountKeysQuery.data) {
+    const failed = [meQuery, accountKeysQuery].filter((query) => query.isLoadingError);
+    const refused = failed.find((query) => getTypedApiError(query.error)?._tag === "Forbidden");
+    if (refused) {
+      return <p className="text-kumo-subtle text-sm">{getApiError(refused.error)}</p>;
+    }
+    return failed.length > 0 ? (
+      <Button
+        variant="secondary"
+        icon={<ArrowClockwiseIcon weight="bold" />}
+        onClick={() => {
+          fireAndForget(Promise.all(failed.map(async (query) => query.refetch())));
+        }}
+      >
+        Could not check vault access — try again
+      </Button>
+    ) : (
       <Button variant="secondary" loading>
         Checking access…
       </Button>
     );
   }
+
+  const userId = meQuery.data.user?.id;
+  const myAccountKey = accountKeysQuery.data.items.find((key) => key.userId === userId);
 
   if (myAccountKey === undefined) {
     // The dialog invalidates `accountKeysQueryKey` on success, which refetches this

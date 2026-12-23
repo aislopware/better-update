@@ -1,306 +1,169 @@
-import { useForm } from "@tanstack/react-form";
-import { render, screen } from "@testing-library/react";
+import { Dialog, DialogContent } from "@better-update/ui/components/dialog";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useRef } from "react";
 
-import { generateSlug } from "../../lib/form-utils";
+import { mockFetch } from "../../../tests/helpers/mock-fetch";
+import { renderWithQuery } from "../../../tests/helpers/render-with-query";
+import { CreateOrgDialog } from "./-create-org-dialog";
+import { CreateProjectFormContent } from "./_app/projects/-create-dialog";
+import { Route as OnboardingRoute } from "./onboarding";
 
-/**
- * These tests verify the derived-state wiring pattern used in org and project
- * forms: typing a name field auto-fills a secondary field (slug).
- *
- * Each TestForm replicates the real component's onChange logic so the pattern
- * itself is covered without needing provider mocks.
- *
- * The pattern uses a ref to track manual edits. Programmatic setFieldValue
- * passes { dontUpdateMeta: true, dontValidate: true } to prevent TanStack
- * Form from marking the derived field as touched.
- */
+const { authClientModule, createOrganization } = vi.hoisted(() => ({
+  authClientModule: "../../lib/auth-client",
+  createOrganization: vi.fn<(input: unknown) => Promise<unknown>>(),
+}));
 
-// ── Onboarding pattern: name → slug (ref guard) ────────────────
+vi.mock(authClientModule, async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  authClient: { organization: { create: createOrganization } },
+}));
 
-const OnboardingTestForm = () => {
-  const slugEdited = useRef(false);
-  const form = useForm({
-    defaultValues: { name: "", slug: "" },
-    onSubmit: async () => {},
+const noop = (): void => undefined;
+
+const user = { email: "ada@example.com", role: "admin", approved: true };
+
+const renderOnboarding = () => {
+  const rootRoute = createRootRoute();
+  const router = createRouter({
+    routeTree: rootRoute.addChildren([
+      OnboardingRoute.update({
+        id: "/_authed/onboarding",
+        path: "/onboarding",
+        getParentRoute: () => rootRoute,
+      } as never),
+    ]),
+    context: { user, session: { user }, orgs: [] },
+    history: createMemoryHistory({ initialEntries: ["/onboarding"] }),
   });
-
-  return (
-    <form>
-      <form.Field name="name">
-        {(field) => (
-          <div>
-            <label htmlFor="ob-name">Organization name</label>
-            <input
-              id="ob-name"
-              value={field.state.value}
-              onChange={(event) => {
-                field.handleChange(event.target.value);
-                if (!slugEdited.current) {
-                  form.setFieldValue("slug", generateSlug(event.target.value), {
-                    dontUpdateMeta: true,
-                    dontValidate: true,
-                  });
-                }
-              }}
-            />
-          </div>
-        )}
-      </form.Field>
-      <form.Field name="slug">
-        {(field) => (
-          <div>
-            <label htmlFor="ob-slug">URL slug</label>
-            <input
-              id="ob-slug"
-              value={field.state.value}
-              onChange={(event) => {
-                field.handleChange(event.target.value);
-                slugEdited.current = event.target.value !== "";
-              }}
-              onBlur={field.handleBlur}
-            />
-          </div>
-        )}
-      </form.Field>
-    </form>
-  );
+  renderWithQuery(<RouterProvider router={router as never} />);
 };
 
-// ── Settings pattern: name → slug (ref guard, pre-filled) ──────
+describe.each([
+  {
+    form: "onboarding",
+    show: renderOnboarding,
+    nameLabel: "Organization name",
+    slugLabel: "URL slug",
+    submitLabel: "Create organization",
+  },
+  {
+    form: "create organization",
+    show: () => {
+      renderWithQuery(<CreateOrgDialog open onOpenChange={noop} />);
+    },
+    nameLabel: "Organization name",
+    slugLabel: "Organization URL",
+    submitLabel: "Create organization",
+  },
+  {
+    form: "create project",
+    show: () => {
+      renderWithQuery(
+        <Dialog open>
+          <DialogContent>
+            <CreateProjectFormContent orgId="org-1" onSuccess={noop} />
+          </DialogContent>
+        </Dialog>,
+      );
+    },
+    nameLabel: "Project name",
+    slugLabel: "Slug",
+    submitLabel: "Create project",
+  },
+])("$form: slug filled from the name", ({ show, nameLabel, slugLabel, submitLabel }) => {
+  const open = async () => {
+    show();
+    return {
+      name: await screen.findByRole("textbox", { name: nameLabel }),
+      slug: screen.getByRole("textbox", { name: slugLabel }),
+      submit: screen.getByRole("button", { name: submitLabel }),
+    };
+  };
 
-const SettingsTestForm = () => {
-  const slugEdited = useRef(false);
-  const form = useForm({
-    defaultValues: { name: "Existing Org", slug: "existing-org" },
-    onSubmit: async () => {},
+  it("follows the name as it is typed, without an early error", async () => {
+    const { name, slug } = await open();
+
+    await userEvent.type(name, "A");
+    expect(slug).toHaveValue("a");
+    expect(screen.queryByText(/slug must be/iu)).not.toBeInTheDocument();
+
+    await userEvent.type(name, "cme Inc.");
+    expect(slug).toHaveValue("acme-inc");
   });
 
-  return (
-    <form>
-      <form.Field name="name">
-        {(field) => (
-          <div>
-            <label htmlFor="st-name">Organization name</label>
-            <input
-              id="st-name"
-              value={field.state.value}
-              onChange={(event) => {
-                field.handleChange(event.target.value);
-                if (!slugEdited.current) {
-                  form.setFieldValue("slug", generateSlug(event.target.value), {
-                    dontUpdateMeta: true,
-                    dontValidate: true,
-                  });
-                }
-              }}
-            />
-          </div>
-        )}
-      </form.Field>
-      <form.Field name="slug">
-        {(field) => (
-          <div>
-            <label htmlFor="st-slug">URL slug</label>
-            <input
-              id="st-slug"
-              value={field.state.value}
-              onChange={(event) => {
-                field.handleChange(event.target.value);
-                slugEdited.current = event.target.value !== "";
-              }}
-              onBlur={field.handleBlur}
-            />
-          </div>
-        )}
-      </form.Field>
-    </form>
-  );
-};
+  it("stops following once the slug is edited, and starts again when it is cleared", async () => {
+    const { name, slug } = await open();
 
-// ── Create project pattern: name → slug (ref guard) ───────────
+    await userEvent.type(slug, "custom-slug");
+    await userEvent.type(name, "Acme");
+    expect(slug).toHaveValue("custom-slug");
 
-const CreateProjectTestForm = () => {
-  const slugEdited = useRef(false);
-  const form = useForm({
-    defaultValues: { name: "", slug: "" },
-    onSubmit: async () => {},
+    await userEvent.clear(slug);
+    await userEvent.clear(name);
+    await userEvent.type(name, "Beta Corp");
+    expect(slug).toHaveValue("beta-corp");
   });
 
-  return (
-    <form>
-      <form.Field name="name">
-        {(field) => (
-          <div>
-            <label htmlFor="cp-name">Project name</label>
-            <input
-              id="cp-name"
-              value={field.state.value}
-              onChange={(event) => {
-                const name = event.target.value;
-                field.handleChange(name);
-                if (!slugEdited.current) {
-                  form.setFieldValue("slug", generateSlug(name), {
-                    dontUpdateMeta: true,
-                    dontValidate: true,
-                  });
-                }
-              }}
-            />
-          </div>
-        )}
-      </form.Field>
-      <form.Field name="slug">
-        {(field) => (
-          <div>
-            <label htmlFor="cp-slug">Slug</label>
-            <input
-              id="cp-slug"
-              value={field.state.value}
-              onChange={(event) => {
-                field.handleChange(event.target.value);
-                slugEdited.current = event.target.value !== "";
-              }}
-            />
-          </div>
-        )}
-      </form.Field>
-    </form>
-  );
-};
+  it("sends the name without the spaces around it, and refuses only spaces", async () => {
+    const sent = vi.fn<(input: unknown) => void>();
+    // Refused, so that the form does not go on to the next page.
+    createOrganization.mockImplementation(async (input) => {
+      sent(input);
+      return { data: null, error: { message: "Taken", status: 400 } };
+    });
+    mockFetch({
+      "POST /api/projects": async (request) => {
+        sent(await request.json());
+        return new Response("Taken", { status: 409 });
+      },
+    });
+    const { name, slug, submit } = await open();
 
-// ── Tests ───────────────────────────────────────────────────────
+    await userEvent.type(slug, "my-app");
+    await userEvent.type(name, "  ");
+    await userEvent.click(submit);
+    expect(screen.getByText("Name must be at least 2 characters")).toBeInTheDocument();
 
-describe("onboarding: name to slug sync", () => {
-  it("typing name auto-generates slug", async () => {
-    const user = userEvent.setup();
-    render(<OnboardingTestForm />);
-
-    await user.type(screen.getByLabelText("Organization name"), "Acme Inc.");
-
-    expect(screen.getByLabelText<HTMLInputElement>("URL slug").value).toBe("acme-inc");
+    await userEvent.type(name, "My app ");
+    await userEvent.tab();
+    await userEvent.click(submit);
+    await waitFor(() => {
+      expect(sent).toHaveBeenCalledTimes(1);
+    });
+    expect(sent).toHaveBeenCalledWith(expect.objectContaining({ name: "My app", slug: "my-app" }));
   });
 
-  it("manually editing slug stops auto-generation", async () => {
-    const user = userEvent.setup();
-    render(<OnboardingTestForm />);
+  it("drops the error of an empty slug that the name then fills", async () => {
+    const { name, slug, submit } = await open();
 
-    // Type name first
-    await user.type(screen.getByLabelText("Organization name"), "Acme");
-    expect(screen.getByLabelText<HTMLInputElement>("URL slug").value).toBe("acme");
+    await userEvent.click(name);
+    await userEvent.click(slug);
+    await userEvent.click(name);
+    expect(screen.getByText("Slug must be at least 2 characters")).toBeInTheDocument();
+    expect(submit).toBeDisabled();
 
-    // Manually edit slug
-    const slugInput = screen.getByLabelText("URL slug");
-    await user.clear(slugInput);
-    await user.type(slugInput, "custom-slug");
-
-    // Change name again — slug should NOT change
-    const nameInput = screen.getByLabelText("Organization name");
-    await user.clear(nameInput);
-    await user.type(nameInput, "New Name");
-
-    expect(screen.getByLabelText<HTMLInputElement>("URL slug").value).toBe("custom-slug");
+    await userEvent.type(name, "Acme");
+    await userEvent.tab();
+    expect(slug).toHaveValue("acme");
+    expect(screen.queryByText(/slug must be/iu)).not.toBeInTheDocument();
+    expect(submit).toBeEnabled();
   });
 
-  it("clearing slug re-enables auto-generation", async () => {
-    const user = userEvent.setup();
-    render(<OnboardingTestForm />);
+  it("drops the error of a slug that was too long once the name is shortened", async () => {
+    const { name, submit } = await open();
 
-    // Type name
-    await user.type(screen.getByLabelText("Organization name"), "Acme");
+    await userEvent.type(name, "a".repeat(49));
+    await userEvent.click(submit);
+    await screen.findByText("Slug must be at most 48 characters");
 
-    // Manually edit slug then clear it
-    const slugInput = screen.getByLabelText("URL slug");
-    await user.type(slugInput, "x");
-    await user.clear(slugInput);
-
-    // Type new name — slug should auto-fill again
-    const nameInput = screen.getByLabelText("Organization name");
-    await user.clear(nameInput);
-    await user.type(nameInput, "Beta Corp");
-
-    expect(screen.getByLabelText<HTMLInputElement>("URL slug").value).toBe("beta-corp");
-  });
-});
-
-describe("settings: name to slug sync", () => {
-  it("typing name auto-generates slug when slug untouched", async () => {
-    const user = userEvent.setup();
-    render(<SettingsTestForm />);
-
-    const nameInput = screen.getByLabelText("Organization name");
-    await user.clear(nameInput);
-    await user.type(nameInput, "New Org Name");
-
-    expect(screen.getByLabelText<HTMLInputElement>("URL slug").value).toBe("new-org-name");
-  });
-
-  it("manually editing slug stops auto-generation", async () => {
-    const user = userEvent.setup();
-    render(<SettingsTestForm />);
-
-    // Manually edit slug
-    const slugInput = screen.getByLabelText("URL slug");
-    await user.clear(slugInput);
-    await user.type(slugInput, "my-custom-slug");
-
-    // Change name — slug should NOT change
-    const nameInput = screen.getByLabelText("Organization name");
-    await user.clear(nameInput);
-    await user.type(nameInput, "Something Else");
-
-    expect(screen.getByLabelText<HTMLInputElement>("URL slug").value).toBe("my-custom-slug");
-  });
-
-  it("clearing slug re-enables auto-generation", async () => {
-    const user = userEvent.setup();
-    render(<SettingsTestForm />);
-
-    // Type in slug then clear it
-    const slugInput = screen.getByLabelText("URL slug");
-    await user.type(slugInput, "x");
-    await user.clear(slugInput);
-
-    // Type new name
-    const nameInput = screen.getByLabelText("Organization name");
-    await user.clear(nameInput);
-    await user.type(nameInput, "Fresh Org");
-
-    expect(screen.getByLabelText<HTMLInputElement>("URL slug").value).toBe("fresh-org");
-  });
-});
-
-describe("create project: name to slug sync", () => {
-  it("typing name auto-generates slug", async () => {
-    const user = userEvent.setup();
-    render(<CreateProjectTestForm />);
-
-    await user.type(screen.getByLabelText("Project name"), "My App");
-
-    expect(screen.getByLabelText<HTMLInputElement>("Slug").value).toBe("my-app");
-  });
-
-  it("manually editing slug stops auto-generation", async () => {
-    const user = userEvent.setup();
-    render(<CreateProjectTestForm />);
-
-    await user.type(screen.getByLabelText("Slug"), "custom-pkg");
-    await user.type(screen.getByLabelText("Project name"), "New App");
-
-    expect(screen.getByLabelText<HTMLInputElement>("Slug").value).toBe("custom-pkg");
-  });
-
-  it("clearing slug re-enables auto-generation", async () => {
-    const user = userEvent.setup();
-    render(<CreateProjectTestForm />);
-
-    const slugInput = screen.getByLabelText("Slug");
-    await user.type(slugInput, "temp-pkg");
-    await user.clear(slugInput);
-
-    await user.type(screen.getByLabelText("Project name"), "Fresh App");
-
-    expect(screen.getByLabelText<HTMLInputElement>("Slug").value).toBe("fresh-app");
+    await userEvent.type(name, "{Backspace}");
+    expect(screen.queryByText(/slug must be/iu)).not.toBeInTheDocument();
+    expect(submit).toBeEnabled();
   });
 });

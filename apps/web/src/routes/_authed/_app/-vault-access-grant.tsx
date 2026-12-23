@@ -20,22 +20,31 @@ import {
 import { toast } from "@better-update/ui/components/toast";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
+import { QueryErrorState } from "../../../components/query-error-state";
 import { TablePanel } from "../../../components/table-panel";
 import { CopyableMono } from "../../../lib/copy-button";
 import { PRIMARY_COLUMN_CLASS } from "../../../lib/data-table";
 import { useEnvVault } from "../../../lib/env-vault/use-env-vault";
 import { RelativeTime } from "../../../lib/relative-time";
 import { useApiMutation } from "../../../lib/use-api-mutation";
+import { membersQueryOptions } from "../../../queries/org";
+import { buildRecipientOwners } from "./-vault-access-utils";
 import { EnvVaultUnlockDialog } from "./environment-variables/-env-vault-unlock-dialog";
 
 import type { UnlockedEnvVault } from "../../../lib/env-vault/use-env-vault";
+import type { RecipientOwner } from "./-vault-access-utils";
 
 interface PendingAccountKey {
   readonly id: string;
   readonly agePublicKey: string;
   readonly fingerprint: string;
   readonly createdAt: string;
+  readonly owner: RecipientOwner;
 }
+
+// A key whose member is not in the list: still named as what it is, so nobody
+// grants the vault to a bare fingerprint without noticing.
+const UNKNOWN_MEMBER: RecipientOwner = { name: "Unknown member" };
 
 const GrantButton = ({
   orgId,
@@ -66,7 +75,7 @@ const GrantButton = ({
       });
     },
     onSuccess: async () => {
-      toast.success("Env access granted");
+      toast.success(`Env access granted to ${target.owner.name}`);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: envVaultWrapsQueryKey(orgId) }),
         queryClient.invalidateQueries({ queryKey: accountKeysQueryKey(orgId) }),
@@ -78,6 +87,7 @@ const GrantButton = ({
     <Button
       variant="primary"
       size="sm"
+      aria-label={`Grant env access to ${target.owner.name}`}
       onClick={() => {
         grantMutation.mutate();
       }}
@@ -100,7 +110,8 @@ const PendingGrantsTable = ({
   <Table className="[&_th]:whitespace-nowrap">
     <TableHeader>
       <TableRow>
-        <TableHead className={PRIMARY_COLUMN_CLASS}>Account key</TableHead>
+        <TableHead className={PRIMARY_COLUMN_CLASS}>Member</TableHead>
+        <TableHead>Account key</TableHead>
         <TableHead>Enrolled</TableHead>
         <TableHead className="text-right">Action</TableHead>
       </TableRow>
@@ -109,6 +120,14 @@ const PendingGrantsTable = ({
       {pending.map((key) => (
         <TableRow key={key.id}>
           <TableCell className={PRIMARY_COLUMN_CLASS}>
+            <div className="flex min-w-0 flex-col">
+              <span className="truncate font-medium">{key.owner.name}</span>
+              {key.owner.detail ? (
+                <span className="text-kumo-subtle truncate text-xs">{key.owner.detail}</span>
+              ) : null}
+            </div>
+          </TableCell>
+          <TableCell>
             <CopyableMono value={key.fingerprint} label="Fingerprint" />
           </TableCell>
           <TableCell className="text-kumo-subtle">
@@ -126,27 +145,42 @@ const PendingGrantsTable = ({
 const PendingGrants = ({ orgId, unlocked }: { orgId: string; unlocked: UnlockedEnvVault }) => {
   const accountKeysQuery = useQuery(accountKeysQueryOptions(orgId));
   const wrapsQuery = useQuery(envVaultWrapsQueryOptions(orgId));
+  const membersQuery = useQuery(membersQueryOptions(orgId));
 
-  if (accountKeysQuery.isPending || wrapsQuery.isPending) {
-    return (
+  // Who still waits for access, and whose key it is, takes all three answers:
+  // without one of them a list here would be a guess to grant the vault on.
+  if (!accountKeysQuery.data || !wrapsQuery.data || !membersQuery.data) {
+    const failed = [accountKeysQuery, wrapsQuery, membersQuery].filter(
+      (query) => query.isLoadingError,
+    );
+    const [firstFailed] = failed;
+    return firstFailed ? (
+      <QueryErrorState
+        error={firstFailed.error}
+        onRetry={async () => Promise.all(failed.map(async (query) => query.refetch()))}
+        isFrameless
+      />
+    ) : (
       <div className="text-kumo-subtle flex items-center gap-2 p-4 text-sm">
         <Loader size="sm" /> Loading enrolled account keys…
       </div>
     );
   }
 
+  const { memberByUserId } = buildRecipientOwners(membersQuery.data, []);
   const granted = new Set(
-    (wrapsQuery.data?.recipients ?? [])
+    wrapsQuery.data.recipients
       .filter((recipient) => recipient.recipientKind === "account")
       .map((recipient) => recipient.recipientId),
   );
-  const pending: PendingAccountKey[] = (accountKeysQuery.data?.items ?? [])
+  const pending: PendingAccountKey[] = accountKeysQuery.data.items
     .filter((key) => !granted.has(key.id))
     .map((key) => ({
       id: key.id,
       agePublicKey: key.agePublicKey,
       fingerprint: key.fingerprint,
       createdAt: key.createdAt,
+      owner: memberByUserId.get(key.userId) ?? UNKNOWN_MEMBER,
     }));
 
   if (pending.length === 0) {

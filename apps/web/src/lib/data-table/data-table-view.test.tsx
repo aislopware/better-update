@@ -1,10 +1,15 @@
+import { setTimeout as sleep } from "node:timers/promises";
+
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 
 import { DataTableView } from "./data-table-view";
 import { useDataTable } from "./table-features";
+import { useRowDialog } from "./use-row-dialog";
 
 import type { FilteredEmptyProps } from "./list-empty-state";
+import type { ListPaginationFooter } from "./list-footer";
 import type { DataTableColumnDef } from "./table-features";
 
 interface TestRow {
@@ -47,13 +52,15 @@ const TestTable = ({
   linked = false,
   emptyMessage,
   filteredEmpty,
+  pagination,
 }: {
   data?: TestRow[];
   linked?: boolean;
   emptyMessage?: string;
   filteredEmpty?: FilteredEmptyProps;
+  pagination?: ListPaginationFooter;
 }) => {
-  const table = useDataTable({ data, columns });
+  const table = useDataTable({ data, getRowId: (row) => row.id, columns });
   return (
     <DataTableView
       table={table}
@@ -69,11 +76,164 @@ const TestTable = ({
       }
       emptyMessage={emptyMessage}
       filteredEmpty={filteredEmpty}
+      pagination={pagination}
     />
   );
 };
 
+/** Stands in for a row menu: what is open lives in the row, as on every list. */
+const RowDialog = ({ name }: { name: string }) => {
+  const [open, setOpen] = useState(false);
+  return open ? (
+    <dialog open>Rename {name}</dialog>
+  ) : (
+    <button
+      type="button"
+      onClick={() => {
+        setOpen(true);
+      }}
+    >
+      Rename {name}
+    </button>
+  );
+};
+
+// Built anew on every render, as by a page whose columns close over ids.
+const dialogColumns = (): DataTableColumnDef<TestRow>[] => [
+  { id: "actions", header: "", cell: ({ row }) => <RowDialog name={row.original.name} /> },
+];
+
+const TableWithDialogs = ({ data }: { data: TestRow[] }) => {
+  const table = useDataTable({ data, getRowId: (row) => row.id, columns: dialogColumns() });
+  return <DataTableView table={table} columnsCount={1} />;
+};
+
+/** A row's menu item, whose dialog the table renders. */
+const HostedDialogButton = ({ name }: { name: string }) => {
+  const openDialog = useRowDialog();
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        openDialog(`rename:${name}`, ({ open, onOpenChange }) => (
+          <dialog open={open} aria-label={`Rename ${name}`}>
+            <input aria-label="Name" />
+            <button
+              type="button"
+              onClick={() => {
+                setTimeout(() => {
+                  onOpenChange(false);
+                }, 20);
+              }}
+            >
+              Save
+            </button>
+          </dialog>
+        ));
+      }}
+    >
+      Rename {name}
+    </button>
+  );
+};
+
+const hostedColumns: DataTableColumnDef<TestRow>[] = [
+  { id: "actions", header: "", cell: ({ row }) => <HostedDialogButton name={row.original.name} /> },
+];
+
+const TableWithHostedDialogs = ({ data }: { data: TestRow[] }) => {
+  const table = useDataTable({ data, getRowId: (row) => row.id, columns: hostedColumns });
+  return <DataTableView table={table} columnsCount={1} />;
+};
+
+const pendingColumns = (pendingId: string): DataTableColumnDef<TestRow>[] => [
+  {
+    id: "state",
+    header: "State",
+    cell: ({ row }) => <span>{row.original.id === pendingId ? "Pending" : "Idle"}</span>,
+  },
+];
+
+const PendingTable = ({ pendingId }: { pendingId: string }) => {
+  const table = useDataTable({
+    data: sampleRows,
+    getRowId: (row) => row.id,
+    columns: pendingColumns(pendingId),
+  });
+  return <DataTableView table={table} columnsCount={1} />;
+};
+
 describe(DataTableView, () => {
+  it("keeps an open row dialog on its own row when a refetch moves the row", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(<TableWithDialogs data={sampleRows} />);
+    await user.click(screen.getByRole("button", { name: "Rename First" }));
+
+    rerender(
+      <TableWithDialogs
+        data={[{ id: "upd_000", name: "Newer", count: 1, note: null }, ...sampleRows]}
+      />,
+    );
+
+    expect(screen.getByRole("dialog")).toHaveTextContent("Rename First");
+    expect(screen.getByRole("button", { name: "Rename Newer" })).toBeInTheDocument();
+  });
+
+  it("keeps a dialog and its draft when its row leaves the page", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(<TableWithHostedDialogs data={sampleRows} />);
+    await user.click(screen.getByRole("button", { name: "Rename First" }));
+    await user.type(screen.getByLabelText("Name"), "Draft");
+
+    rerender(<TableWithHostedDialogs data={sampleRows.slice(1)} />);
+
+    expect(screen.queryByRole("button", { name: "Rename First" })).not.toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "Rename First" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Name")).toHaveValue("Draft");
+  });
+
+  it("lets a dialog close itself late without closing the one opened after it", async () => {
+    const user = userEvent.setup();
+    render(<TableWithHostedDialogs data={sampleRows} />);
+    await user.click(screen.getByRole("button", { name: "Rename First" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await user.click(screen.getByRole("button", { name: "Rename Second" }));
+
+    await sleep(40);
+
+    expect(screen.getByRole("dialog", { name: "Rename Second" })).toBeInTheDocument();
+  });
+
+  it("re-renders cells when only what the columns close over changes", () => {
+    const { rerender } = render(<PendingTable pendingId="none" />);
+    expect(screen.getAllByText("Idle")).toHaveLength(2);
+
+    rerender(<PendingTable pendingId="upd_123" />);
+
+    expect(screen.getAllByText("Pending")).toHaveLength(1);
+  });
+
+  it("claims no empty list while the count says there are rows on another page", () => {
+    const pagination = { page: 1, perPage: 20, entity: "builds", onChange: vi.fn<() => void>() };
+    const { rerender } = render(
+      <TestTable
+        data={[]}
+        emptyMessage="No builds yet."
+        pagination={{ ...pagination, totalCount: 20 }}
+      />,
+    );
+    expect(screen.queryByText("No builds yet.")).not.toBeInTheDocument();
+
+    rerender(
+      <TestTable
+        data={[]}
+        emptyMessage="No builds yet."
+        pagination={{ ...pagination, totalCount: 0 }}
+      />,
+    );
+    expect(screen.getByText("No builds yet.")).toBeInTheDocument();
+  });
+
   it("applies typed-cell presentation to id and numeric cells", () => {
     render(<TestTable />);
 

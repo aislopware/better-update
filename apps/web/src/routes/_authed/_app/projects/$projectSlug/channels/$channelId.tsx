@@ -52,12 +52,15 @@ const ChannelHeaderActions = ({
   channel,
   orgId,
   projectId,
+  projectSlug,
 }: {
   channel: Channel;
   orgId: string;
   projectId: string;
+  projectSlug: string;
 }) => {
   const queryClient = useQueryClient();
+  const navigate = Route.useNavigate();
   const togglePauseMutation = useApiMutation({
     mutationFn: async () =>
       channel.isPaused ? resumeChannel(channel.id) : pauseChannel(channel.id),
@@ -81,7 +84,14 @@ const ChannelHeaderActions = ({
         {channel.isPaused ? "Resume" : "Pause"}
       </Button>
       {channel.isBuiltin ? null : (
-        <DeleteChannelDialog channel={channel} orgId={orgId} projectId={projectId} />
+        <DeleteChannelDialog
+          channel={channel}
+          orgId={orgId}
+          projectId={projectId}
+          onDeleted={async () => {
+            await navigate({ to: "/projects/$projectSlug/channels", params: { projectSlug } });
+          }}
+        />
       )}
     </>
   );
@@ -152,7 +162,7 @@ const ChannelDetailBody = ({
             ) : null}
             {/* Paused / rolling out / live, in the same words the channels list
                 uses — a card of its own only restated the button beside it. */}
-            <span className="text-base font-normal">
+            <span className="text-base font-normal wrap-anywhere">
               <ChannelStatusBadge channel={channel} />
             </span>
           </>
@@ -169,11 +179,18 @@ const ChannelDetailBody = ({
             </span>
           </>
         }
-        actions={<ChannelHeaderActions channel={channel} orgId={orgId} projectId={projectId} />}
+        actions={
+          <ChannelHeaderActions
+            channel={channel}
+            orgId={orgId}
+            projectId={projectId}
+            projectSlug={projectSlug}
+          />
+        }
       />
 
       <div className="grid items-start gap-4 lg:grid-cols-[1.15fr_0.85fr]">
-        <div className="flex flex-col gap-4">
+        <div className="flex min-w-0 flex-col gap-4">
           <ChannelRolloutCard channel={channel} orgId={orgId} projectId={projectId} />
           <ChannelUpdatesCard
             projectSlug={projectSlug}

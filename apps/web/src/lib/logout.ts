@@ -1,49 +1,45 @@
 import type { QueryClient } from "@tanstack/react-query";
 
-import { authClient } from "./auth-client";
+import { listenToOtherTabs, postToOtherTabs } from "./auth-channel";
+import { authClient, rejectOnAuthClientError } from "./auth-client";
+import { clearEnvVaultSession } from "./env-vault/cache";
 
-const CHANNEL_NAME = "better-update-auth";
 const SIGNOUT_MESSAGE = "signout";
 
 const LOGIN_PATH = "/auth/login";
 
-const goToLogin = (): void => {
-  globalThis.location.assign(LOGIN_PATH);
+const goToLogin = (redirectTo?: string): void => {
+  globalThis.location.assign(
+    redirectTo === undefined
+      ? LOGIN_PATH
+      : `${LOGIN_PATH}?${new URLSearchParams({ redirectTo }).toString()}`,
+  );
 };
 
-const clearAuthQueries = (queryClient: QueryClient): void => {
+const clearLocalSession = (queryClient: QueryClient): void => {
+  clearEnvVaultSession();
   queryClient.removeQueries({ queryKey: ["auth"] });
 };
 
-const getChannel = (): BroadcastChannel | null =>
-  typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel(CHANNEL_NAME);
-
-export const logout = async (queryClient: QueryClient): Promise<void> => {
-  await authClient.signOut();
-  clearAuthQueries(queryClient);
-  const channel = getChannel();
-  if (channel) {
-    // eslint-disable-next-line unicorn/require-post-message-target-origin -- BroadcastChannel.postMessage takes no targetOrigin arg; rule is tuned for window.postMessage
-    channel.postMessage(SIGNOUT_MESSAGE);
-    channel.close();
-  }
-  goToLogin();
+/**
+ * End the session, then go to the login page. Rejects when the server did not
+ * end it: the cookie still works, so nothing may claim that the user is out.
+ *
+ * `redirectTo` is where the next sign-in lands, for "sign in again" prompts.
+ */
+export const logout = async (queryClient: QueryClient, redirectTo?: string): Promise<void> => {
+  // Before the request, so that a failed one cannot leave the vault key behind.
+  clearEnvVaultSession();
+  await rejectOnAuthClientError(authClient.signOut(), "Failed to sign out");
+  clearLocalSession(queryClient);
+  postToOtherTabs(SIGNOUT_MESSAGE);
+  goToLogin(redirectTo);
 };
 
-export const subscribeToSignoutBroadcast = (queryClient: QueryClient): (() => void) => {
-  const channel = getChannel();
-  if (!channel) {
-    return () => undefined;
-  }
-  const handler = (event: MessageEvent<unknown>): void => {
-    if (event.data === SIGNOUT_MESSAGE) {
-      clearAuthQueries(queryClient);
+export const subscribeToSignoutBroadcast = (queryClient: QueryClient): (() => void) =>
+  listenToOtherTabs((message) => {
+    if (message === SIGNOUT_MESSAGE) {
+      clearLocalSession(queryClient);
       goToLogin();
     }
-  };
-  channel.addEventListener("message", handler);
-  return () => {
-    channel.removeEventListener("message", handler);
-    channel.close();
-  };
-};
+  });

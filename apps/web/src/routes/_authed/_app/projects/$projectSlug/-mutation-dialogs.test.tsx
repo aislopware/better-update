@@ -1,4 +1,5 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { channelQueryKey } from "@better-update/api-client/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import type { BuildWithArtifact, Channel, Update } from "@better-update/api";
@@ -28,7 +29,6 @@ const { apiReactModule, apiReactMocks } = vi.hoisted(() => ({
           metadata: Record<string, unknown>;
           assets: never[];
           isRollback: true;
-          directiveBody: string;
         }) => Promise<void>
       >(),
     createChannel:
@@ -232,7 +232,7 @@ describe("mutation dialogs", () => {
     );
     const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
 
-    await confirmDeletion(user, "Release build");
+    await confirmDeletion(user, "build-1");
 
     await waitFor(() => {
       expect(apiReactMocks.deleteBuild).toHaveBeenCalledWith(build.id);
@@ -242,6 +242,42 @@ describe("mutation dialogs", () => {
       ["org", orgId, "projects", projectId, "builds"],
       ["org", orgId, "projects", projectId, "build-compatibility-matrix"],
     ]);
+  });
+
+  it("deleteBuildDialog asks for the id of a build with an empty message", async () => {
+    const user = userEvent.setup();
+    renderWithQuery(
+      <DeleteBuildDialog build={{ ...build, message: "" }} orgId={orgId} projectId={projectId} />,
+    );
+
+    await user.click(screen.getByRole("button"));
+
+    expect(screen.getByRole("button", { name: "Delete permanently" })).toBeDisabled();
+    expect(screen.getByPlaceholderText("build-1")).toBeInTheDocument();
+  });
+
+  it("deleteChannelDialog leaves the channel page before it drops the channel", async () => {
+    const user = userEvent.setup();
+    const detailKey = channelQueryKey(orgId, projectId, channel.id);
+    const seenOnLeave = vi.fn<(data: unknown) => void>();
+    const { queryClient } = renderWithQuery(
+      <DeleteChannelDialog
+        channel={channel}
+        orgId={orgId}
+        projectId={projectId}
+        onDeleted={async () => {
+          seenOnLeave(queryClient.getQueryData(detailKey));
+        }}
+      />,
+      { seedCache: [[detailKey, channel]] },
+    );
+
+    await confirmDeletion(user, channel.name);
+
+    await waitFor(() => {
+      expect(queryClient.getQueryData(detailKey)).toBeUndefined();
+    });
+    expect(seenOnLeave).toHaveBeenCalledWith(channel);
   });
 
   it("deleteChannelDialog invalidates channels and compatibility matrix", async () => {
@@ -393,6 +429,7 @@ describe("mutation dialogs", () => {
     const payload = apiReactMocks.createUpdate.mock.calls[0]?.[0];
     expect(payload).toStrictEqual(
       expect.objectContaining({
+        branchId: update.branchId,
         branch: "main",
         projectId,
         runtimeVersion: update.runtimeVersion,
@@ -402,15 +439,10 @@ describe("mutation dialogs", () => {
         assets: [],
         isRollback: true,
         groupId: expect.any(String),
-        directiveBody: expect.any(String),
       }),
     );
-    expect(JSON.parse(payload?.directiveBody ?? "")).toStrictEqual({
-      type: "rollBackToEmbedded",
-      parameters: {
-        commitTime: expect.any(String),
-      },
-    });
+    // The server dates it: this browser's clock may be behind the live update.
+    expect(payload).not.toHaveProperty("directiveBody");
 
     await expectInvalidation(invalidateSpy, [
       ["org", orgId, "projects", projectId, "updates"],
@@ -418,5 +450,44 @@ describe("mutation dialogs", () => {
     ]);
 
     expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("rollbackToEmbeddedDialog publishes one rollback for a double click", async () => {
+    apiReactMocks.createUpdate.mockReturnValue(new Promise<void>(() => {}));
+    renderWithQuery(
+      <RollbackToEmbeddedDialog
+        update={update}
+        branchName="main"
+        orgId={orgId}
+        projectId={projectId}
+        open
+        onOpenChange={vi.fn<(open: boolean) => void>()}
+      />,
+    );
+    const button = screen.getByRole("button", { name: "Create rollback" });
+
+    // One `act`, so both clicks land before React disables the button.
+    await act(async () => {
+      button.click();
+      button.click();
+    });
+
+    expect(apiReactMocks.createUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("deleteBranchDialog sends one request for a double click", async () => {
+    const user = userEvent.setup();
+    apiReactMocks.deleteBranch.mockReturnValue(new Promise<void>(() => {}));
+    renderWithQuery(<DeleteBranchDialog branch={branch} orgId={orgId} projectId={projectId} />);
+    await user.click(screen.getByRole("button"));
+    await user.type(screen.getByPlaceholderText(branch.name), branch.name);
+    const button = screen.getByRole("button", { name: "Delete permanently" });
+
+    await act(async () => {
+      button.click();
+      button.click();
+    });
+
+    expect(apiReactMocks.deleteBranch).toHaveBeenCalledTimes(1);
   });
 });

@@ -277,11 +277,18 @@ const AndroidSection = ({
   projectId: string;
   projectSlug: string;
 }) => {
-  const { data } = useSuspenseQuery(androidApplicationIdentifiersQueryOptions(orgId, projectId));
+  // The keystores are for the cells below: asked for here, with the identifiers,
+  // they are in the cache by the time a row reads them.
+  const [{ data }] = useSuspenseQueries({
+    queries: [
+      androidApplicationIdentifiersQueryOptions(orgId, projectId),
+      androidUploadKeystoresQueryOptions(orgId),
+    ],
+  });
   const { items } = data;
 
   // Every identifier's groups are fetched here, in one parallel batch, so the
-  // cells below read warm cache instead of suspending row by row.
+  // cells read warm cache instead of suspending row by row.
   useSuspenseQueries({
     queries: items.map((item) => androidBuildCredentialsQueryOptions(orgId, item.id)),
   });
@@ -291,6 +298,7 @@ const AndroidSection = ({
   const tableData = [...pagination.pageItems];
   const table = useDataTable({
     data: tableData,
+    getRowId: (identifier) => identifier.id,
     columns: [...columns],
     enableSorting: false,
   });
@@ -333,8 +341,9 @@ const IosSection = ({
   projectId: string;
   projectSlug: string;
 }) => {
-  const { data } = useSuspenseQuery(iosBundleConfigurationsQueryOptions(orgId, projectId));
-  const { data: teamsResult } = useSuspenseQuery(appleTeamsQueryOptions(orgId));
+  const [{ data }, { data: teamsResult }] = useSuspenseQueries({
+    queries: [iosBundleConfigurationsQueryOptions(orgId, projectId), appleTeamsQueryOptions(orgId)],
+  });
 
   const groups = groupIosConfigs(data.items);
   const pagination = useClientPagination(groups, "bundle identifier");
@@ -342,6 +351,7 @@ const IosSection = ({
   const tableData = [...pagination.pageItems];
   const table = useDataTable({
     data: tableData,
+    getRowId: (group) => group.bundleIdentifier,
     columns: [...columns],
     enableSorting: false,
   });

@@ -18,12 +18,14 @@ import { UserPlusIcon } from "@phosphor-icons/react";
 import { useForm } from "@tanstack/react-form";
 import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { z } from "zod/v4";
+import { z } from "zod";
 
 import type { ProjectMemberRoleValue } from "@better-update/api-client/react";
 
+import { ConfirmDialog } from "../../../components/confirm-dialog";
 import { getFieldError, onPicked } from "../../../lib/form-utils";
 import { safeSubmit, useApiMutation } from "../../../lib/use-api-mutation";
+import { useFormDialog } from "../../../lib/use-form-dialog";
 import { invitationsQueryOptions } from "../../../queries/org";
 import { ProjectGrantsSection } from "./-invite-project-access";
 
@@ -34,7 +36,7 @@ import type { ProjectGrantDraft } from "./-invite-project-access";
 export { PROJECT_ROLE_LABELS } from "./-invite-project-access";
 export type { ProjectGrantDraft } from "./-invite-project-access";
 
-const emailSchema = z.string().check(z.email("Please enter a valid email"));
+const emailSchema = z.email("Please enter a valid email");
 
 export type InviteOrgRole = "member" | "admin";
 
@@ -227,66 +229,63 @@ export const InviteDialog = ({
   canGrantAllProjects: boolean;
 }) => {
   const [open, setOpen] = useState(false);
-  const [resetKey, setResetKey] = useState(0);
+  const { formKey, closeAfterSubmit, handleOpenChangeComplete } = useFormDialog(setOpen);
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={setOpen}
-      onOpenChangeComplete={(next) => {
-        if (!next) {
-          setResetKey((prev) => prev + 1);
-        }
-      }}
-    >
+    <Dialog open={open} onOpenChange={setOpen} onOpenChangeComplete={handleOpenChangeComplete}>
       <DialogTrigger render={<Button variant="primary" icon={<UserPlusIcon weight="bold" />} />}>
         Invite member
       </DialogTrigger>
       <DialogContent size="lg">
         <DialogHeader>
           <DialogTitle>Invite a member</DialogTitle>
-          <DialogDescription>Send an invitation to join your organization.</DialogDescription>
+          <DialogDescription>
+            Send an invitation to join your organization. It replaces a pending invitation to the
+            same address.
+          </DialogDescription>
         </DialogHeader>
         <InviteFormContent
-          key={resetKey}
+          key={formKey}
           orgId={orgId}
           isOwner={isOwner}
           canGrantAllProjects={canGrantAllProjects}
-          onSuccess={() => {
-            setOpen(false);
-          }}
+          onSuccess={closeAfterSubmit}
         />
       </DialogContent>
     </Dialog>
   );
 };
 
+/** Open while `memberName` is set. */
 export const RemoveDialog = ({
-  open,
-  onOpenChange,
+  memberName,
+  onClose,
   onConfirm,
   isRemoving,
 }: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
+  memberName: string | null;
+  onClose: () => void;
   onConfirm: () => void;
   isRemoving: boolean;
-}) => (
-  <Dialog open={open} onOpenChange={onOpenChange}>
-    <DialogContent>
-      <DialogHeader>
-        <DialogTitle>Remove member</DialogTitle>
-        <DialogDescription>
-          Are you sure you want to remove this member? They will lose access to the organization
-          immediately.
-        </DialogDescription>
-      </DialogHeader>
-      <DialogFooter>
-        <DialogClose render={<Button variant="secondary" />}>Cancel</DialogClose>
-        <Button variant="destructive" onClick={onConfirm} loading={isRemoving}>
-          Remove
-        </Button>
-      </DialogFooter>
-    </DialogContent>
-  </Dialog>
-);
+}) => {
+  // The question keeps its name while the dialog fades out.
+  const [lastName, setLastName] = useState(memberName);
+  if (memberName !== null && memberName !== lastName) {
+    setLastName(memberName);
+  }
+  return (
+    <ConfirmDialog
+      open={memberName !== null}
+      onOpenChange={(open) => {
+        if (!open) {
+          onClose();
+        }
+      }}
+      title="Remove member"
+      description={`Remove ${lastName} from the organization? They lose access immediately.`}
+      confirmLabel="Remove"
+      onConfirm={onConfirm}
+      isPending={isRemoving}
+    />
+  );
+};

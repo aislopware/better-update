@@ -14,16 +14,17 @@ import { E2E_BROWSER_WS_ENV, E2E_WEB_URL_ENV } from "../helpers/e2e-shared-env";
 const WEB_DIR = path.resolve(import.meta.dirname, "../..");
 const WEB_PORT = 6780;
 
+const webResponds = async (): Promise<boolean> =>
+  fetch(`http://127.0.0.1:${String(WEB_PORT)}/`).then(
+    (response) => response.ok,
+    () => false,
+  );
+
 const waitForWeb = async () => {
   const deadline = Date.now() + 30_000;
 
   const poll = async (): Promise<void> => {
-    const ready = await fetch(`http://127.0.0.1:${String(WEB_PORT)}/`).then(
-      (response) => response.ok,
-      () => false,
-    );
-
-    if (ready) {
+    if (await webResponds()) {
       return;
     }
 
@@ -45,7 +46,29 @@ const waitForChildExit = async (child: ReturnType<typeof spawn>): Promise<void> 
   await Promise.race([once(child, "exit"), sleep(3000)]);
 };
 
+const failOnExit = async (child: ReturnType<typeof spawn>): Promise<never> => {
+  const [code] = await once(child, "exit");
+  throw new Error(`Web dev server exited with code ${String(code)} before it was ready`);
+};
+
+const stopWeb = async (child: ReturnType<typeof spawn>): Promise<void> => {
+  if (!child.pid) {
+    return;
+  }
+  try {
+    process.kill(-child.pid, "SIGKILL");
+  } catch {
+    child.kill("SIGKILL");
+  }
+  await waitForChildExit(child);
+};
+
 const startStack = async (): Promise<() => Promise<void>> => {
+  // Without this the suite would run against whatever already holds the port.
+  if (await webResponds()) {
+    throw new Error(`Port ${String(WEB_PORT)} already serves a page; stop that dev server first`);
+  }
+
   // ── API Worker (wrangler test harness: D1 migrations + real HTTP port) ──
   // better-auth's baseURL — and therefore the only trusted Origin — must be the
   // web origin, because every request the browser and the API tests make
@@ -56,7 +79,18 @@ const startStack = async (): Promise<() => Promise<void>> => {
   // ── Vite dev server ────────────────────────────────────────────────────
   const webDev = spawn(
     "bun",
-    ["x", "vite", "--host", "127.0.0.1", "--port", String(WEB_PORT), "--strictPort"],
+    [
+      "x",
+      "vite",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      String(WEB_PORT),
+      "--strictPort",
+      // Vite refuses a second `vite dev` for the same root, config and mode, and
+      // a developer may have one open on another port.
+      "--bypass-lock",
+    ],
     {
       cwd: WEB_DIR,
       detached: true,
@@ -68,14 +102,24 @@ const startStack = async (): Promise<() => Promise<void>> => {
         API_URL: apiBaseUrl,
         // Clear portless domain VITE_API_URL so E2E hits the local worker via proxy.
         VITE_API_URL: "",
+        // The inspector port is fixed, so a second dev server could not bind it.
+        WEB_INSPECTOR: "0",
       },
-      stdio: "pipe",
+      stdio: ["ignore", "ignore", "inherit"],
     },
   );
-  await waitForWeb();
 
   // ── Chromium ───────────────────────────────────────────────────────────
-  const browserServer: BrowserServer = await chromium.launchServer();
+  let browserServer: BrowserServer;
+  try {
+    await Promise.race([waitForWeb(), failOnExit(webDev)]);
+    browserServer = await chromium.launchServer();
+  } catch (error) {
+    // Vite is detached, so it would outlive a failed setup and hold the port.
+    await stopWeb(webDev);
+    await stack.stop();
+    throw error;
+  }
 
   // ── Publish the stack for the test workers ─────────────────────────────
   // `process.env`, not a file on disk: vitest snapshots it when it forks each
@@ -88,16 +132,7 @@ const startStack = async (): Promise<() => Promise<void>> => {
   return async () => {
     await browserServer.close();
 
-    const child = webDev;
-    if (child.pid) {
-      try {
-        process.kill(-child.pid, "SIGKILL");
-      } catch {
-        child.kill("SIGKILL");
-      }
-      await waitForChildExit(child);
-    }
-
+    await stopWeb(webDev);
     await stack.stop();
   };
 };

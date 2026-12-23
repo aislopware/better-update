@@ -82,14 +82,18 @@ const AnalyticsSkeleton = () => (
  * same thing: until a device checks in there is nothing to plot, and a project
  * that has never been published to is the common case for that.
  */
-const AnalyticsEmpty = () => (
+const AnalyticsEmpty = ({ desktopUnavailable }: { desktopUnavailable: boolean }) => (
   <Empty
     // A section of the page, not the whole of it: the compact size keeps the
     // sentence from opening a screen of white under the lists above it.
     size="sm"
     icon={<ChartLineUpIcon className="text-kumo-inactive size-8" />}
     title="No analytics in this period"
-    description="Adoption, platform split and request traffic appear here once devices running this project check in for updates."
+    description={
+      desktopUnavailable
+        ? "No device checked in for OTA updates. The server could not query desktop update feeds, so desktop traffic is unknown."
+        : "Adoption, platform split and request traffic appear here once devices running this project check in for updates."
+    }
   />
 );
 
@@ -98,11 +102,11 @@ const AnalyticsEmpty = () => (
  * the "nothing yet" sentence would go — reading zeros as no traffic when the
  * server never got an answer is the mistake this exists to prevent.
  */
-const AnalyticsUnavailable = () => (
+const AnalyticsUnavailable = ({ title }: { title: string }) => (
   <Empty
     size="sm"
     icon={<ChartLineUpIcon className="text-kumo-inactive size-8" />}
-    title="Analytics unavailable"
+    title={title}
     description={ANALYTICS_UNAVAILABLE_MESSAGE}
   />
 );
@@ -112,29 +116,37 @@ const AnalyticsCharts = ({ orgId, projectId, search, onSearchChange }: Analytics
   const status = useAnalyticsStatus(orgId, projectId, period);
 
   if (status.kind === "unavailable") {
-    return <AnalyticsUnavailable />;
+    return <AnalyticsUnavailable title="Analytics unavailable" />;
   }
 
   if (status.kind === "empty") {
-    return <AnalyticsEmpty />;
+    return <AnalyticsEmpty desktopUnavailable={status.desktopUnavailable} />;
   }
 
-  const desktopCard = status.desktop ? (
-    <Card>
-      <CardHeader>
-        <CardTitle>Desktop updates</CardTitle>
-        <CardDescription>Update-feed checks by app version, and downloads</CardDescription>
-      </CardHeader>
-      <CardContent>
-        <Suspense fallback={chartSkeleton}>
-          <DesktopUpdatesChart orgId={orgId} projectId={projectId} period={period} />
-        </Suspense>
-      </CardContent>
-    </Card>
-  ) : null;
+  const desktopCard =
+    status.desktop === "data" ? (
+      <Card>
+        <CardHeader>
+          <CardTitle>Desktop updates</CardTitle>
+          <CardDescription>Update-feed checks by app version, and downloads</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <Suspense fallback={chartSkeleton}>
+            <DesktopUpdatesChart orgId={orgId} projectId={projectId} period={period} />
+          </Suspense>
+        </CardContent>
+      </Card>
+    ) : null;
 
-  if (!status.ota) {
-    return <div className={GRID_CLASS}>{desktopCard}</div>;
+  if (status.ota !== "data") {
+    return (
+      <div className="flex flex-col gap-4">
+        <div className={GRID_CLASS}>{desktopCard}</div>
+        {status.ota === "unavailable" ? (
+          <AnalyticsUnavailable title="OTA update analytics unavailable" />
+        ) : null}
+      </div>
+    );
   }
 
   return (

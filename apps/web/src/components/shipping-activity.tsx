@@ -10,6 +10,7 @@ import { echarts } from "../lib/echarts";
 import { formatChartDate, formatChartUtcDate } from "../lib/format-date";
 import { compactNumber, numberFormatter } from "../lib/format-number";
 import { useTheme } from "../lib/use-theme";
+import { QueryErrorState } from "./query-error-state";
 
 /**
  * How much shipping happened, day by day.
@@ -194,6 +195,7 @@ const ActivityChart = ({
 
 const chartSkeleton = <Skeleton className="h-44 w-full rounded-md" />;
 const railChartSkeleton = <Skeleton className="h-30 w-full rounded-md" />;
+const metricSkeleton = <Skeleton className="h-6 w-12 rounded" />;
 
 interface ActivityResult {
   readonly series: readonly ActivityPoint[];
@@ -201,30 +203,26 @@ interface ActivityResult {
   readonly totalBuilds: number;
 }
 
-/** The two figures the chart is drawn from, in the chart's own colours. */
-const SeriesMetrics = ({
-  data,
-  isPending,
-}: {
-  data: ActivityResult | undefined;
-  isPending: boolean;
-}) => {
+/**
+ * The two figures the chart is drawn from, in the chart's own colours. No data
+ * means the answer is on its way: a failed request is the caller's to report,
+ * since a zero here reads as a fact.
+ */
+const SeriesMetrics = ({ data }: { data: ActivityResult | undefined }) => {
   const colors = useSeriesColors();
-  const series = data?.series ?? [];
-  const skeleton = <Skeleton className="h-6 w-12 rounded" />;
   return (
     <>
       <Metric
         label="Updates published"
         color={colors.updates}
-        value={isPending ? skeleton : (data?.totalUpdates ?? 0)}
-        trend={trendPercent(series, "updates")}
+        value={data ? data.totalUpdates : metricSkeleton}
+        trend={data && trendPercent(data.series, "updates")}
       />
       <Metric
         label="Builds uploaded"
         color={colors.builds}
-        value={isPending ? skeleton : (data?.totalBuilds ?? 0)}
-        trend={trendPercent(series, "builds")}
+        value={data ? data.totalBuilds : metricSkeleton}
+        trend={data && trendPercent(data.series, "builds")}
       />
     </>
   );
@@ -250,18 +248,21 @@ export const ShippingActivityPanel = ({
   extras?: readonly ExtraMetric[];
   actions?: ReactNode;
 }) => {
-  const { data, isPending } = useQuery(activityQueryOptions(orgId, projectId, PERIOD));
-  const series = data?.series ?? [];
+  const { data, error, refetch } = useQuery(activityQueryOptions(orgId, projectId, PERIOD));
 
   return (
     <ListPanel>
       <ListPanelHeader title={title} description={PERIOD_LABEL} actions={actions} />
-      <div className="flex flex-col gap-5 p-4">
-        <div className="flex flex-wrap items-start gap-x-10 gap-y-4">
-          <SeriesMetrics data={data} isPending={isPending} />
+      {error && !data ? (
+        <QueryErrorState error={error} onRetry={refetch} isFrameless />
+      ) : (
+        <div className="flex flex-col gap-5 p-4">
+          <div className="flex flex-wrap items-start gap-x-10 gap-y-4">
+            <SeriesMetrics data={data} />
+          </div>
+          {data ? <ActivityChart series={data.series} /> : chartSkeleton}
         </div>
-        {isPending ? chartSkeleton : <ActivityChart series={series} />}
-      </div>
+      )}
       {extras.length > 0 ? (
         <ListPanelFooter>
           <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
@@ -287,22 +288,29 @@ export const ShippingActivityPanel = ({
  * read against, and the rows carry their own shape.
  */
 export const ShippingActivityRail = ({ orgId }: { orgId: string }) => {
-  const { data, isPending } = useQuery(activityQueryOptions(orgId, undefined, PERIOD));
-  const series = data?.series ?? [];
+  const { data, error, refetch } = useQuery(activityQueryOptions(orgId, undefined, PERIOD));
 
   return (
     <ListPanel>
       <ListPanelHeader title="Shipping activity" description={PERIOD_LABEL} />
-      <div className="flex flex-col gap-4 p-4">
-        <div className="flex flex-col gap-4">
-          <SeriesMetrics data={data} isPending={isPending} />
+      {error && !data ? (
+        <QueryErrorState error={error} onRetry={refetch} isFrameless />
+      ) : (
+        <div className="flex flex-col gap-4 p-4">
+          <div className="flex flex-col gap-4">
+            <SeriesMetrics data={data} />
+          </div>
+          {data ? (
+            <ActivityChart
+              series={data.series}
+              height={RAIL_CHART_HEIGHT}
+              yAxisTickCount={RAIL_Y_TICKS}
+            />
+          ) : (
+            railChartSkeleton
+          )}
         </div>
-        {isPending ? (
-          railChartSkeleton
-        ) : (
-          <ActivityChart series={series} height={RAIL_CHART_HEIGHT} yAxisTickCount={RAIL_Y_TICKS} />
-        )}
-      </div>
+      )}
     </ListPanel>
   );
 };

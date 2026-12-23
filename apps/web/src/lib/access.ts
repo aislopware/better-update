@@ -54,9 +54,10 @@ export type MeCapability = keyof Pick<
 
 export const assertCapability = async (
   queryClient: QueryClient,
+  orgId: string,
   capability: MeCapability,
 ): Promise<void> => {
-  const me = await queryClient.query({ ...meQueryOptions(), staleTime: "static" });
+  const me = await queryClient.query({ ...meQueryOptions(orgId), staleTime: "static" });
   if (!me[capability]) {
     // eslint-disable-next-line functional/no-throw-statements, functional/no-promise-reject, typescript/only-throw-error -- TanStack Router idiom: throw redirect preserves typed `to` inference
     throw redirect({ to: "/projects" });

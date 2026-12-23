@@ -1,20 +1,11 @@
-import { useForm } from "@tanstack/react-form";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { z } from "zod/v4";
 
 import { mockFetch } from "../../../../tests/helpers/mock-fetch";
-import { getFieldError } from "../../../lib/form-utils";
-import { RemoveDialog, buildInvitationPayload } from "./-invite-dialog";
+import { renderWithQuery } from "../../../../tests/helpers/render-with-query";
+import { InviteDialog, RemoveDialog, buildInvitationPayload } from "./-invite-dialog";
 
 import type { ProjectGrantDraft } from "./-invite-dialog";
-
-/**
- * Tests for the invite dialog components.
- * InviteDialog invites via the IAM-gated api-client helper `createInvitation`
- * (POST /api/invitations) and may carry an org role plus project grants
- * (GITLAB-RBAC-SPEC §4c). RemoveDialog is a pure props confirmation dialog.
- */
 
 // ── buildInvitationPayload (pure) ─────────────────────────────────
 
@@ -72,206 +63,108 @@ describe(buildInvitationPayload, () => {
   });
 });
 
-// ── RemoveDialog (pure props) ─────────────────────────────────────
+// ── RemoveDialog ──────────────────────────────────────────────────
 
 describe(RemoveDialog, () => {
-  const makeProps = (
-    overrides?: Partial<{ onConfirm: () => Promise<void>; isRemoving: boolean }>,
-  ) =>
-    ({
-      open: true as const,
-      onOpenChange: vi.fn<(open: boolean) => void>(),
-      onConfirm: vi.fn<() => Promise<void>>(async () => {}),
-      isRemoving: false,
-      ...overrides,
-    }) as const;
-
-  it("renders title and description", () => {
-    const props = makeProps();
-    render(
+  const setup = (isRemoving = false) => {
+    const onClose = vi.fn<() => void>();
+    const onConfirm = vi.fn<() => void>();
+    const dialog = (memberName: string | null) => (
       <RemoveDialog
-        open={props.open}
-        onOpenChange={props.onOpenChange}
-        onConfirm={props.onConfirm}
-        isRemoving={props.isRemoving}
-      />,
+        memberName={memberName}
+        onClose={onClose}
+        onConfirm={onConfirm}
+        isRemoving={isRemoving}
+      />
     );
+    const { rerender } = render(dialog("Ada Lovelace"));
+    return { onClose, onConfirm, show: (name: string | null) => rerender(dialog(name)) };
+  };
 
-    expect(screen.getByText("Remove member")).toBeInTheDocument();
-    expect(screen.getByText(/Are you sure you want to remove this member/)).toBeInTheDocument();
+  it("names the member, also while it closes", () => {
+    const { show } = setup();
+    const question = "Remove Ada Lovelace from the organization? They lose access immediately.";
+    // An `alertdialog`: a click outside does not dismiss it.
+    const dialog = screen.getByRole("alertdialog", { name: "Remove member" });
+    expect(dialog).toHaveTextContent(question);
+
+    show(null);
+    expect(dialog).toHaveTextContent(question);
   });
 
-  it("remove button calls onConfirm", async () => {
-    const user = userEvent.setup();
-    const onConfirm = vi.fn<() => Promise<void>>(async () => {});
-    const props = makeProps({ onConfirm });
-    render(
-      <RemoveDialog
-        open={props.open}
-        onOpenChange={props.onOpenChange}
-        onConfirm={props.onConfirm}
-        isRemoving={props.isRemoving}
-      />,
-    );
+  it("asks before it removes, and can be called off", async () => {
+    const { onClose, onConfirm } = setup();
 
-    await user.click(screen.getByRole("button", { name: "Remove" }));
-
+    await userEvent.click(screen.getByRole("button", { name: "Remove" }));
     expect(onConfirm).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("remove button is disabled when isRemoving=true", () => {
-    const props = makeProps({ isRemoving: true });
-    render(
-      <RemoveDialog
-        open={props.open}
-        onOpenChange={props.onOpenChange}
-        onConfirm={props.onConfirm}
-        isRemoving={props.isRemoving}
-      />,
-    );
-
-    const button = screen.getByRole("button", { name: /Remove/ });
-    expect(button).toBeDisabled();
-  });
-
-  it("cancel button is visible", () => {
-    const props = makeProps();
-    render(
-      <RemoveDialog
-        open={props.open}
-        onOpenChange={props.onOpenChange}
-        onConfirm={props.onConfirm}
-        isRemoving={props.isRemoving}
-      />,
-    );
-
-    expect(screen.getByText("Cancel")).toBeInTheDocument();
+  it("does not send a second removal while the first runs", () => {
+    setup(true);
+    expect(screen.getByRole("button", { name: /Remove/u })).toBeDisabled();
   });
 });
 
-// ── InviteFormContent (standalone test form) ──────────────────────
+// ── InviteDialog ──────────────────────────────────────────────────
 
-const emailSchema = z.string().check(z.email("Please enter a valid email"));
-
-const InviteTestForm = ({ onSubmit }: { onSubmit: (email: string) => Promise<void> }) => {
-  const form = useForm({
-    defaultValues: { email: "" },
-    onSubmit: async ({ value }) => {
-      await onSubmit(value.email);
-    },
-  });
-
-  return (
-    <form
-      onSubmit={async (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        await form.handleSubmit();
-      }}
-    >
-      <form.Field
-        name="email"
-        validators={{
-          onBlur: ({ value }) => {
-            const result = emailSchema.safeParse(value);
-            return result.success ? undefined : result.error.issues[0]?.message;
+describe(InviteDialog, () => {
+  const openDialog = async () => {
+    const sent = vi.fn<(body: unknown) => void>();
+    mockFetch({
+      "GET /api/projects": () => Response.json({ items: [], total: 0, page: 1, limit: 100 }),
+      "POST /api/invitations": async (request) => {
+        sent(await request.json());
+        return Response.json(
+          {
+            id: "inv-1",
+            organizationId: "org-1",
+            email: "new@example.com",
+            role: "member",
+            status: "pending",
+            createdAt: "2026-01-01T00:00:00Z",
+            expiresAt: "2026-01-08T00:00:00Z",
           },
-        }}
-      >
-        {(field) => {
-          const errorMessage = getFieldError(field);
-          return (
-            <div>
-              <label htmlFor="invite-email">Email address</label>
-              <input
-                id="invite-email"
-                type="email"
-                value={field.state.value}
-                onChange={(event) => field.handleChange(event.target.value)}
-                onBlur={field.handleBlur}
-              />
-              {errorMessage ? <span role="alert">{errorMessage}</span> : null}
-            </div>
-          );
-        }}
-      </form.Field>
-
-      <form.Subscribe selector={(state) => [state.canSubmit, state.isSubmitting]}>
-        {([canSubmit, isSubmitting]) => (
-          <button type="submit" disabled={!canSubmit || isSubmitting}>
-            {isSubmitting ? "Sending..." : "Send invitation"}
-          </button>
-        )}
-      </form.Subscribe>
-    </form>
-  );
-};
-
-describe("invite form", () => {
-  it("empty email shows validation error on blur", async () => {
-    const user = userEvent.setup();
-    render(<InviteTestForm onSubmit={vi.fn<(email: string) => Promise<void>>()} />);
-
-    const emailInput = screen.getByLabelText("Email address");
-    await user.click(emailInput);
-    await user.tab();
-
-    await waitFor(() => {
-      expect(screen.getByRole("alert")).toHaveTextContent("Please enter a valid email");
+          { status: 201 },
+        );
+      },
     });
+    renderWithQuery(<InviteDialog orgId="org-1" isOwner canGrantAllProjects />);
+    await userEvent.click(screen.getByRole("button", { name: "Invite member" }));
+    return {
+      sent,
+      email: await screen.findByRole("textbox", { name: "Email address" }),
+      send: screen.getByRole("button", { name: "Send invitation" }),
+    };
+  };
+
+  it.each(["", "not-an-email"])("refuses %j as an address", async (value) => {
+    const { email, send } = await openDialog();
+
+    await userEvent.click(email);
+    if (value !== "") {
+      await userEvent.type(email, value);
+    }
+    await userEvent.tab();
+
+    await expect(screen.findByText("Please enter a valid email")).resolves.toBeInTheDocument();
+    expect(send).toBeDisabled();
   });
 
-  it("invalid email shows validation error on blur", async () => {
-    const user = userEvent.setup();
-    render(<InviteTestForm onSubmit={vi.fn<(email: string) => Promise<void>>()} />);
+  it("invites as a member unless told otherwise, then closes", async () => {
+    const { sent, email, send } = await openDialog();
 
-    await user.type(screen.getByLabelText("Email address"), "not-an-email");
-    await user.tab();
-
-    await waitFor(() => {
-      expect(screen.getByRole("alert")).toHaveTextContent("Please enter a valid email");
-    });
-  });
-
-  // Standalone form harness: exercises the email-validation + submit wiring
-  // (the real dialog additionally sends `role` and optional `projects`,
-  // covered by the buildInvitationPayload tests above).
-  it("submitting with valid email calls invite endpoint with email only", async () => {
-    const user = userEvent.setup();
-
-    const fetchMock = mockFetch({
-      "POST /api/invitations": () => Response.json({ id: "inv-1" }),
-    });
-
-    const onSubmit = vi.fn<(email: string) => Promise<void>>(async (email) => {
-      await fetch("/api/invitations", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ email }),
-      });
-    });
-
-    render(<InviteTestForm onSubmit={onSubmit} />);
-
-    await user.type(screen.getByLabelText("Email address"), "new@example.com");
-    await user.click(screen.getByRole("button", { name: "Send invitation" }));
+    await userEvent.type(email, "new@example.com");
+    await userEvent.click(send);
 
     await waitFor(() => {
-      expect(onSubmit).toHaveBeenCalledWith("new@example.com");
+      expect(sent).toHaveBeenCalledWith({ email: "new@example.com", role: "member" });
     });
-
     await waitFor(() => {
-      expect(fetchMock).toHaveBeenCalledWith(
-        "/api/invitations",
-        expect.objectContaining({ method: "POST" }),
-      );
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     });
-
-    const call = fetchMock.mock.calls[0]!;
-    const body = JSON.parse(call[1]?.body as string);
-    expect(body.email).toBe("new@example.com");
-    expect(body.role).toBeUndefined();
-
-    vi.restoreAllMocks();
   });
 });

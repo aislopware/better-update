@@ -1,5 +1,4 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { zodValidator } from "@tanstack/zod-adapter";
 
 import { PageHeader } from "../../../../../../components/page-header";
 import { IN_PLACE, fireAndForget } from "../../../../../../lib/data-table";
@@ -21,8 +20,8 @@ const EnvironmentVariablesPage = () => {
       <EnvVarsView
         mode={{ kind: "project", orgId: activeOrg.id, projectId: project.id }}
         search={search}
-        onChangeSearch={(next) => {
-          fireAndForget(navigate({ ...IN_PLACE, search: next }));
+        onChangeSearch={(patch) => {
+          fireAndForget(navigate({ ...IN_PLACE, search: (prev) => ({ ...prev, ...patch }) }));
         }}
       />
     </div>
@@ -30,6 +29,6 @@ const EnvironmentVariablesPage = () => {
 };
 
 export const Route = createFileRoute("/_authed/_app/projects/$projectSlug/environment-variables/")({
-  validateSearch: zodValidator(envVarsSearchSchema),
+  validateSearch: envVarsSearchSchema,
   component: EnvironmentVariablesPage,
 });

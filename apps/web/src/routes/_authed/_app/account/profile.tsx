@@ -8,7 +8,7 @@ import { Input } from "@better-update/ui/components/input";
 import { toast } from "@better-update/ui/components/toast";
 import { useForm } from "@tanstack/react-form";
 import { useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, useRouter } from "@tanstack/react-router";
 import { useRef } from "react";
 
 import type { ChangeEvent } from "react";
@@ -26,15 +26,22 @@ import { sessionQueryOptions } from "../../../../queries/auth";
 // checked here for instant feedback before the upload round-trip.
 const MAX_AVATAR_BYTES = 2_097_152;
 
-const AvatarSection = () => {
+// The page header shows the name and avatar the routes read before loading, so
+// they run again once the session is new. Not a reset: that blanks the page.
+const useRefreshSession = () => {
   const queryClient = useQueryClient();
+  const router = useRouter();
+  return async () => {
+    await queryClient.invalidateQueries({ queryKey: sessionQueryOptions.queryKey });
+    await router.invalidate();
+  };
+};
+
+const AvatarSection = () => {
+  const refreshSession = useRefreshSession();
   const inputRef = useRef<HTMLInputElement>(null);
   const { data: session } = useSuspenseQuery(sessionQueryOptions);
   const user = session?.user;
-
-  const refreshSession = async () => {
-    await queryClient.resetQueries({ queryKey: sessionQueryOptions.queryKey });
-  };
 
   // better-auth owns the user.image column, so uploads/removals persist the URL
   // through the auth client after the server settles the stored object.
@@ -135,7 +142,7 @@ const AvatarSection = () => {
 };
 
 const ProfileForm = () => {
-  const queryClient = useQueryClient();
+  const refreshSession = useRefreshSession();
   const { data: session } = useSuspenseQuery(sessionQueryOptions);
 
   const updateProfileMutation = useApiMutation({
@@ -143,7 +150,7 @@ const ProfileForm = () => {
       rejectOnAuthClientError(authClient.updateUser(input), "Failed to update profile"),
     onSuccess: async () => {
       toast.success("Profile updated");
-      await queryClient.resetQueries({ queryKey: sessionQueryOptions.queryKey });
+      await refreshSession();
     },
   });
 
@@ -153,7 +160,7 @@ const ProfileForm = () => {
       name: session?.user.name ?? "",
     },
     onSubmit: async ({ value }) => {
-      await safeSubmit(updateProfileMutation.mutateAsync(value));
+      await safeSubmit(updateProfileMutation.mutateAsync({ name: value.name.trim() }));
     },
   });
 

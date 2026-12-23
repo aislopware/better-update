@@ -1,4 +1,3 @@
-import { useQueryClient } from "@tanstack/react-query";
 import { useState, useSyncExternalStore } from "react";
 
 import type { ReactNode } from "react";
@@ -38,8 +37,6 @@ export const ThemeProvider = ({
   initialResolvedTheme?: ResolvedTheme;
   children: ReactNode;
 }) => {
-  const queryClient = useQueryClient();
-
   const [theme, setTheme] = useState<Theme>(initialTheme ?? "system");
 
   const systemPreference = useSyncExternalStore(
@@ -54,7 +51,6 @@ export const ThemeProvider = ({
     const nextResolvedTheme = resolveTheme(next, getSystemPreference() === "dark");
     setTheme(next);
     setThemeCookie(next, nextResolvedTheme);
-    queryClient.setQueryData(["theme"], next);
     applyTheme(nextResolvedTheme);
   };
 

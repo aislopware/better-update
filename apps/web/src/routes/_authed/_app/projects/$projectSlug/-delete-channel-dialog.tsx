@@ -1,4 +1,4 @@
-import { deleteChannel } from "@better-update/api-client/react";
+import { channelQueryKey, deleteChannel } from "@better-update/api-client/react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import type { Channel } from "@better-update/api";
@@ -18,12 +18,15 @@ export const DeleteChannelDialog = ({
   projectId,
   open,
   onOpenChange,
+  onDeleted,
 }: {
   channel: Channel;
   orgId: string;
   projectId: string;
   open?: boolean;
   onOpenChange?: (next: boolean) => void;
+  /** The channel's own page leaves here, before what it shows is dropped. */
+  onDeleted?: () => Promise<void>;
 }) => {
   const queryClient = useQueryClient();
 
@@ -35,6 +38,8 @@ export const DeleteChannelDialog = ({
       onConfirm={async () => deleteChannel(channel.id)}
       successMessage="Channel deleted"
       onSuccess={async () => {
+        await onDeleted?.();
+        queryClient.removeQueries({ queryKey: channelQueryKey(orgId, projectId, channel.id) });
         await invalidateChannels(queryClient, orgId, projectId);
       }}
       open={open}

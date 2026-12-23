@@ -3,11 +3,9 @@ import {
   appleDistributionCertificatesQueryOptions,
   appleProvisioningProfilesQueryOptions,
   appleTeamsQueryOptions,
-  iosBundleConfigurationsQueryOptions,
 } from "@better-update/api-client/react";
 import { Tabs } from "@better-update/ui/components/tabs";
-import { useSuspenseQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useSuspenseQueries } from "@tanstack/react-query";
 
 import type {
   AppleDistributionCertificateItem,
@@ -22,11 +20,7 @@ import { SectionTitle } from "../../../../../components/page-header";
 import { CopyableMono } from "../../../../../lib/copy-button";
 import { RelativeTime } from "../../../../../lib/relative-time";
 import { CredentialSection, EmptyBindingMessage } from "./-credential-section";
-import {
-  DISTRIBUTION_LABELS,
-  sharedAppleTeamId,
-  sortConfigsByDistribution,
-} from "./-ios-detail-shared";
+import { DISTRIBUTION_LABELS, sharedAppleTeamId } from "./-ios-detail-shared";
 
 const CertCard = ({
   cert,
@@ -169,36 +163,26 @@ const ConfigTabPanel = ({
 
 export const IosBuildCredentialsSection = ({
   orgId,
-  projectId,
   bundleIdentifier,
+  configs,
+  activeConfig,
+  onDistributionChange,
 }: {
   orgId: string;
-  projectId: string;
   bundleIdentifier: string;
+  /** Every distribution of this bundle, in the order the tabs show them. */
+  configs: readonly IosBundleConfigurationItem[];
+  activeConfig: IosBundleConfigurationItem;
+  onDistributionChange: (distributionType: string) => void;
 }) => {
-  const { data: configsResult } = useSuspenseQuery(
-    iosBundleConfigurationsQueryOptions(orgId, projectId),
-  );
-  const { data: certsResult } = useSuspenseQuery(appleDistributionCertificatesQueryOptions(orgId));
-  const { data: profilesResult } = useSuspenseQuery(
-    appleProvisioningProfilesQueryOptions(orgId, { bundleIdentifier }),
-  );
-  const { data: teamsResult } = useSuspenseQuery(appleTeamsQueryOptions(orgId));
-
-  const configs = sortConfigsByDistribution(
-    configsResult.items.filter((config) => config.bundleIdentifier === bundleIdentifier),
-  );
-  // Kumo's Tabs renders the strip alone and leaves the panel to the caller, so
-  // the selection lives here. Undefined means "not chosen yet" and resolves to
-  // the first distribution type below.
-  const [selectedType, setSelectedType] = useState<string>();
-
-  const [firstConfig] = configs;
-  if (firstConfig === undefined) {
-    return null;
-  }
-  const activeConfig =
-    configs.find((config) => config.distributionType === selectedType) ?? firstConfig;
+  const [{ data: certsResult }, { data: profilesResult }, { data: teamsResult }] =
+    useSuspenseQueries({
+      queries: [
+        appleDistributionCertificatesQueryOptions(orgId),
+        appleProvisioningProfilesQueryOptions(orgId, { bundleIdentifier }),
+        appleTeamsQueryOptions(orgId),
+      ],
+    });
 
   return (
     <section className="flex flex-col gap-4">
@@ -217,12 +201,13 @@ export const IosBuildCredentialsSection = ({
       </div>
       {configs.length > 1 ? (
         <Tabs
+          aria-label="Distribution type"
           tabs={configs.map((config) => ({
             value: config.distributionType,
             label: DISTRIBUTION_LABELS[config.distributionType],
           }))}
           value={activeConfig.distributionType}
-          onValueChange={setSelectedType}
+          onValueChange={onDistributionChange}
           className="self-start"
         />
       ) : null}

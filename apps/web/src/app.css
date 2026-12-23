@@ -6,9 +6,6 @@
 @import "@cloudflare/kumo/styles/tailwind";
 
 @import "tailwindcss";
-/* Kumo's dropdown draws its enter/exit with `animate-in` / `slide-in-from-*`
-   and ships no definitions for them, so the utilities have to come from here. */
-@import "tw-animate-css";
 @import "@fontsource-variable/geist";
 @import "@fontsource-variable/geist-mono";
 
@@ -105,6 +102,14 @@
   --duration-fade-out: 150ms;
 }
 
+/* Kumo's light values for these two miss the 4.5:1 that small text needs: the
+   warning ink on a banner's own fill, and the subtle ink on a table header or a
+   key cap. Its dark values pass and stay in force. */
+:root:not([data-mode="dark"]) {
+  --text-color-kumo-warning: oklch(53% 0.144 57.5);
+  --text-color-kumo-subtle: oklch(53% 0 0);
+}
+
 .dark {
   /* Colour roles are inherited from the Kumo tokens on :root, which already
      flip on `data-mode="dark"`, and chart series colours come from Kumo's
@@ -168,13 +173,6 @@
   *::before,
   *::after {
     animation-iteration-count: 1 !important;
-  }
-
-  /* The toast stack slides and scales over half a second — the one transition
-     long enough to matter here. `Toaster` portals the whole viewport into this
-     container, which is the only stable handle on it. */
-  [data-toast-stack] * {
-    transition: none !important;
   }
 
   .animate-spin {

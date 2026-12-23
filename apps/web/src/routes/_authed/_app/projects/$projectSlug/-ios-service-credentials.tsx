@@ -2,14 +2,14 @@ import {
   applePushKeysQueryOptions,
   appleTeamsQueryOptions,
   ascApiKeysQueryOptions,
-  iosBundleConfigurationsQueryOptions,
 } from "@better-update/api-client/react";
-import { useSuspenseQuery } from "@tanstack/react-query";
+import { useSuspenseQueries } from "@tanstack/react-query";
 
 import type {
   ApplePushKeyItem,
   AppleTeamItem,
   AscApiKeyItem,
+  IosBundleConfigurationItem,
 } from "@better-update/api-client/react";
 
 import { ProtectedMark, RolesCell, TeamCell } from "../../-credential-cells";
@@ -18,6 +18,7 @@ import { SectionTitle } from "../../../../../components/page-header";
 import { CopyableMono } from "../../../../../lib/copy-button";
 import { RelativeTime } from "../../../../../lib/relative-time";
 import { CredentialSection, EmptyBindingMessage } from "./-credential-section";
+import { DISTRIBUTION_LABELS, sharedAppleTeamId } from "./-ios-detail-shared";
 
 const PushKeyCard = ({
   pushKey,
@@ -125,48 +126,50 @@ const findTeam = (items: readonly AppleTeamItem[], id: string): AppleTeamItem | 
 
 export const IosServiceCredentialsSection = ({
   orgId,
-  projectId,
-  bundleIdentifier,
+  configs,
+  activeConfig,
 }: {
   orgId: string;
-  projectId: string;
-  bundleIdentifier: string;
+  /** Every distribution of this bundle. */
+  configs: readonly IosBundleConfigurationItem[];
+  activeConfig: IosBundleConfigurationItem;
 }) => {
-  const { data: configsResult } = useSuspenseQuery(
-    iosBundleConfigurationsQueryOptions(orgId, projectId),
-  );
-  const { data: pushKeysResult } = useSuspenseQuery(applePushKeysQueryOptions(orgId));
-  const { data: ascKeysResult } = useSuspenseQuery(ascApiKeysQueryOptions(orgId));
-  const { data: teamsResult } = useSuspenseQuery(appleTeamsQueryOptions(orgId));
+  const [{ data: pushKeysResult }, { data: ascKeysResult }, { data: teamsResult }] =
+    useSuspenseQueries({
+      queries: [
+        applePushKeysQueryOptions(orgId),
+        ascApiKeysQueryOptions(orgId),
+        appleTeamsQueryOptions(orgId),
+      ],
+    });
 
-  const firstConfig = configsResult.items.find(
-    (config) => config.bundleIdentifier === bundleIdentifier,
-  );
-
-  if (firstConfig === undefined) {
-    return null;
-  }
-
-  const pushKey = findPushKey(pushKeysResult.items, firstConfig.applePushKeyId);
-  const ascKey = findAscKey(ascKeysResult.items, firstConfig.ascApiKeyId);
+  const pushKey = findPushKey(pushKeysResult.items, activeConfig.applePushKeyId);
+  const ascKey = findAscKey(ascKeysResult.items, activeConfig.ascApiKeyId);
   // Push and ASC keys can belong to a different Apple Team than the bundle's
-  // signing team, so each key resolves its own team.
-  // …so it is named only when it is not the team the page header already gave.
-  const bundleTeamId = firstConfig.appleTeamId;
+  // signing team, so each key resolves its own team — named only when it is not
+  // the one the page header already gave.
+  const headerTeamId = sharedAppleTeamId(configs);
   const pushTeam =
-    pushKey === null || pushKey.appleTeamId === bundleTeamId
+    pushKey === null || pushKey.appleTeamId === headerTeamId
       ? null
       : findTeam(teamsResult.items, pushKey.appleTeamId);
   const ascTeam =
-    ascKey?.appleTeamId && ascKey.appleTeamId !== bundleTeamId
+    ascKey?.appleTeamId && ascKey.appleTeamId !== headerTeamId
       ? findTeam(teamsResult.items, ascKey.appleTeamId)
       : null;
 
   return (
     <section className="flex flex-col gap-4">
-      {/* The sentence here listed the two panels under it by name — the page
-          is already scoped to this bundle identifier by its own header. */}
-      <SectionTitle>Service credentials</SectionTitle>
+      <div className="flex flex-wrap items-baseline gap-2">
+        <SectionTitle>Service credentials</SectionTitle>
+        {/* Keys are bound per distribution, and the tabs that pick one stand a
+            section above. */}
+        {configs.length > 1 ? (
+          <span className="text-kumo-subtle text-sm">
+            {DISTRIBUTION_LABELS[activeConfig.distributionType]}
+          </span>
+        ) : null}
+      </div>
       <PushKeyCard pushKey={pushKey} team={pushTeam} />
       <AscKeyCard ascKey={ascKey} team={ascTeam} />
     </section>

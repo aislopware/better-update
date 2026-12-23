@@ -1,4 +1,4 @@
-import { projectsQueryOptions } from "@better-update/api-client/react";
+import { projectBySlugQueryOptions, projectsQueryOptions } from "@better-update/api-client/react";
 import { Button } from "@better-update/ui/components/button";
 import { CommandPalette as Palette } from "@better-update/ui/components/command-palette";
 import {
@@ -12,12 +12,15 @@ import { Popover } from "@better-update/ui/components/popover";
 import { CaretUpDownIcon, CheckIcon, FolderIcon, PlusIcon } from "@phosphor-icons/react";
 import { keepPreviousData, useQuery, useSuspenseQuery } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
-import { useDeferredValue, useState } from "react";
+import { useState } from "react";
 
 import type { ReactNode } from "react";
 
+import { SearchLoadError } from "../../components/search-load-error";
 import { fireAndForget } from "../../lib/data-table";
 import { EntityAvatar } from "../../lib/entity-avatar";
+import { useDebouncedValue } from "../../lib/use-debounced-value";
+import { useFormDialog } from "../../lib/use-form-dialog";
 import { DROPDOWN_FETCH_LIMIT } from "../../queries/constants";
 import { CreateProjectFormContent } from "./_app/projects/-create-dialog";
 
@@ -42,10 +45,28 @@ interface SwitcherGroup {
   readonly items: SwitcherItem[];
 }
 
-const switcherTrigger = (displayName: string) => (
-  <Button variant="ghost" size="sm" className="h-7 gap-1.5 px-2 font-medium">
-    <span className="truncate">{displayName}</span>
-    <CaretUpDownIcon weight="bold" className="text-kumo-subtle size-3" />
+/**
+ * The name comes from the project itself, which its route already cached: the
+ * recent list holds neither archived projects nor those past its limit. That
+ * list and then the slug stand in until the project is there.
+ */
+const CurrentProjectName = ({
+  orgId,
+  slug,
+  recentName,
+}: {
+  orgId: string;
+  slug: string;
+  recentName: string | undefined;
+}) => {
+  const { data: project, isError } = useQuery(projectBySlugQueryOptions(orgId, slug));
+  return project?.name ?? recentName ?? (isError ? "Unknown project" : slug);
+};
+
+const switcherTrigger = (label: ReactNode) => (
+  <Button variant="ghost" size="sm" className="h-7 min-w-0 shrink gap-1.5 px-2 font-medium">
+    <span className="truncate">{label}</span>
+    <CaretUpDownIcon weight="bold" className="text-kumo-subtle size-3 shrink-0" />
   </Button>
 );
 
@@ -58,31 +79,42 @@ interface ProjectSwitcherProps {
 export const ProjectSwitcher = ({ orgId, currentProjectSlug }: ProjectSwitcherProps) => {
   const router = useRouter();
   const [open, setOpen] = useState(false);
-  const [search, setSearch] = useState("");
-  const deferredSearch = useDeferredValue(search.trim());
+  const { draft, setDraft, settled, isSearching, isSettling } = useDebouncedValue();
   const [createOpen, setCreateOpen] = useState(false);
-  const [createResetKey, setCreateResetKey] = useState(0);
+  const {
+    formKey: createFormKey,
+    closeAfterSubmit: closeCreate,
+    handleOpenChangeComplete: handleCreateOpenChangeComplete,
+  } = useFormDialog(setCreateOpen);
 
-  // Recent projects power both the trigger label and the default list; typing
-  // switches to a server-side search across the whole org (the recent list is
-  // bounded to the most recently active N).
+  // Recent projects are the default list; typing switches to a server-side
+  // search across the whole org (the recent list is bounded to the most
+  // recently active N).
   const { data: recent } = useSuspenseQuery(
     projectsQueryOptions(orgId, { limit: DROPDOWN_FETCH_LIMIT }),
   );
-  const isSearching = deferredSearch.length > 0;
   const searchResults = useQuery({
-    ...projectsQueryOptions(orgId, { limit: DROPDOWN_FETCH_LIMIT, query: deferredSearch }),
-    enabled: isSearching,
+    ...projectsQueryOptions(orgId, { limit: DROPDOWN_FETCH_LIMIT, query: settled }),
+    enabled: settled !== "",
     placeholderData: keepPreviousData,
   });
   const searchedItems = searchResults.data?.items;
   const projects = (isSearching ? searchedItems : recent.items) ?? [];
+  const isSearchPending = isSettling || searchResults.isPending || searchResults.isPlaceholderData;
+  const { refetch } = searchResults;
+  const isSearchError =
+    isSearching && !isSearchPending && searchResults.isError && searchedItems === undefined;
 
-  const currentProject = currentProjectSlug
-    ? recent.items.find((project) => project.slug === currentProjectSlug)
-    : undefined;
-  const displayName =
-    currentProject?.name ?? (currentProjectSlug ? "Unknown project" : "All Projects");
+  const currentProjectName =
+    currentProjectSlug === undefined ? (
+      "All Projects"
+    ) : (
+      <CurrentProjectName
+        orgId={orgId}
+        slug={currentProjectSlug}
+        recentName={recent.items.find((project) => project.slug === currentProjectSlug)?.name}
+      />
+    );
 
   const groups: SwitcherGroup[] = [
     {
@@ -157,16 +189,17 @@ export const ProjectSwitcher = ({ orgId, currentProjectSlug }: ProjectSwitcherPr
         onOpenChange={setOpen}
         onOpenChangeComplete={(next: boolean) => {
           if (!next) {
-            setSearch("");
+            setDraft("");
           }
         }}
       >
-        <Popover.Trigger render={switcherTrigger(displayName)} />
+        <Popover.Trigger render={switcherTrigger(currentProjectName)} />
         <Popover.Content className="w-72 p-0" align="start">
+          <Popover.Title className="sr-only">Projects</Popover.Title>
           <Palette.Panel
             items={groups}
-            value={search}
-            onValueChange={setSearch}
+            value={draft}
+            onValueChange={setDraft}
             itemToStringValue={(group: SwitcherGroup) => group.label ?? group.id}
             className="max-h-96 bg-transparent"
           >
@@ -200,9 +233,16 @@ export const ProjectSwitcher = ({ orgId, currentProjectSlug }: ProjectSwitcherPr
                   </Palette.Group>
                 )}
               </Palette.Results>
-              {projects.length === 0 ? (
+              {isSearchError ? (
+                <SearchLoadError
+                  className="justify-center px-3 py-4"
+                  message="Could not load projects."
+                  onRetry={refetch}
+                />
+              ) : null}
+              {projects.length === 0 && !isSearchError ? (
                 <p className="text-kumo-subtle py-6 text-center text-sm">
-                  {isSearching && searchResults.isPending ? "Searching…" : "No projects found."}
+                  {isSearching && isSearchPending ? "Searching…" : "No projects found."}
                 </p>
               ) : null}
             </Palette.List>
@@ -212,11 +252,7 @@ export const ProjectSwitcher = ({ orgId, currentProjectSlug }: ProjectSwitcherPr
       <Dialog
         open={createOpen}
         onOpenChange={setCreateOpen}
-        onOpenChangeComplete={(next) => {
-          if (!next) {
-            setCreateResetKey((prev) => prev + 1);
-          }
-        }}
+        onOpenChangeComplete={handleCreateOpenChangeComplete}
       >
         <DialogContent size="lg">
           <DialogHeader>
@@ -225,13 +261,7 @@ export const ProjectSwitcher = ({ orgId, currentProjectSlug }: ProjectSwitcherPr
               Projects organize your OTA updates and deployment channels.
             </DialogDescription>
           </DialogHeader>
-          <CreateProjectFormContent
-            key={createResetKey}
-            orgId={orgId}
-            onSuccess={() => {
-              setCreateOpen(false);
-            }}
-          />
+          <CreateProjectFormContent key={createFormKey} orgId={orgId} onSuccess={closeCreate} />
         </DialogContent>
       </Dialog>
     </>

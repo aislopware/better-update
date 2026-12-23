@@ -122,10 +122,6 @@ describe("dashboard credentials + robot accounts + audit log (browser)", () => {
     await gotoSidebar("Credentials");
     await page.waitForURL(/\/credentials$/u);
 
-    // Read-only dashboard: no credential mutation affordances anywhere.
-    await expect(page.getByRole("button", { name: "Upload" }).count()).resolves.toBe(0);
-    await expect(page.getByRole("button", { name: "Delete" }).count()).resolves.toBe(0);
-
     // Empty sections point to the CLI instead of opening an upload dialog.
     await pushKeySection()
       .getByText(/from the cli/iu)
@@ -139,6 +135,11 @@ describe("dashboard credentials + robot accounts + audit log (browser)", () => {
       .getByText(/from the cli/iu)
       .first()
       .waitFor();
+
+    // Read-only dashboard: no credential mutation affordances anywhere. Counted
+    // only now, because the panels above load after the navigation.
+    await expect(page.getByRole("button", { name: "Upload" }).count()).resolves.toBe(0);
+    await expect(page.getByRole("button", { name: "Delete" }).count()).resolves.toBe(0);
   });
 
   // ── Robot accounts ───────────────────────────────────────────────────────
@@ -159,7 +160,10 @@ describe("dashboard credentials + robot accounts + audit log (browser)", () => {
     await page.reload();
 
     await page.getByRole("cell", { name: robotName }).first().waitFor();
-    await page.getByRole("button", { name: "Robot account actions" }).first().click();
+    await page
+      .getByRole("button", { name: `Actions for ${robotName}` })
+      .first()
+      .click();
     await page.getByRole("menuitem", { name: "Edit" }).click();
 
     // Scope to the dialog content by slot: Base UI toasts also expose
@@ -180,8 +184,10 @@ describe("dashboard credentials + robot accounts + audit log (browser)", () => {
     // project, whose sidebar carries the project nav, not the org's.
     await page.goto(`${dashboard.getBaseUrl()}/audit-log`);
 
-    // The "Audit log" page header is always present once the view loads.
-    await page.getByRole("heading", { name: "Audit log" }).waitFor();
+    const projectRow = page.getByRole("row").filter({ hasText: projectName });
+    const robotRow = page.getByRole("row").filter({ hasText: "Robot account create" });
+    await projectRow.first().waitFor();
+    await robotRow.first().waitFor();
 
     // Filter by Project via the "Resource" faceted-filter chip (Command popover
     // with option items; single-select closes on pick), then clear it again.
@@ -190,14 +196,16 @@ describe("dashboard credentials + robot accounts + audit log (browser)", () => {
     // per-row copy buttons are "Copy Resource ID" and must not match.
     await page.getByRole("button", { name: /^Resource/u }).click();
     await page.getByRole("option", { name: "Project", exact: true }).click();
-    await page.getByRole("heading", { name: "Audit log" }).waitFor();
+    await page.waitForURL(/[?&]resourceType=[^&]*project/u);
+    await robotRow.first().waitFor({ state: "detached" });
+    await projectRow.first().waitFor();
 
     // Clear through the toolbar's Reset, which only appears while a filter is
     // set. The popover's own "Clear filters" option is re-created when the
     // filtered query resolves, so clicking it races the re-render.
     await page.getByRole("button", { name: "Reset" }).click();
     await page.getByRole("button", { name: "Reset" }).waitFor({ state: "detached" });
-    await page.getByRole("heading", { name: "Audit log" }).waitFor();
+    await robotRow.first().waitFor();
   });
 
   it("audit log renders the date-range picker", async () => {

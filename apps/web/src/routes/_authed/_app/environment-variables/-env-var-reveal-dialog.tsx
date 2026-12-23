@@ -56,7 +56,14 @@ const RevealBody = ({
   // all of that to a screen reader. The step-up gates fetching the envelope; a
   // decrypted value left sitting on screen is a different exposure — a shared
   // screen, someone walking past — and this is the one that answers it.
-  return <SensitiveInput readOnly value={guarded.value} className="font-mono text-sm" />;
+  return (
+    <SensitiveInput
+      readOnly
+      aria-label={`Value of ${envVar.key}`}
+      value={guarded.value}
+      className="font-mono text-sm"
+    />
+  );
 };
 
 /**

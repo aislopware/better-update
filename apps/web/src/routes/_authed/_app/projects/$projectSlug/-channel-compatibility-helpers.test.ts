@@ -2,7 +2,6 @@ import {
   getMissingRuntimeVersionsForChannel,
   toCompatibleBuildEntries,
 } from "./-channel-compatibility-helpers";
-import { synthesizeBuildChannels } from "./-compatibility-join";
 
 const builds = [
   {
@@ -97,15 +96,34 @@ describe("channel compatibility helpers", () => {
     // matrix status has updateCount 0) is kept and decorated, not re-filtered.
     const entries = toCompatibleBuildEntries(builds, matrix, "channel-production");
 
-    expect(entries).toStrictEqual(
-      builds.map((build) => {
-        const decorated = synthesizeBuildChannels(build, matrix);
-        return {
-          build: decorated,
-          status: decorated.channels.find((entry) => entry.channelId === "channel-production"),
-        };
-      }),
-    );
+    expect(entries.map(({ build, status }) => ({ buildId: build.id, status }))).toStrictEqual([
+      {
+        buildId: "build-1",
+        status: {
+          channelId: "channel-production",
+          channelName: "production",
+          isPaused: false,
+          rolloutActive: false,
+          updateCount: 2,
+          latestUpdateId: "update-1",
+          latestUpdateMessage: "Release",
+          latestUpdateCreatedAt: "2026-01-02T00:00:00Z",
+        },
+      },
+      {
+        buildId: "build-2",
+        status: {
+          channelId: "channel-production",
+          channelName: "production",
+          isPaused: false,
+          rolloutActive: false,
+          updateCount: 0,
+          latestUpdateId: null,
+          latestUpdateMessage: null,
+          latestUpdateCreatedAt: null,
+        },
+      },
+    ]);
   });
 
   it("drops builds whose channel is missing from a stale matrix", () => {

@@ -1,4 +1,4 @@
-import { addProjectMember, projectMembersQueryKey } from "@better-update/api-client/react";
+import { addProjectMember, invalidateProjectMemberships } from "@better-update/api-client/react";
 import { Button } from "@better-update/ui/components/button";
 import {
   Dialog,
@@ -19,8 +19,10 @@ import { useState } from "react";
 
 import type { ProjectMemberItem, ProjectMemberRoleValue } from "@better-update/api-client/react";
 
+import { QueryErrorState } from "../../../../../components/query-error-state";
 import { onPicked } from "../../../../../lib/form-utils";
 import { useApiMutation } from "../../../../../lib/use-api-mutation";
+import { useFormDialog } from "../../../../../lib/use-form-dialog";
 import { membersQueryOptions } from "../../../../../queries/org";
 
 const PROJECT_ROLE_LABELS: Record<ProjectMemberRoleValue, string> = {
@@ -42,10 +44,12 @@ interface PrincipalOption {
 }
 
 const AddMemberForm = ({
+  orgId,
   projectId,
   principals,
   onSuccess,
 }: {
+  orgId: string;
   projectId: string;
   principals: readonly PrincipalOption[];
   onSuccess: () => void;
@@ -64,7 +68,7 @@ const AddMemberForm = ({
       addProjectMember(projectId, { principalType: "member", ...input }),
     onSuccess: async () => {
       toast.success("Member added to project");
-      await queryClient.invalidateQueries({ queryKey: projectMembersQueryKey(projectId) });
+      await invalidateProjectMemberships(queryClient, orgId);
       onSuccess();
     },
   });
@@ -122,9 +126,14 @@ export const AddProjectMemberDialog = ({
   existingMembers: readonly ProjectMemberItem[];
 }) => {
   const [open, setOpen] = useState(false);
-  const [resetKey, setResetKey] = useState(0);
+  const { formKey, closeAfterSubmit, handleOpenChangeComplete } = useFormDialog(setOpen);
 
-  const { data: orgMembers = [] } = useQuery(membersQueryOptions(orgId));
+  const {
+    data: orgMembers = [],
+    error,
+    isLoadingError,
+    refetch,
+  } = useQuery(membersQueryOptions(orgId));
 
   const taken = new Set(existingMembers.map((member) => member.principalId));
   // Org owners/admins are implicit maintainers on every project
@@ -139,15 +148,7 @@ export const AddProjectMemberDialog = ({
     .filter((option) => !taken.has(option.id));
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={setOpen}
-      onOpenChangeComplete={(next) => {
-        if (!next) {
-          setResetKey((prev) => prev + 1);
-        }
-      }}
-    >
+    <Dialog open={open} onOpenChange={setOpen} onOpenChangeComplete={handleOpenChangeComplete}>
       <DialogTrigger render={<Button variant="primary" icon={<UserPlusIcon weight="bold" />} />}>
         Add member
       </DialogTrigger>
@@ -158,14 +159,17 @@ export const AddProjectMemberDialog = ({
             Grant an organization member a role on this project.
           </DialogDescription>
         </DialogHeader>
-        <AddMemberForm
-          key={resetKey}
-          projectId={projectId}
-          principals={principals}
-          onSuccess={() => {
-            setOpen(false);
-          }}
-        />
+        {isLoadingError ? (
+          <QueryErrorState error={error} onRetry={refetch} />
+        ) : (
+          <AddMemberForm
+            key={formKey}
+            orgId={orgId}
+            projectId={projectId}
+            principals={principals}
+            onSuccess={closeAfterSubmit}
+          />
+        )}
       </DialogContent>
     </Dialog>
   );

@@ -40,25 +40,13 @@ export const Toaster = ({ children }: { children: ReactNode }) => {
           behind that dialog's backdrop. Portalling into this empty, zero-height
           div hands the viewport a stacking context that outranks them.
 
-          The marker attribute is what the reduced-motion rule hangs off: Kumo
-          writes the half-second stack transition as an inline arbitrary value
-          on a Base UI root that carries no stable class of its own, so this
-          container is the only handle on the whole viewport.
-
-          The close button is nudged from the same handle. Kumo pads the toast
-          by 16px but pins its dismiss at 8px, so the button sat above the title
-          it belongs to and tighter to the right edge than any other content —
-          near enough to look like a mistake, far enough to read as one. At 16px
-          its 20px box centres on the title's 20px line and its right edge meets
-          the padding, which is where the eye expects it.
-
-          Which leaves the title sharing that line with it, in a 340px toast —
-          so the title, and only the title, keeps the button's width clear. The
-          description sits on the next line down and has the full width. */}
+          The close button is nudged from the same container. Kumo pads the
+          toast 16px at the sides and 12px top and bottom but pins the button
+          8px from the corner. 14px from the top centres its 20px box on the
+          title's 24px line, and 16px from the right meets the padding. */}
       <div
         ref={setStack}
-        data-toast-stack
-        className="relative z-100 [&_[data-kumo-part=close]]:top-4 [&_[data-kumo-part=close]]:right-4 [&_[data-toast-title]]:pr-6"
+        className="relative z-100 [&_[data-kumo-part=close]]:top-3.5 [&_[data-kumo-part=close]]:right-4"
       />
     </>
   );

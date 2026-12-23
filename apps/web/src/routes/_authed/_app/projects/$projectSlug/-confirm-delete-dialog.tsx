@@ -40,7 +40,10 @@ export const deleteIconTrigger = (label: string): ReactElement => (
 );
 
 interface ConfirmDeleteDialogProps {
-  /** Entity name the user must type to confirm. */
+  /**
+   * What the user must type to confirm: one line, since the field holds no line
+   * breaks. For something named by free text, pass its short id.
+   */
   readonly name: string;
   /** Dialog title (e.g. "Delete main?"). */
   readonly title: string;
@@ -148,7 +151,7 @@ export const ConfirmDeleteDialog = ({
           <DialogClose render={<Button variant="secondary" />}>Cancel</DialogClose>
           <Button
             variant="destructive"
-            disabled={confirmText !== name || deleteMutation.isPending}
+            disabled={name === "" || confirmText !== name || deleteMutation.isPending}
             onClick={handleDelete}
             loading={deleteMutation.isPending}
           >

@@ -12,7 +12,7 @@ import { Empty } from "@better-update/ui/components/empty";
 import { Label } from "@better-update/ui/components/label";
 import { Loader } from "@better-update/ui/components/loader";
 import { ArrowRightIcon, ArrowsLeftRightIcon, GitDiffIcon } from "@phosphor-icons/react";
-import { useSuspenseQuery } from "@tanstack/react-query";
+import { useSuspenseQueries, useSuspenseQuery } from "@tanstack/react-query";
 import { Suspense, useState } from "react";
 
 import type { Update } from "@better-update/api";
@@ -190,10 +190,12 @@ const AssetComparison = ({
   leftId: string;
   rightId: string;
 }) => {
-  const { data: leftAssets } = useSuspenseQuery(updateAssetsQueryOptions(orgId, projectId, leftId));
-  const { data: rightAssets } = useSuspenseQuery(
-    updateAssetsQueryOptions(orgId, projectId, rightId),
-  );
+  const [{ data: leftAssets }, { data: rightAssets }] = useSuspenseQueries({
+    queries: [
+      updateAssetsQueryOptions(orgId, projectId, leftId),
+      updateAssetsQueryOptions(orgId, projectId, rightId),
+    ],
+  });
 
   const diff = diffAssets(leftAssets, rightAssets);
 
@@ -223,7 +225,8 @@ const AssetComparisonSkeleton = () => (
 
 // Server-searched update picker: the selected update may not be in the
 // currently-searched page, so selection is reported as the full item and the
-// parent keeps the object (the combobox caches the label at pick time).
+// parent keeps the object. It labels the trigger too: after a swap this picker
+// never saw the item it holds.
 const UpdateSelector = ({
   label,
   orgId,
@@ -244,11 +247,13 @@ const UpdateSelector = ({
       query ? { limit: DROPDOWN_FETCH_LIMIT, query } : { limit: DROPDOWN_FETCH_LIMIT },
     ),
   );
+  const { refetch } = list;
   return (
     <div className="grid w-full gap-1.5">
       <Label>{label}</Label>
       <ServerSearchCombobox
         value={selected ? selected.id : ""}
+        selectedLabel={selected && formatUpdateLabel(selected)}
         onValueChange={(next) => {
           const update = list.items.find((item) => item.id === next);
           if (update) {
@@ -262,6 +267,8 @@ const UpdateSelector = ({
         search={list.search}
         onSearchChange={list.handleSearchChange}
         isPending={list.isPending}
+        isError={list.isError}
+        onRetry={refetch}
         defaultListTruncated={list.defaultListTruncated}
         placeholder="Choose an update"
         searchPlaceholder="Search updates…"

@@ -13,11 +13,9 @@ import { useApiMutation } from "../../lib/use-api-mutation";
 import { useTheme } from "../../lib/use-theme";
 
 // Top-right, the way the Cloudflare dashboard carries the account menu: the
-// avatar is the constant, the name appears once there is room for it. Being
-// the constant, the avatar is what gets centred: `pb-0` cancels the pixel Kumo
-// lifts a button's label by, which would leave the circle a pixel high.
+// avatar is the constant, the name appears once there is room for it.
 const renderUserTrigger = (name: string | undefined, image: string | null | undefined) => (
-  <Button variant="ghost" aria-label="Account" className="h-8 gap-2 px-1.5 pb-0">
+  <Button variant="ghost" aria-label="Account" className="h-8 gap-2 px-1.5">
     <EntityAvatar name={name ?? "U"} image={image} size="sm" />
     <span className="hidden max-w-32 truncate font-normal lg:inline">{name}</span>
     <CaretUpDownIcon weight="bold" className="text-kumo-subtle size-3 shrink-0" />

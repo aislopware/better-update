@@ -2,14 +2,20 @@ import { memberProjectMembershipsQueryOptions } from "@better-update/api-client/
 import { Empty } from "@better-update/ui/components/empty";
 import { Skeleton } from "@better-update/ui/components/skeleton";
 import { UsersIcon } from "@phosphor-icons/react";
-import { keepPreviousData, useQuery, useSuspenseQuery } from "@tanstack/react-query";
+import {
+  keepPreviousData,
+  usePrefetchQuery,
+  useQuery,
+  useSuspenseQueries,
+  useSuspenseQuery,
+} from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
-import { zodValidator } from "@tanstack/zod-adapter";
-import { Suspense } from "react";
+import { Suspense, useState } from "react";
 import { z } from "zod";
 
 import { PageHeader } from "../../../components/page-header";
 import { FilterBarSkeleton, TableSkeleton } from "../../../components/skeletons";
+import { isSuperadminUser } from "../../../lib/access";
 import {
   DataTableFacetedFilter,
   DataTableToolbar,
@@ -23,6 +29,7 @@ import {
 } from "../../../lib/data-table";
 import { invitationsQueryOptions, membersQueryOptions, meQueryOptions } from "../../../queries/org";
 import { InviteDialog, RemoveDialog } from "./-invite-dialog";
+import { LeaveOrganizationDialog } from "./-leave-organization-dialog";
 import { ManageProjectsDialog } from "./-member-projects-cell";
 import { useMembersHandlers } from "./-members-mutations";
 import { MembersTableView } from "./-members-table";
@@ -68,7 +75,7 @@ const MembersSkeleton = () => (
 // depends on server capabilities, so it suspends independently of the table.
 const InviteHeaderAction = () => {
   const { activeOrg } = Route.useRouteContext();
-  const { data: me } = useSuspenseQuery(meQueryOptions());
+  const { data: me } = useSuspenseQuery(meQueryOptions(activeOrg.id));
   return me.canInviteMembers ? (
     <InviteDialog
       orgId={activeOrg.id}
@@ -76,12 +83,6 @@ const InviteHeaderAction = () => {
       canGrantAllProjects={me.canManageMembers}
     />
   ) : null;
-};
-
-// One map lookup per row: principalId (org member.id) → membership summary.
-const useMembershipsByPrincipal = (orgId: string) => {
-  const { data: memberships } = useSuspenseQuery(memberProjectMembershipsQueryOptions(orgId));
-  return new Map(memberships.map((summary) => [summary.principalId, summary] as const));
 };
 
 // Everything that narrows the roster, read from and written back to the URL:
@@ -161,8 +162,20 @@ const MembersContent = () => {
   const activeOnly = statusFilter.length === 1 && statusFilter[0] === "active";
   const pendingOnly = statusFilter.length === 1 && statusFilter[0] === "pending";
 
-  const { data: members } = useSuspenseQuery(membersQueryOptions(orgId));
-  const membershipsByPrincipal = useMembershipsByPrincipal(orgId);
+  // Started here, because the read below this one suspends until all of its own
+  // answers are in.
+  usePrefetchQuery(invitationsQueryOptions(orgId));
+  const [{ data: members }, { data: memberships }, { data: me }] = useSuspenseQueries({
+    queries: [
+      membersQueryOptions(orgId),
+      memberProjectMembershipsQueryOptions(orgId),
+      meQueryOptions(orgId),
+    ],
+  });
+  // One map lookup per row: principalId (org member.id) → membership summary.
+  const membershipsByPrincipal = new Map(
+    memberships.map((summary) => [summary.principalId, summary] as const),
+  );
   const { data: invitations = [] } = useQuery({
     ...invitationsQueryOptions(orgId),
     enabled: !activeOnly,
@@ -173,10 +186,11 @@ const MembersContent = () => {
   // mirrors the exact token its endpoint gates on (invitation:create /
   // member:delete / member:update on org). The role select is additionally
   // owner-only: granting/revoking admin is an owner power (GITLAB-RBAC-SPEC §2).
-  const { data: me } = useSuspenseQuery(meQueryOptions());
   const { canInviteMembers, canRemoveMembers, canManageMembers, orgRole } = me;
   const isOwner = orgRole === "owner";
   const canEditOrgRoles = canManageMembers && isOwner;
+  // Counted over the whole roster: a search must not hide the other owner.
+  const canOwnerLeave = members.filter((member) => member.role === "owner").length > 1;
 
   // The IAM list endpoint returns invitations with ISO-string `expiresAt` and a
   // nullable `role`; map them to the table's `InvitationInput` shape (Date +
@@ -207,6 +221,8 @@ const MembersContent = () => {
     closeManageProjects,
     clearManageProjects,
   } = useMembersHandlers(orgId);
+  const removedUser = members.find((member) => member.id === removeMemberId)?.user;
+  const [leavingMemberId, setLeavingMemberId] = useState<string | null>(null);
 
   const filteredMembers = pendingOnly
     ? []
@@ -254,12 +270,17 @@ const MembersContent = () => {
           />
         </DataTableToolbar>
         <MembersTableView
+          // Filter identity as key: a filter change remounts the table, so its
+          // client-side pagination goes back to page 1.
+          key={JSON.stringify([needle, statusFilter])}
           members={filteredMembers}
           invitations={filteredInvitations}
           currentUserId={user.id}
           canRemoveMembers={canRemoveMembers}
+          canRemoveAdmins={isOwner || isSuperadminUser(user)}
           canEditOrgRoles={canEditOrgRoles}
           canManageProjects={canManageMembers}
+          canOwnerLeave={canOwnerLeave}
           membershipsByPrincipal={membershipsByPrincipal}
           pendingMemberId={memberPendingId}
           pendingInvitationId={invitationPendingId}
@@ -269,6 +290,7 @@ const MembersContent = () => {
           sorting={sorting}
           onSortingChange={onSortingChange}
           onRemove={setRemoveMemberId}
+          onLeave={setLeavingMemberId}
           onCancelInvitation={handleCancelInvitation}
           onRoleChange={handleRoleChange}
           onManageProjects={openManageProjects}
@@ -288,12 +310,18 @@ const MembersContent = () => {
         onClosed={clearManageProjects}
       />
 
+      <LeaveOrganizationDialog
+        organizationName={activeOrg.name}
+        memberId={leavingMemberId}
+        onClose={() => {
+          setLeavingMemberId(null);
+        }}
+      />
+
       <RemoveDialog
-        open={removeMemberId !== null}
-        onOpenChange={(isOpen) => {
-          if (!isOpen) {
-            setRemoveMemberId(null);
-          }
+        memberName={removedUser ? removedUser.name || removedUser.email : null}
+        onClose={() => {
+          setRemoveMemberId(null);
         }}
         onConfirm={handleRemove}
         isRemoving={isRemoving}
@@ -320,6 +348,6 @@ const MembersPage = () => (
 );
 
 export const Route = createFileRoute("/_authed/_app/members")({
-  validateSearch: zodValidator(membersSearchSchema),
+  validateSearch: membersSearchSchema,
   component: MembersPage,
 });

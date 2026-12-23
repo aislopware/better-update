@@ -3,14 +3,19 @@ import {
   buildCompatibilityMatrixQueryKey,
   buildsQueryKey,
   channelsQueryKey,
+  projectBySlugQueryKey,
   projectQueryKey,
   projectsQueryKey,
+  updateDetailsQueryKey,
+  updateGroupDetailsQueryKey,
   updatesQueryKey,
 } from "@better-update/api-client/react";
 import { safeJsonParse } from "@better-update/safe-json";
 import { Effect } from "effect";
 
+import type { ProjectDetail } from "@better-update/api-client/react";
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
+import type { AnyRouter } from "@tanstack/react-router";
 
 export const readUpdateEnvironment = (extraJson: string | null | undefined): string | undefined => {
   if (!extraJson) {
@@ -70,6 +75,7 @@ export const invalidateBuilds = async (
     buildCompatibilityMatrixQueryKey(orgId, projectId),
   ]);
 
+/** Channels and updates, their pages included, carry the name of their branch. */
 export const invalidateBranches = async (
   queryClient: QueryClient,
   orgId: string,
@@ -79,12 +85,44 @@ export const invalidateBranches = async (
     branchesQueryKey(orgId, projectId),
     channelsQueryKey(orgId, projectId),
     updatesQueryKey(orgId, projectId),
+    updateDetailsQueryKey(orgId, projectId),
+    updateGroupDetailsQueryKey(orgId, projectId),
     buildCompatibilityMatrixQueryKey(orgId, projectId),
   ]);
 
+type ProjectIdentity = Pick<ProjectDetail, "id" | "organizationId" | "slug">;
+
+/**
+ * Refreshes a project after it changed, the copy in the route context included.
+ * The project layout reads its by-slug entry as static, which ignores
+ * invalidation, so that one is refetched before the context is rebuilt from it.
+ */
 export const invalidateProjects = async (
   queryClient: QueryClient,
-  orgId: string,
-  projectId: string,
-): Promise<void> =>
-  invalidateAll(queryClient, [projectsQueryKey(orgId), projectQueryKey(orgId, projectId)]);
+  router: AnyRouter,
+  { id, organizationId, slug }: ProjectIdentity,
+): Promise<void> => {
+  await invalidateAll(queryClient, [
+    projectsQueryKey(organizationId),
+    projectQueryKey(organizationId, id),
+  ]);
+  await queryClient.refetchQueries({
+    queryKey: projectBySlugQueryKey(organizationId, slug),
+    type: "all",
+  });
+  await router.invalidate();
+};
+
+/**
+ * Drops a deleted project. Its by-slug entry must go too: a project created
+ * under the same slug would open with the deleted one's id. Call it after
+ * leaving the project's pages, which would otherwise fetch it again.
+ */
+export const forgetProject = async (
+  queryClient: QueryClient,
+  { id, organizationId, slug }: ProjectIdentity,
+): Promise<void> => {
+  queryClient.removeQueries({ queryKey: projectQueryKey(organizationId, id) });
+  queryClient.removeQueries({ queryKey: projectBySlugQueryKey(organizationId, slug) });
+  await queryClient.invalidateQueries({ queryKey: projectsQueryKey(organizationId) });
+};
