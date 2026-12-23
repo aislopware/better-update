@@ -15,17 +15,14 @@
     "lint:check": "oxlint"
   },
   "dependencies": {
-    "@cloudflare/kumo": "^2.16.0",
+    "@cloudflare/kumo": "^2.22.0",
     "@phosphor-icons/react": "^2.1.10",
-    "clsx": "^2.1.1",
-    "date-fns": "^4.4.0",
-    "react-day-picker": "^10.0.2",
-    "tailwind-merge": "^3.7.0"
+    "date-fns": "^4.4.0"
   },
   "devDependencies": {
     "@better-update/oxlint-config": "workspace:*",
     "@better-update/typescript-config": "workspace:*",
-    "@types/react": "^19.3.0",
+    "@types/react": "^19.3.4",
     "react": "^19.3.1"
   },
   "peerDependencies": {

@@ -11,8 +11,8 @@
     "lint:check": "oxlint"
   },
   "dependencies": {
-    "@better-auth/passkey": "^1.7.14",
-    "better-auth": "^1.7.14"
+    "@better-auth/passkey": "^1.7.31",
+    "better-auth": "^1.7.31"
   },
   "devDependencies": {
     "@better-update/oxlint-config": "workspace:*",

@@ -8,6 +8,11 @@ import { loadDeployConfig } from "@better-update/deploy-config";
  */
 export const siteDefines = (): Record<string, string> => {
   const config = loadDeployConfig();
+  const github = config.githubClientId.length > 0;
+  const google = config.googleClientId.length > 0;
+  // Local development and tests keep the client ids in the server's own env, so
+  // a config that names neither says nothing about which providers are on.
+  const unknown = !github && !google;
   return {
     "import.meta.env.SITE_APP_HOST": JSON.stringify(config.appHost),
     "import.meta.env.SITE_APP_URL": JSON.stringify(config.appUrl),
@@ -16,5 +21,7 @@ export const siteDefines = (): Record<string, string> => {
     "import.meta.env.SITE_VAULT_HOST": JSON.stringify(config.vaultHost),
     "import.meta.env.SITE_LEGAL_EMAIL": JSON.stringify(config.legalEmail),
     "import.meta.env.SITE_ORG_CREATION": JSON.stringify(config.orgCreation),
+    "import.meta.env.SITE_GITHUB_LOGIN": JSON.stringify(github || unknown),
+    "import.meta.env.SITE_GOOGLE_LOGIN": JSON.stringify(google || unknown),
   };
 };

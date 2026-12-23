@@ -28,7 +28,7 @@ export default defineConfig(() => {
       name: config.webWorkerName,
       // The newest date the bundled workerd supports. Node.js compatibility has
       // been on by default since 2026-08-04, so it needs no flag.
-      compatibilityDate: "2026-10-23",
+      compatibilityDate: "2026-12-17",
       entrypoint: "@tanstack/react-start/server-entry",
       observability: { enabled: true, issues: { enabled: true } },
       // Same default Wrangler applied: workers.dev only when there are no routes.

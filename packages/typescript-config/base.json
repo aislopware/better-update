@@ -1,7 +1,8 @@
 {
-  "$schema": "https://json.schemastore.org/tsconfig",
+  "$schema": "../../node_modules/typescript/schemas/tsconfig.schema.json",
   "compilerOptions": {
     "target": "ESNext",
+    "lib": ["ES2026", "ESNext.Disposable", "DOM"],
 
     "module": "ESNext",
     "moduleResolution": "Bundler",
@@ -11,6 +12,7 @@
     "verbatimModuleSyntax": true,
 
     "strict": true,
+    "allowUnreachableCode": false,
     "exactOptionalPropertyTypes": true,
     "noImplicitOverride": true,
     "noPropertyAccessFromIndexSignature": true,

@@ -42,3 +42,6 @@ test-results/
 # CocoIndex Code (ccc)
 /.cocoindex_code/
 .impeccable/
+
+# napi build stages its output beside the package; a killed build leaves it behind.
+packages/.bsdiff.napi-stage-*/

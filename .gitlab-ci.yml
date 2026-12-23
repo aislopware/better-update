@@ -29,10 +29,16 @@
 #     required  BU_CF_ACCOUNT_ID BU_APP_HOST BU_ASSET_CDN_HOST BU_EMAIL_SENDER
 #               BU_D1_DATABASE_ID BU_KV_SESSION_ID BU_KV_BUILD_RESERVATIONS_ID
 #     as needed BU_CF_ZONE_ID BU_VAULT_HOST BU_*_WORKER_NAME
-#               BU_D1_DATABASE_NAME BU_R2_* BU_SUPERADMIN_EMAILS BU_ORG_CREATION BU_*_CLIENT_ID
+#               BU_D1_DATABASE_NAME BU_R2_* BU_*ANALYTICS_DATASET BU_LEGAL_EMAIL
+#               BU_SUPERADMIN_EMAILS BU_ORG_CREATION BU_*_CLIENT_ID
+#               BU_RATE_LIMIT_*_NAMESPACE (another Worker in the account that uses
+#               the default ids shares the counters)
 #
 #   Credentials (masked + protected)
-#     CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID  — deploy-server / deploy-web
+#     CLOUDFLARE_API_TOKEN                         — deploy-server / deploy-web.
+#         The account comes from BU_CF_ACCOUNT_ID through cloudflare.config.ts;
+#         a CLOUDFLARE_ACCOUNT_ID variable is not needed, and one naming another
+#         account makes `cf deploy` fail.
 #     GITHUB_RELEASE_TOKEN                         — release + publish-cli: pushes
 #         the CLI tag to the GitHub mirror named by BU_CLI_RELEASE_REPO and
 #         uploads the binaries to its GitHub Release (what install.sh reads).
@@ -77,15 +83,18 @@ variables:
   BU_CI_LINUX_TAG: "linux"
   BU_CI_MACOS_TAG: "macos"
   # Image for the two macOS jobs. On a Tart runner this must already be present
-  # locally (`tart list`) or the runner pulls ~30GB. Ignored by runner executors
+  # locally (`tart list`) or the runner pulls ~70GB. Ignored by runner executors
   # that manage their own VM image.
-  BU_CI_MACOS_IMAGE: "ghcr.io/cirruslabs/macos-tahoe-xcode:26.5"
+  BU_CI_MACOS_IMAGE: "ghcr.io/cirruslabs/macos-tahoe-xcode:27.2"
   # bun is baked into a prebuilt BU_CI_IMAGE; this pins the version installed
   # in-job when it is missing (plain node image, macOS runners).
-  BUN_VERSION: "1.4.4"
-  # Zig, for the musl cross-builds (`napi build -x`). Also only installed in-job
-  # when missing; keep in sync with ci/Dockerfile.
-  ZIG_VERSION: "0.17.0"
+  BUN_VERSION: "1.5.0"
+  # Cross toolchains for `napi build -x`: zig + cargo-zigbuild for musl,
+  # cargo-xwin for Windows. Installed in-job when the image has another version
+  # or none; keep in sync with ci/Dockerfile.
+  ZIG_VERSION: "0.17.1"
+  CARGO_ZIGBUILD_VERSION: "0.25.1"
+  CARGO_XWIN_VERSION: "0.25.0"
   # Cap bun's parallel downloads/extractions so concurrent jobs on the same
   # runner don't contend and fail tarball extraction (default is 256).
   BUN_CONFIG_MAX_HTTP_REQUESTS: "32"
@@ -108,10 +117,11 @@ workflow:
 # Shared shell, pulled into every before_script via a single !reference. It only
 # DEFINES functions — each template calls the ones it needs.
 #
-# Every ensure_* function is idempotent and exits immediately when the tool is
-# already present, so they cost nothing on a prebuilt $BU_CI_IMAGE (ci/Dockerfile
-# bakes in bun + rust + cross targets + zig/cargo-zigbuild + node-gyp + libbz2 +
-# jq) and bootstrap a plain `node:26-trixie` — or a macOS runner — on demand.
+# Every ensure_* function is idempotent and installs nothing when the tool is
+# already present at the pinned version, so they cost nothing on a prebuilt
+# $BU_CI_IMAGE (ci/Dockerfile bakes in bun + rust + cross targets +
+# zig/cargo-zigbuild + cargo-xwin + node-gyp + libbz2 + jq) and bootstrap a plain
+# `node:26-trixie` — or a macOS runner — on demand.
 #
 #  - bun_ci_install(): resilient `bun install`. The real fix for the recurring
 #    "Fail extracting tarball" flake (rspack/rolldown/tsgo native bindings, etc.)
@@ -161,27 +171,28 @@ workflow:
       # musl cross-compilation only (`napi build -x`). Slow to install from
       # scratch — a prebuilt $BU_CI_IMAGE already has it.
       ensure_zig() {
-        command -v cargo-zigbuild >/dev/null 2>&1 && command -v zig >/dev/null 2>&1 && return 0
-        if command -v brew >/dev/null 2>&1; then
-          brew install zig
-        else
+        export PATH="/usr/local/zig:$PATH"
+        if [ "$(zig version 2>/dev/null)" != "$ZIG_VERSION" ]; then
           # The tarball is per-arch (zig-<arch>-linux-<ver>, arch BEFORE os) —
           # never hardcode x86_64 or an arm64 runner gets "Exec format error".
           zig_arch="$(uname -m)"
           [ "$zig_arch" = "arm64" ] && zig_arch="aarch64"
           curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-${zig_arch}-linux-${ZIG_VERSION}.tar.xz" \
             | tar -xJ -C /usr/local
+          # mv into an existing directory would nest the new version inside it.
+          rm -rf /usr/local/zig
           mv "/usr/local/zig-${zig_arch}-linux-${ZIG_VERSION}" /usr/local/zig
-          export PATH="/usr/local/zig:$PATH"
         fi
-        cargo install --locked cargo-zigbuild --version 0.24.0
+        [ "$(cargo-zigbuild --version 2>/dev/null)" = "cargo-zigbuild $CARGO_ZIGBUILD_VERSION" ] ||
+          cargo install --locked cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION"
       }
 
       # Windows MSVC cross-compilation only (`napi build -x` on a *-windows-msvc
-      # target). cargo-xwin fetches the MSVC CRT + Windows SDK on first use and
-      # compiles bsdiff's C (divsufsort) with clang-cl + llvm-lib. Debian ships
-      # neither name, but clang and llvm-ar switch to MSVC mode by the name they
-      # are invoked as, so symlinks do.
+      # target). cargo-xwin fetches the MSVC CRT + Windows SDK on first use. It
+      # links clang as clang-cl in its own cache directory and archives with
+      # llvm-ar, so only clang, lld and llvm must be installed. An image with only
+      # a versioned llvm-NN package has the llvm tools off PATH, so add that
+      # directory.
       ensure_xwin() {
         export XWIN_ACCEPT_LICENSE=1
         if ! ls /usr/lib/llvm-*/bin/llvm-ar >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
@@ -189,9 +200,8 @@ workflow:
         fi
         llvm_bin="$(ls -d /usr/lib/llvm-*/bin | sort -V | tail -n 1)"
         export PATH="$llvm_bin:$PATH"
-        command -v clang-cl >/dev/null 2>&1 || ln -s "$llvm_bin/clang" /usr/local/bin/clang-cl
-        command -v llvm-lib >/dev/null 2>&1 || ln -s "$llvm_bin/llvm-ar" /usr/local/bin/llvm-lib
-        command -v cargo-xwin >/dev/null 2>&1 || cargo install --locked cargo-xwin --version 0.23.1
+        [ "$(cargo-xwin --version 2>/dev/null)" = "cargo-xwin $CARGO_XWIN_VERSION" ] ||
+          cargo install --locked cargo-xwin --version "$CARGO_XWIN_VERSION"
       }
     - |
       bun_ci_install() {
@@ -268,7 +278,7 @@ workflow:
   tags:
     - $BU_CI_MACOS_TAG
   interruptible: true
-  # Generous: a cold pull of the ~30GB Tart VM image (if evicted from the runner)
+  # Generous: a cold pull of the ~70GB Tart VM image (if evicted from the runner)
   # can take a long time; once cached, real runs are minutes. Capped by the
   # project max job timeout (raised to 3h) and the runner's own max_timeout.
   timeout: 2h
@@ -371,6 +381,13 @@ release:
   extends: .base-rust
   stage: release
   interruptible: false
+  # Not on script_failure: a re-run starts from the pre-release commit, so once
+  # the version commit is pushed it fails on the existing tags or a
+  # non-fast-forward push.
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       when: manual
@@ -409,16 +426,28 @@ release:
     - git remote set-url --push origin "https://oauth2:${GITLAB_RELEASE_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"
     - git push origin "HEAD:refs/heads/${CI_DEFAULT_BRANCH}"
 
-    # Push each new tag individually + create a GitLab Release for the public
-    # packages; the private server/web/api tags are versioned but get no Release
-    # entry.
+    # Every tag goes to origin before anything else, because each one starts the
+    # deploy / publish pipeline of its package and a failing mirror or Releases
+    # API must not hold those back. One push per tag: GitLab creates no pipelines
+    # for a push that carries more than a few tags. Failures are collected, so
+    # that one of them does not stop the other steps.
     - |
-      PUBLIC_PACKAGES="@better-update/cli"
+      failed=""
       for tag in $(git tag --points-at HEAD); do
         echo "Pushing $tag"
-        git push origin "refs/tags/$tag"
+        pushed=""
+        for attempt in 1 2 3; do
+          if git push origin "refs/tags/$tag"; then pushed=1; break; fi
+          sleep 5
+        done
+        [ -n "$pushed" ] || failed="$failed origin:$tag"
         sleep 2
+      done
 
+      # Mirror and GitLab Release for the public packages; the private
+      # server/web/api tags are versioned but get no Release entry.
+      PUBLIC_PACKAGES="@better-update/cli"
+      for tag in $(git tag --points-at HEAD); do
         name="${tag%@*}"
         version="${tag##*@}"
 
@@ -426,6 +455,23 @@ release:
           *" $name "*) ;;
           *) echo "Skipping Release for non-public package $name"; continue ;;
         esac
+
+        # The CLI binaries are published to GitHub Releases (publish-cli), which
+        # needs the tag — and its commit — on the mirror first.
+        if [ -n "${GITHUB_RELEASE_TOKEN:-}" ] && [ "$name" = "@better-update/cli" ]; then
+          mirror="github.com/${BU_CLI_RELEASE_REPO:-aislopware/better-update}"
+          echo "Pushing $tag to $mirror"
+          git push "https://x-access-token:${GITHUB_RELEASE_TOKEN}@${mirror}.git" "refs/tags/$tag" ||
+            failed="$failed mirror:$tag"
+        fi
+
+        releases_url="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases"
+        encoded_tag="$(jq -rn --arg t "$tag" '$t|@uri')"
+        if curl --fail --silent --output /dev/null \
+             --header "PRIVATE-TOKEN: ${GITLAB_RELEASE_TOKEN}" "$releases_url/$encoded_tag"; then
+          echo "GitLab Release $tag already exists"
+          continue
+        fi
 
         pkg_dir=""
         for pj in apps/*/package.json packages/*/package.json; do
@@ -451,13 +497,6 @@ release:
           printf 'Release %s\n' "$tag" > "$notes_file"
         fi
 
-        # The CLI binaries are published to GitHub Releases (publish-cli), which
-        # needs the tag — and its commit — on the mirror first.
-        if [ -n "${GITHUB_RELEASE_TOKEN:-}" ] && [ "$name" = "@better-update/cli" ]; then
-          echo "Pushing $tag to github.com/${BU_CLI_RELEASE_REPO:-aislopware/better-update}"
-          git push "https://x-access-token:${GITHUB_RELEASE_TOKEN}@github.com/${BU_CLI_RELEASE_REPO:-aislopware/better-update}.git" "refs/tags/$tag"
-        fi
-
         echo "Creating GitLab Release $tag"
         jq -n --arg tag "$tag" --rawfile notes "$notes_file" \
           '{tag_name: $tag, name: $tag, description: $notes}' \
@@ -465,19 +504,25 @@ release:
               --header "PRIVATE-TOKEN: ${GITLAB_RELEASE_TOKEN}" \
               --header "Content-Type: application/json" \
               --data @- \
-              "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases" > /dev/null
+              "$releases_url" > /dev/null || failed="$failed release:$tag"
         rm -f "$notes_file"
       done
+      if [ -n "$failed" ]; then
+        echo "These steps failed:$failed. Finish them by hand (push one tag at a time), then retry a publish-cli job that failed meanwhile." >&2
+        exit 1
+      fi
 
 # ---------------------------------------------------------------------------
 # deploy (tag-triggered) — apply D1 migrations + `cf deploy` to Cloudflare.
 #
 # The repository tracks NO deployment identity, so both deploy jobs need the
 # BU_* CI variables that describe the target instance (see .env.deploy.example):
-#   required  BU_CF_ACCOUNT_ID BU_APP_HOST BU_EMAIL_SENDER
+#   required  BU_CF_ACCOUNT_ID BU_APP_HOST BU_ASSET_CDN_HOST BU_EMAIL_SENDER
 #             BU_D1_DATABASE_ID BU_KV_SESSION_ID BU_KV_BUILD_RESERVATIONS_ID
-#   as needed BU_CF_ZONE_ID BU_VAULT_HOST BU_ASSET_CDN_HOST BU_*_WORKER_NAME
-#             BU_D1_DATABASE_NAME BU_R2_* BU_SUPERADMIN_EMAILS BU_ORG_CREATION BU_*_CLIENT_ID
+#   as needed BU_CF_ZONE_ID BU_VAULT_HOST BU_*_WORKER_NAME
+#             BU_D1_DATABASE_NAME BU_R2_* BU_*ANALYTICS_DATASET BU_LEGAL_EMAIL
+#             BU_SUPERADMIN_EMAILS BU_ORG_CREATION BU_*_CLIENT_ID
+#             BU_RATE_LIMIT_*_NAMESPACE
 # Both scripts below resolve them strictly (BU_DEPLOY_STRICT=1) and fail the job
 # if a required one is missing, so a misconfigured pipeline cannot deploy a
 # placeholder.
@@ -588,6 +633,14 @@ build-bsdiff-linux:
   stage: build-native
   rules:
     - if: $CI_COMMIT_TAG =~ /^@better-update\/cli@/
+    # Cross toolchains otherwise run for the first time on a release tag.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - packages/bsdiff/**/*
+        - ci/Dockerfile
+        - .gitlab-ci.yml
+      when: manual
+      allow_failure: true
   parallel:
     matrix:
       - TARGET: x86_64-unknown-linux-gnu
@@ -647,6 +700,10 @@ build-cli-linux:
 # (generic package registry + release asset links, for instances without a
 # GitHub mirror). npm is not a distribution channel: @better-update/cli there is
 # deprecated. BU_CLI_RELEASE_REPO selects the GitHub repo.
+#
+# The GitHub release stays a draft until it has every file, because the
+# installers follow /releases/latest the moment it is published. Each step skips
+# or replaces what an earlier attempt left, so the job can be retried.
 publish-cli:
   extends: .base-bun
   stage: publish
@@ -672,21 +729,59 @@ publish-cli:
         gh_api() { curl --fail-with-body --silent --show-error \
           --header "Authorization: Bearer ${GITHUB_RELEASE_TOKEN}" \
           --header "Accept: application/vnd.github+json" "$@"; }
-        encoded_tag="$(jq -rn --arg t "$CI_COMMIT_TAG" '$t|@uri')"
-        release_id="$(gh_api "https://api.github.com/repos/${REPO}/releases/tags/${encoded_tag}" 2>/dev/null | jq -r .id || true)"
-        if [ -z "$release_id" ] || [ "$release_id" = "null" ]; then
-          echo "Creating GitHub release $CI_COMMIT_TAG on $REPO"
-          release_id="$(jq -n --arg tag "$CI_COMMIT_TAG" --arg sha "$CI_COMMIT_SHA" \
-              '{tag_name: $tag, name: $tag, target_commitish: $sha, body: "See CHANGELOG.md in apps/cli.", draft: false, prerelease: false, make_latest: "true"}' \
-            | gh_api --data @- "https://api.github.com/repos/${REPO}/releases" | jq -r .id)"
+        gh_repo="https://api.github.com/repos/${REPO}"
+        # Search the list: the by-tag endpoint does not return drafts.
+        release=""
+        page=1
+        while [ -z "$release" ]; do
+          releases="$(gh_api "${gh_repo}/releases?per_page=100&page=${page}")"
+          release="$(printf '%s' "$releases" | jq -c --arg t "$CI_COMMIT_TAG" 'first(.[] | select(.tag_name == $t))')"
+          if [ "$(printf '%s' "$releases" | jq length)" -lt 100 ]; then break; fi
+          page=$((page + 1))
+        done
+        if [ -z "$release" ]; then
+          echo "Creating draft GitHub release $CI_COMMIT_TAG on $REPO"
+          release="$(jq -n --arg tag "$CI_COMMIT_TAG" --arg sha "$CI_COMMIT_SHA" \
+              '{tag_name: $tag, name: $tag, target_commitish: $sha, body: "See CHANGELOG.md in apps/cli.", draft: true, prerelease: false}' \
+            | gh_api --data @- "${gh_repo}/releases")"
         fi
+        release_id="$(printf '%s' "$release" | jq -r .id)"
+        draft="$(printf '%s' "$release" | jq .draft)"
+        assets="$(gh_api "${gh_repo}/releases/${release_id}/assets?per_page=100")"
         for f in release/*; do
           name="$(basename "$f")"
+          digest="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+          # Installers already download from a published release, and a rebuild may
+          # not be byte-identical: there, a complete file stays as it is.
+          if printf '%s' "$assets" | jq -e --arg n "$name" --arg d "$digest" --argjson draft "$draft" \
+               'any(.[]; .name == $n and .state == "uploaded" and (($draft | not) or .digest == $d))' > /dev/null; then
+            echo "$name is already on GitHub release $release_id"
+            continue
+          fi
+          # GitHub refuses a second asset of the same name, even when the first
+          # upload was cut off.
+          for asset_id in $(printf '%s' "$assets" | jq -r --arg n "$name" '.[] | select(.name == $n) | .id'); do
+            gh_api --request DELETE "${gh_repo}/releases/assets/${asset_id}"
+          done
           echo "Uploading $name to GitHub release $release_id"
           gh_api --header "Content-Type: application/octet-stream" \
             --data-binary "@$f" \
             "https://uploads.github.com/repos/${REPO}/releases/${release_id}/assets?name=${name}" > /dev/null
         done
+        if [ "$draft" = "true" ]; then
+          # Finishing the draft of an older version must not move "latest" back to
+          # it. The list is newest first, so its first page is enough.
+          make_latest="$(gh_api "${gh_repo}/releases?per_page=100" | jq -r --arg v "$VERSION" '
+            # A pre-release sorts before the version it leads up to.
+            def key: split("-") | [(.[0] | split(".") | map(tonumber? // 0)), length == 1];
+            "@better-update/cli@" as $prefix
+            | any(.[]; (.draft or .prerelease | not) and (.tag_name | startswith($prefix))
+                and (.tag_name | ltrimstr($prefix) | key) > ($v | key))
+            | not')"
+          echo "Publishing GitHub release $release_id (latest: $make_latest)"
+          jq -n --arg latest "$make_latest" '{draft: false, make_latest: $latest}' \
+            | gh_api --request PATCH --data @- "${gh_repo}/releases/${release_id}" > /dev/null
+        fi
       else
         echo "GITHUB_RELEASE_TOKEN not set — skipping GitHub Releases upload."
       fi
@@ -694,14 +789,19 @@ publish-cli:
       # --- GitLab Release assets -----------------------------------------------
       pkg_base="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/better-update-cli/${VERSION}"
       tag_path="$(jq -rn --arg t "$CI_COMMIT_TAG" '$t|@uri')"
+      links_url="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases/${tag_path}/assets/links"
+      gl_api() { curl --fail-with-body --silent --show-error \
+        --header "PRIVATE-TOKEN: ${GITLAB_RELEASE_TOKEN}" "$@"; }
+      links="$(gl_api "${links_url}?per_page=100")"
       for f in release/*; do
         name="$(basename "$f")"
         echo "Uploading $name to the GitLab package registry"
         curl --fail-with-body --silent --show-error \
           --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file "$f" "${pkg_base}/${name}" > /dev/null
+        # A link name is unique within a release, and its URL never changes.
+        if printf '%s' "$links" | jq -e --arg n "$name" 'any(.[]; .name == $n)' > /dev/null; then
+          continue
+        fi
         jq -n --arg name "$name" --arg url "${pkg_base}/${name}" '{name: $name, url: $url, link_type: "package"}' \
-          | curl --fail-with-body --silent --show-error \
-              --header "PRIVATE-TOKEN: ${GITLAB_RELEASE_TOKEN}" \
-              --header "Content-Type: application/json" --data @- \
-              "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases/${tag_path}/assets/links" > /dev/null
+          | gl_api --header "Content-Type: application/json" --data @- "$links_url" > /dev/null
       done

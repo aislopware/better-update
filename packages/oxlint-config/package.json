@@ -10,6 +10,6 @@
     "./functional-plugin": "./src/functional-plugin.mjs"
   },
   "peerDependencies": {
-    "oxlint": "^1.90.0"
+    "oxlint": "^1.99.0"
   }
 }

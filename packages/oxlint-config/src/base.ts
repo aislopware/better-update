@@ -133,11 +133,14 @@ export default defineConfig({
     "typescript/explicit-module-boundary-types": "off",
     "typescript/prefer-readonly-parameter-types": "off",
     "typescript/prefer-nullish-coalescing": "off",
-    // Conflicts with the Effect idiom `return yield* <error>` (the @effect/language-service
-    // `missingReturnYieldStar` diagnostic). `yield* error` is `never`-typed, so a generator
-    // that exits via `return yield* error` on some branches and falls through to void on others
-    // is type-safe, but consistent-return (not `never`-aware) flags it. Effect LS wins here.
+    // Conflicts with the Effect idiom `return yield* <error>`. `yield* error` is `never`-typed,
+    // so a generator that exits via `return yield* error` on some branches and falls through to
+    // void on others is type-safe, but consistent-return (not `never`-aware) flags it.
     "typescript/consistent-return": "off",
+    // Reports a condition on `Promise<T> | T`, where an `await` was probably forgotten. react.ts sets
+    // its own options without this one, because ReactNode includes Promise and every slot prop
+    // tested in JSX would be reported.
+    "typescript/no-misused-promises": ["warn", { checksConditionals: { flagUnions: "strict" } }],
 
     "unicorn/filename-case": "off",
     "unicorn/no-abusive-eslint-disable": "off",
@@ -180,19 +183,7 @@ export default defineConfig({
 
     "jsdoc/require-param": "off",
     "jsdoc/require-returns": "off",
-    // @effect/language-service config tags (effect-tsgo). These are read by the
-    // Effect LS, not standard JSDoc — register them so check-tag-names accepts them.
-    "jsdoc/check-tag-names": [
-      "warn",
-      {
-        definedTags: [
-          "effect-expect-leaking",
-          "effect-leakable-service",
-          "effect-diagnostics",
-          "effect-diagnostics-next-line",
-        ],
-      },
-    ],
+    "jsdoc/check-tag-names": "warn",
 
     "oxc/no-accumulating-spread": "off",
     "oxc/no-async-await": "off",
@@ -204,6 +195,11 @@ export default defineConfig({
     "vitest/prefer-to-be-falsy": "off",
     "vitest/prefer-lowercase-title": "off",
     "vitest/require-hook": "off",
+    // New in oxlint 1.96. They ask for blank lines around every statement group and expect
+    // block and find no defects; `padding-around-all` also repeats the specific hook, describe
+    // and test padding rules, which stay on.
+    "vitest/padding-around-all": "off",
+    "vitest/padding-around-expect-groups": "off",
 
     "jest/prefer-importing-jest-globals": "off",
     "jest/no-standalone-expect": "off",
@@ -282,15 +278,8 @@ export default defineConfig({
       },
     },
   ],
-  ignorePatterns: [
-    "dist",
-    "node_modules",
-    ".turbo",
-    "**/*.gen.ts",
-    "**/*.d.ts",
-    "coverage",
-    "vitest.config.*",
-  ],
+  // No `ignorePatterns` here: oxlint does not inherit it through `extends`, so
+  // each package sets its own.
   options: {
     typeAware: true,
     denyWarnings: true,

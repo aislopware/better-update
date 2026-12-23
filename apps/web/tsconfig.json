@@ -1,16 +1,8 @@
 {
   "extends": "@better-update/typescript-config/react.json",
   "compilerOptions": {
-    "types": ["vite/client", "vitest/globals"],
-    "plugins": [
-      {
-        "name": "@effect/language-service",
-        "diagnostics": true,
-        "includeSuggestionsInTsc": true,
-        "ignoreEffectSuggestionsInTscExitCode": true,
-        "ignoreEffectWarningsInTscExitCode": false
-      }
-    ]
+    "types": ["vite/client", "vitest/globals", "@testing-library/jest-dom/vitest"],
+    "allowImportingTsExtensions": true
   },
   "include": ["src", "*.ts", ".cloudflare/types"]
 }

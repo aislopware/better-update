@@ -15,7 +15,7 @@ const parseEnvFile = (filePath: string): Record<string, string> =>
     : {};
 
 /**
- * Wrangler's remote R2 proxy needs `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN`
+ * The Vitest plugin's remote R2 bindings need `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN`
  * in process env. Map them from `.env.local` (which uses `E2E_*` prefix) so
  * `bun run test:integrations` works without the caller exporting them manually.
  */
@@ -43,8 +43,26 @@ const hydrateCloudflareProcessEnv = () => {
  */
 const R2_E2E = ["tests/e2e/direct-upload-flow.test.ts"];
 
+/**
+ * Answers every request the worker sends out of the local pool, so these suites
+ * need no network. Analytics Engine is the only external API the server calls
+ * with `fetch`: it is refused, as it is for a token without the read permission.
+ * Any other host is a request nobody planned for, and fails naming its URL.
+ */
+const localOutbound = (request: { readonly url: string }) => {
+  if (new URL(request.url).hostname === "api.cloudflare.com") {
+    return new Response("Refused by the test pool", { status: 403 });
+  }
+  throw new Error(`The test pool allows no network, but the worker requested ${request.url}`);
+};
+
 export default defineConfig(async () => {
   hydrateCloudflareProcessEnv();
+  // Pinned so a developer's `BU_RATE_LIMIT_*_NAMESPACE=off` cannot remove the
+  // limiter bindings under test. `cloudflare.config.ts` declares them, so the
+  // `bindings` below cannot supply them; the environment beats `.env.deploy`.
+  process.env["BU_RATE_LIMIT_GENERAL_NAMESPACE"] = "7204101";
+  process.env["BU_RATE_LIMIT_STRICT_NAMESPACE"] = "7204102";
   const migrations = await readD1Migrations(path.join(import.meta.dirname, "migrations"));
 
   // Shared Workers-runtime pool options for the integration + pool-backed e2e
@@ -52,12 +70,13 @@ export default defineConfig(async () => {
   // bindings, so both run the real worker against local bindings.
   const workersTestOptions = {
     // `cloudflare.config.ts`, evaluated with `mode: "test"` (the Vite mode).
-    experimental: { newConfig: true },
+    config: true,
     // Match the vite plugin in vite.config.ts — the Workers vitest plugin also
     // chokes on remote bindings when Durable Object bindings are present
     // (CF API 10375 on edge-preview).
     remoteBindings: false,
     miniflare: {
+      outboundService: localOutbound,
       bindings: {
         TEST_MIGRATIONS: migrations,
         TEST_MODE: "true",
@@ -90,9 +109,11 @@ export default defineConfig(async () => {
   // production buckets.
   // Real Cloudflare creds come from `.env.local` (E2E_*); the remote proxy auth
   // (CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN) is hydrated above.
+  // Only the bindings are shared: these files need the network, so they must not
+  // take `outboundService`.
   const envLocal = parseEnvFile(path.join(import.meta.dirname, ".env.local"));
   const realR2TestOptions = {
-    experimental: { newConfig: true },
+    config: true,
     remoteBindings: true,
     miniflare: {
       bindings: {
@@ -106,13 +127,7 @@ export default defineConfig(async () => {
     },
   };
 
-  // Vitest 5 caches transformed modules on disk by default and hands a reused
-  // worker the whole cached import graph in one snapshot. The Workers plugin
-  // inlines that snapshot into ONE WebSocket message to workerd (~60 MB for
-  // this server), which workerd closes with 1009 "Message is too large" — so
-  // every test file after a worker's first died as "Worker exited
-  // unexpectedly". Without the disk cache the snapshot carries no module code.
-  const workersRuntime = { fsModuleCache: false, setupFiles: ["./tests/setup-d1.ts"] };
+  const workersRuntime = { setupFiles: ["./tests/setup-d1.ts"] };
 
   return {
     test: {

@@ -7,28 +7,20 @@
         "@tanstack/react-query",
         "@tanstack/react-router",
         "conventional-changelog-conventionalcommits",
-        "kysely",
-        "type-fest"
+        "kysely"
       ]
     },
     "apps/server": {
-      "entry": [
-        "cloudflare.config.ts",
-        "src/index.ts",
-        "src/app-layer.ts",
-        "src/infrastructure-layer.ts"
-      ],
-      "project": ["*.ts", "src/**/*.ts", "tests/**/*.ts"],
-      "ignoreDependencies": ["cloudflare"]
+      "entry": ["src/app-layer.ts", "src/infrastructure-layer.ts"],
+      "project": ["*.ts", "src/**/*.ts", "tests/**/*.ts"]
     },
     "apps/web": {
-      "entry": ["cloudflare.config.ts"],
       "project": ["*.ts", "src/**/*.{ts,tsx,css}", "tests/**/*.ts"]
     },
     "apps/cli": {
       "entry": ["tests/interactive/harness/**/*.ts"],
       "project": ["src/**/*.ts", "tests/**/*.ts", "scripts/**/*.ts"],
-      "ignoreDependencies": ["expo", "@effect/platform-node-shared"],
+      "ignoreDependencies": ["expo"],
       "ignoreBinaries": ["openssl", "keytool", "ditto"]
     },
     "packages/api": {
@@ -45,7 +37,6 @@
       "project": ["src/**/*.{ts,tsx}"]
     },
     "packages/bsdiff": {
-      "ignore": ["oxlint.config.mjs"],
       "ignoreDependencies": ["@better-update/bsdiff-.+"],
       "ignoreUnresolved": ["\\./bsdiff\\."]
     }

@@ -37,6 +37,8 @@ export default defineConfig({
           globalSetup: ["./tests/e2e/global-setup.ts"],
           hookTimeout: 120_000,
           testTimeout: 900_000,
+          // Just under the test timeout; see tests/helpers/cli-e2e.ts.
+          env: { BETTER_UPDATE_E2E_COMMAND_TIMEOUT_MS: "890000" },
           fileParallelism: false,
         },
       },

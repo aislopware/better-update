@@ -21,6 +21,7 @@ export default defineConfig({
   rules: {
     "@tanstack/router/create-route-property-order": "warn",
     "@tanstack/router/route-param-names": "warn",
+    "@tanstack/router/no-unselected-router-state": "warn",
 
     "no-restricted-imports": [
       "warn",
@@ -78,15 +79,6 @@ export default defineConfig({
     ],
   },
   overrides: [
-    {
-      // The one place a React rule is legitimately suppressed: useMountEffect exists precisely
-      // to hold the empty dependency array that exhaustive-deps objects to, and no phrasing of
-      // it satisfies the rule (a hoisted deps constant is reported the same way). React Compiler
-      // therefore skips this hook -- which costs nothing, since a one-line `useEffect(effect, [])`
-      // wrapper has no render work to memoize.
-      files: ["**/use-mount-effect.ts"],
-      rules: { "react/rule-suppression": "off" },
-    },
     {
       files: ["**/*.test.*", "**/*.spec.*", "**/__tests__/**", "**/tests/**"],
       rules: {

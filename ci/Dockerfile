@@ -10,17 +10,19 @@
 #   docker push  <your-registry>/better-update-ci:node26
 #   # then set CI/CD variable BU_CI_IMAGE=<your-registry>/better-update-ci:node26
 #
-# Bumping BUN_VERSION / RUST / ZIG_VERSION / cargo-zigbuild / cargo-xwin → rebuild +
-# push a new tag. Keep the versions in sync with `.gitlab-ci.yml` (`variables:` and
-# the `cargo install` pins in `.ci-setup`).
+# Bumping any version ARG below, or RUST → rebuild + push a new tag. Keep the
+# versions in sync with `variables:` in `.gitlab-ci.yml`: a job reinstalls every
+# tool whose version differs there.
 #
 # IMPORTANT: rust is installed to the DEFAULT ~/.cargo / ~/.rustup (NOT
 # CARGO_HOME/RUSTUP_HOME) because `turbo run build` runs in strict env mode and
 # strips those vars — a redirected home would be invisible to napi's cargo.
 FROM node:26-trixie
 
-ARG BUN_VERSION=1.4.4
-ARG ZIG_VERSION=0.17.0
+ARG BUN_VERSION=1.5.0
+ARG ZIG_VERSION=0.17.1
+ARG CARGO_ZIGBUILD_VERSION=0.25.1
+ARG CARGO_XWIN_VERSION=0.25.0
 ARG RUST_TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-msvc"
 
 ENV BUN_VERSION=${BUN_VERSION} \
@@ -51,15 +53,12 @@ RUN ZIG_ARCH="$(uname -m)" \
     && curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-${ZIG_ARCH}-linux-${ZIG_VERSION}.tar.xz" \
       | tar -xJ -C /usr/local \
     && mv "/usr/local/zig-${ZIG_ARCH}-linux-${ZIG_VERSION}" /usr/local/zig \
-    && cargo install --locked cargo-zigbuild --version 0.24.0 \
+    && cargo install --locked cargo-zigbuild --version "${CARGO_ZIGBUILD_VERSION}" \
     && zig version && cargo-zigbuild --version
 
 # cargo-xwin (Windows MSVC cross via `napi build -x`); it fetches the MSVC CRT +
-# Windows SDK on first use. bsdiff's C compiles with clang-cl + llvm-lib, names
-# Debian doesn't ship: clang / llvm-ar take MSVC mode from the invoked name.
+# Windows SDK on first use. It links clang as clang-cl in its own cache directory
+# and archives with llvm-ar, so only clang, lld and llvm must be installed.
 RUN apt-get update && apt-get install -y --no-install-recommends llvm \
     && rm -rf /var/lib/apt/lists/* \
-    && LLVM_BIN="$(ls -d /usr/lib/llvm-*/bin | sort -V | tail -n 1)" \
-    && ln -s "$LLVM_BIN/clang" /usr/local/bin/clang-cl \
-    && ln -s "$LLVM_BIN/llvm-ar" /usr/local/bin/llvm-lib \
-    && cargo install --locked cargo-xwin --version 0.23.1 && cargo-xwin --version
+    && cargo install --locked cargo-xwin --version "${CARGO_XWIN_VERSION}" && cargo-xwin --version

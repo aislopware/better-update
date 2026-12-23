@@ -9,7 +9,6 @@
     "ANDROID_SDK_ROOT",
     "ASSETS_BUCKET_NAME",
     "BUILD_BUCKET_NAME",
-    "CLOUDFLARE_ACCOUNT_ID",
     "E2E_ASSETS_BUCKET_NAME",
     "E2E_BUILD_BUCKET_NAME",
     "E2E_CF_ACCOUNT_ID",
@@ -55,7 +54,8 @@
     },
     "test:e2e": {
       "dependsOn": ["^build"],
-      "cache": false
+      "cache": false,
+      "passThroughEnv": ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN"]
     },
     "typegen:cf": {
       "dependsOn": ["^typegen:cf"],

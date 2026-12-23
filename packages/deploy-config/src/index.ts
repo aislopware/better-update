@@ -64,6 +64,11 @@ const KEYS = {
   // Who may create an organization: `approved` (any approved user) or
   // `superadmin` (superadmins only; everyone else joins by invitation).
   BU_ORG_CREATION: { fallback: "approved" },
+  // Namespaces of the two rate-limit bindings on /api/auth/*. Workers in one
+  // account that name the same namespace share its counters. `off` drops the
+  // binding, and with it that tier's limit.
+  BU_RATE_LIMIT_GENERAL_NAMESPACE: { fallback: "7204101" },
+  BU_RATE_LIMIT_STRICT_NAMESPACE: { fallback: "7204102" },
   BU_GITHUB_CLIENT_ID: { fallback: "" },
   BU_GOOGLE_CLIENT_ID: { fallback: "" },
   // GitHub `owner/repo` whose Releases carry the CLI binaries (`install.sh`,
@@ -114,6 +119,10 @@ export interface DeployConfig {
   readonly superadminEmails: string;
   /** Who may create an organization. */
   readonly orgCreation: OrgCreationPolicy;
+  /** Rate-limit namespace of the general /api/auth/* tier; undefined when off. */
+  readonly rateLimitGeneralNamespace: string | undefined;
+  /** Rate-limit namespace of the sign-in tier; undefined when off. */
+  readonly rateLimitStrictNamespace: string | undefined;
   readonly githubClientId: string;
   readonly googleClientId: string;
   /** GitHub `owner/repo` the CLI binaries are released from. */
@@ -124,6 +133,12 @@ const readEnvFile = (file: string): Record<string, string> =>
   fs.existsSync(file) ? parseDotenvContent(fs.readFileSync(file, "utf8")) : {};
 
 /**
+ * What `.env.deploy` itself holds, whatever the environment says — for tooling that
+ * writes to the file and must not lose a value that an environment variable hides.
+ */
+export const loadDeployFileValues = (): Record<string, string> => readEnvFile(OVERRIDES_FILE);
+
+/**
  * The keys that are set, merged — unvalidated, for tooling that fills the gaps.
  * Resolution runs over the KEYS registry rather than over whichever keys happen
  * to be in a file, so CI can supply every value through the environment alone.
@@ -131,7 +146,7 @@ const readEnvFile = (file: string): Record<string, string> =>
  * the file's value.
  */
 export const loadDeployValues = (): Record<string, string> => {
-  const fromFile = readEnvFile(OVERRIDES_FILE);
+  const fromFile = loadDeployFileValues();
   return Object.fromEntries(
     DEPLOY_KEYS.flatMap((key) => {
       const value = process.env[key] ?? fromFile[key];
@@ -176,6 +191,19 @@ const parseOrgCreation = (raw: string): OrgCreationPolicy => {
   return policy;
 };
 
+/** A rate-limit namespace id (a positive integer), or undefined for `off`. */
+const parseRateLimitNamespace = (key: DeployKey, raw: string): string | undefined => {
+  const namespace = raw.trim();
+  if (namespace === "off") {
+    return undefined;
+  }
+  if (!/^[1-9]\d*$/u.test(namespace)) {
+    // eslint-disable-next-line functional/no-throw-statements -- config loader: a throw is how cf, Vite and Bun macros report an unusable config
+    throw new Error(`${key} must be a positive whole number or "off"; got "${raw}".`);
+  }
+  return namespace;
+};
+
 const stripTrailingSlash = (value: string): string => value.replace(/\/$/u, "");
 
 export interface LoadOptions {
@@ -204,6 +232,7 @@ export const loadDeployConfig = (options: LoadOptions = {}): DeployConfig => {
   const assetCdnHost = read("BU_ASSET_CDN_HOST");
   const emailSender = read("BU_EMAIL_SENDER");
   const legalEmail = read("BU_LEGAL_EMAIL");
+  const readNamespace = (key: DeployKey) => parseRateLimitNamespace(key, read(key));
 
   return {
     accountId: read("BU_CF_ACCOUNT_ID"),
@@ -231,6 +260,8 @@ export const loadDeployConfig = (options: LoadOptions = {}): DeployConfig => {
     legalEmail: legalEmail.length > 0 ? legalEmail : emailSender,
     superadminEmails: read("BU_SUPERADMIN_EMAILS"),
     orgCreation: parseOrgCreation(read("BU_ORG_CREATION")),
+    rateLimitGeneralNamespace: readNamespace("BU_RATE_LIMIT_GENERAL_NAMESPACE"),
+    rateLimitStrictNamespace: readNamespace("BU_RATE_LIMIT_STRICT_NAMESPACE"),
     githubClientId: read("BU_GITHUB_CLIENT_ID"),
     googleClientId: read("BU_GOOGLE_CLIENT_ID"),
     cliReleaseRepo: read("BU_CLI_RELEASE_REPO"),

@@ -27,6 +27,13 @@ const APP_PATHS = [
   "/openapi.json",
 ] as const;
 
+// Counts requests per Cloudflare location over 10 seconds. The limits must match
+// the rules in src/auth/rate-limit.ts, which picks the binding per request.
+const rateLimit = (namespace: string | undefined, limit: number) =>
+  namespace === undefined
+    ? undefined
+    : bindings.rateLimit({ namespace, simple: { limit, period: 10 } });
+
 const routes = (config: DeployConfig) => {
   // No zone means no custom domain: the worker is reachable on *.workers.dev
   // only, and route entries would be rejected at deploy time.
@@ -70,18 +77,22 @@ export default defineConfig(({ mode }) => {
       name: config.serverWorkerName,
       // The newest date the bundled workerd supports. Node.js compatibility has
       // been on by default since 2026-08-04, so it needs no flag.
-      compatibilityDate: "2026-10-23",
+      compatibilityDate: "2026-12-17",
       entrypoint,
       // Workers Cache: an HTTP cache in FRONT of the fetch handler — hits return
       // without invoking the Worker (no CPU billed, no D1/R2 touched). Opt-in per
       // response: only GET/HEAD responses with a cacheable Cache-Control are
       // stored; `private`/`no-store`/`Set-Cookie` bypass, and src/index.ts stamps
-      // `no-store` on anything that says nothing. Today only full OTA bundles
-      // (public, immutable) and /api/config (max-age=60) opt in.
+      // `no-store` on anything that says nothing. Full OTA bundles opt in (public,
+      // immutable), and for a minute to an hour so do /api/config, the desktop
+      // release index and latest-download links, the store feed and the APT
+      // files. A desktop feed whose request counts as an update check is
+      // `private`: a cached answer would hide the check.
       // `crossVersionCache` keeps entries across deploys: full bundles are
       // content-addressed by hash so a new Worker version never changes their
       // bytes, and flushing them on every release would re-pay a cold R2 read per
-      // bundle per colo. Escape hatch: ctx.cache.purge({ purgeEverything: true }).
+      // bundle per colo. A short-lived entry can outlive a deploy by its max-age.
+      // Escape hatch: ctx.cache.purge({ purgeEverything: true }).
       cache: { enabled: true, crossVersionCache: true },
       observability: { enabled: true, issues: { enabled: true } },
       // Same default Wrangler applied: workers.dev only when there are no routes.
@@ -131,6 +142,8 @@ export default defineConfig(({ mode }) => {
         DESKTOP_ANALYTICS: bindings.analyticsEngineDataset({
           name: config.desktopAnalyticsDataset,
         }),
+        AUTH_RATE_LIMIT_GENERAL: rateLimit(config.rateLimitGeneralNamespace, 100),
+        AUTH_RATE_LIMIT_STRICT: rateLimit(config.rateLimitStrictNamespace, 20),
         EMAIL: bindings.sendEmail({ allowedSenderAddresses: [config.emailSender] }),
         ACCOUNT_ID: bindings.text(config.accountId),
         // The bindings above name the datasets for WRITES; the SQL API takes the
@@ -158,6 +171,12 @@ export default defineConfig(({ mode }) => {
         // HARD-BLOCKS (exits non-zero) when its version is <= this — so to force an
         // upgrade after a release, set this to the version you want to retire (that
         // version and everything older are blocked). "0.0.0" blocks nothing.
+        // A change that adds a value to a response literal, or removes a response
+        // field, raises this in the same commit: a CLI rejects the whole response
+        // over one value it does not know.
+        // 0.82.1 and older cannot decode a Windows or Linux build (platforms
+        // `windows` / `linux`, artifacts `exe` / `msi` / `appimage` / `deb` /
+        // `rpm`), so any build list containing one fails in them.
         // 0.80.2 and older cannot decode the macOS Developer ID builds this server
         // now stores (platform `macos`, distribution `developer-id`, `dmg` / `zip`
         // / `pkg` / `tar.gz` artifacts, `DEVELOPER_ID` provisioning profiles): any
@@ -196,8 +215,7 @@ export default defineConfig(({ mode }) => {
         // org, reported as success. 0.71.4 and older never baked
         // `expo-channel-name` or a runtimeVersion into non-Expo builds, so their
         // updates published green and reached nobody. All covered by this bound.)
-        REQUIRE_CLI_VERSION_ABOVE: bindings.text("0.80.2"),
-        ENVIRONMENT: bindings.text("production"),
+        REQUIRE_CLI_VERSION_ABOVE: bindings.text("0.82.1"),
         // Comma-separated allowlist of superadmin emails. A user signing in with
         // a matching email is auto-promoted (global role "admin" + approved) on
         // first login and can approve other users from the dashboard; everyone

@@ -16,7 +16,7 @@ export default defineConfig({
     // eslint-disable-next-line node/no-process-env -- config file
     port: Number(process.env["PORT"]) || 6781,
     ...(portless && {
-      hmr: { host: "server.better-update.localhost", protocol: "wss" as const, clientPort: 443 },
+      ws: { host: "server.better-update.localhost", protocol: "wss" as const, clientPort: 443 },
       allowedHosts: ["server.better-update.localhost"],
     }),
   },

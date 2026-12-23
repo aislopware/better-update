@@ -11,15 +11,15 @@ crate-type = ["cdylib"]
 [dependencies]
 # N-API 3 binding + derive macros. N-API is ABI-stable and loads under bun,
 # unlike the legacy NAN/V8 addon (bsdiff-node) it replaces.
-napi = { version = "3", default-features = false, features = ["napi4"] }
-napi-derive = "3"
+napi = { version = "3.17", default-features = false, features = ["napi4"] }
+napi-derive = "3.8"
 # qbsdiff produces classic bsdiff-4.x (BSDIFF40) patches: 8-byte magic, 32-byte
 # header, three bzip2 streams (control/diff/extra) — the format expo-updates 56's
 # vendored bspatch.c hard-checks and applies.
 qbsdiff = "1.4.4"
 
 [build-dependencies]
-napi-build = "2"
+napi-build = "2.7"
 
 [profile.release]
 lto = true
