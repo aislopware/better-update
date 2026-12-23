@@ -23,9 +23,9 @@
  * Exit 0 = gate PASS. Any non-zero exit = gate FAIL (do not ship).
  */
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir, platform } from "node:os";
 import { dirname, join } from "node:path";
@@ -98,7 +98,7 @@ try {
 
   // ── 3. Load THIS package's native producer (the runtime path the CLI uses) ─
   const require = createRequire(import.meta.url);
-  /** @type {{ diffSync: (o: string, n: string, p: string) => void }} */
+  /** @type {{ diff: (o: string, n: string, p: string) => Promise<void> }} */
   let bsdiff;
   try {
     bsdiff = require(PKG_ROOT);
@@ -107,10 +107,10 @@ try {
       `failed to load @better-update/bsdiff native addon from ${PKG_ROOT}.\n      ${String(cause)}\n      Run \`bun run build\` first to produce the host .node binary.`,
     );
   }
-  if (typeof bsdiff.diffSync !== "function") {
-    fail("@better-update/bsdiff loaded but does not expose diffSync");
+  if (typeof bsdiff.diff !== "function") {
+    fail("@better-update/bsdiff loaded but does not expose diff");
   }
-  pass("loaded @better-update/bsdiff native producer (diffSync)");
+  pass("loaded @better-update/bsdiff native producer (diff)");
 
   // ── 4. Build a representative (base, new) pair ────────────────────────────
   //
@@ -133,7 +133,7 @@ try {
 
   // ── 5. Produce a patch with @better-update/bsdiff ─────────────────────────
   const patchFile = join(work, "patch.bsdiff");
-  bsdiff.diffSync(baseFile, newFile, patchFile);
+  await bsdiff.diff(baseFile, newFile, patchFile);
   const patch = readFileSync(patchFile);
   const patchMagic = patch.subarray(0, 8).toString("latin1");
   if (patchMagic !== BSDIFF40_MAGIC) {
@@ -203,6 +203,32 @@ try {
     fail("applying the patch to a WRONG base reconstructed `new` (should diverge)");
   }
   pass("negative control B: wrong-base apply diverges from new");
+
+  // ── 9. A panic in the diff rejects the promise ────────────────────────────
+  // qbsdiff panics on an input of 2 GiB. In a process of its own, because the
+  // failure this guards against is that the panic aborts the whole process. The
+  // file is sparse, but the addon reads it into 2 GiB of memory.
+  const hugeFile = join(work, "huge.bundle");
+  writeFileSync(hugeFile, "");
+  truncateSync(hugeFile, 2 ** 31);
+  const huge = spawnSync(
+    process.execPath,
+    [
+      "-e",
+      "require(process.argv[1]).diff(...process.argv.slice(2)).then(() => process.exit(1), (cause) => console.log(cause.message))",
+      PKG_ROOT,
+      hugeFile,
+      newFile,
+      join(work, "huge.patch"),
+    ],
+    { encoding: "utf8" },
+  );
+  if (huge.status !== 0 || !huge.stdout.startsWith("bsdiff failed to compute a patch: ")) {
+    fail(
+      `a diff that panics did not reject its promise (exit ${huge.status}, signal ${huge.signal}).\n      ${huge.stderr}`,
+    );
+  }
+  pass("a panic in the diff rejects the promise instead of aborting the process");
 
   console.log("\n  GATE PASS — qbsdiff BSDIFF40 output is bspatch.c-applyable; controls hold.\n");
 } catch (cause) {
