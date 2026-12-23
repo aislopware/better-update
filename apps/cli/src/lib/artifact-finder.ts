@@ -33,6 +33,15 @@ interface FoundFile {
 }
 
 /**
+ * Linux stamps a file with the time of the last kernel tick, up to 10 ms ago, so
+ * a file written right after `Date.now()` can look older than it.
+ */
+const CLOCK_TICK_MS = 10;
+
+const isWrittenSince = (file: FoundFile, minMtimeMs: number): boolean =>
+  file.mtimeMs >= minMtimeMs - CLOCK_TICK_MS;
+
+/**
  * Case-insensitive filename filter: match by trailing extension, or by the
  * exact file name for outputs whose directory holds same-extension siblings
  * (e.g. R8 writes mapping/seeds/usage/configuration/resources `.txt` files
@@ -77,7 +86,7 @@ const walkAndFind = (
 
 const newest = (files: readonly FoundFile[], minMtimeMs?: number): FoundFile | undefined => {
   const eligible =
-    minMtimeMs === undefined ? files : files.filter((file) => file.mtimeMs >= minMtimeMs);
+    minMtimeMs === undefined ? files : files.filter((file) => isWrittenSince(file, minMtimeMs));
   return maxBy(eligible, (file) => file.mtimeMs);
 };
 
@@ -253,7 +262,7 @@ export const findArtifactsByGlob = (
     const { baseDir, pattern, minMtimeMs = 0 } = options;
     const entries = yield* globEntries(options);
     const found = entries
-      .filter((entry) => entry.type === "File" && entry.mtimeMs >= minMtimeMs)
+      .filter((entry) => entry.type === "File" && isWrittenSince(entry, minMtimeMs))
       .map((entry) => entry.path)
       .toSorted();
     if (found.length === 0) {
@@ -334,7 +343,7 @@ export const findAndroidArtifact = ({
 
     for (const root of [expectedDir, outputsRoot]) {
       const files = yield* walkAndFind(root, toPredicate({ extension: `.${format}` }));
-      const eligible = files.filter((file) => file.mtimeMs >= (minMtimeMs ?? 0));
+      const eligible = files.filter((file) => isWrittenSince(file, minMtimeMs ?? 0));
       const picked = newest(eligible);
       if (picked) {
         return format === "apk"

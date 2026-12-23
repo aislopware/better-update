@@ -24,8 +24,14 @@ describe(openUrl, () => {
   });
 
   it("reports an opener that cannot be executed", async () => {
-    writeFileSync(path.join(binDir, "xdg-open"), "\0not a program", { mode: 0o755 });
+    writeFileSync(path.join(binDir, "xdg-open"), "#!/bin/sh\n", { mode: 0o644 });
     await expect(Effect.runPromise(openUrl("https://example.com", "linux"))).resolves.toBe(false);
+  });
+
+  it("reports an address that spawn throws on", async () => {
+    await expect(Effect.runPromise(openUrl("https://example.com/\0", "linux"))).resolves.toBe(
+      false,
+    );
   });
 
   it("neither waits for the opener nor stops it", async () => {

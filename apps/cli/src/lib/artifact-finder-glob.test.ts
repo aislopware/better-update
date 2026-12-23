@@ -139,6 +139,15 @@ describe("artifactPath matching", () => {
         expect(yield* inTree({ "out/app.apk": 1 }, findFile(pattern))).toBe("out/app.apk");
       }),
   );
+
+  it.effect("takes a file that Linux dated a few milliseconds before the build", () =>
+    Effect.gen(function* () {
+      expect(yield* inTree({ "out/app.apk": -0.008 }, findFile("out/app.apk"))).toBe("out/app.apk");
+      expect(yield* inTree({ "out/app.apk": -0.02 }, findFile("out/app.apk"))).toContain(
+        "exists but was not written by this build",
+      );
+    }),
+  );
 });
 
 describe(findBundleByGlob, () => {
