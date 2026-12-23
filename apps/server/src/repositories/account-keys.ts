@@ -4,7 +4,6 @@ import { Context, Effect, Layer } from "effect";
 import type { Selectable } from "kysely";
 
 import { kyselyDb } from "../cloudflare/db";
-import { NotFound } from "../errors";
 import { d1RunWithUniqueCheck } from "./d1-helpers";
 
 import type { AccountKeys } from "../db/schema";
@@ -32,12 +31,9 @@ export interface AccountKeyRepository {
     readonly userId: string;
   }) => Effect.Effect<AccountKeyModel | null>;
 
-  /** A single account key by id (for the env-vault grant/wrap path). */
-  readonly findById: (params: { readonly id: string }) => Effect.Effect<AccountKeyModel, NotFound>;
-
-  /** Live account keys for a set of users — the cutover wraps the env vault to each. */
-  readonly listActiveByUsers: (params: {
-    readonly userIds: readonly string[];
+  /** Live account keys of an org's members — the cutover wraps the env vault to each. */
+  readonly listActiveByOrganization: (params: {
+    readonly organizationId: string;
   }) => Effect.Effect<readonly AccountKeyModel[]>;
 
   /**
@@ -147,33 +143,21 @@ export const AccountKeyRepoLive = Layer.succeed(AccountKeyRepo, {
       return row === undefined ? null : toModel(row);
     }),
 
-  findById: (params) =>
+  listActiveByOrganization: (params) =>
     Effect.gen(function* () {
-      const db = yield* kyselyDb;
-      const row = yield* Effect.promise(async () =>
-        db
-          .selectFrom("account_keys")
-          .select(COLUMNS)
-          .where("id", "=", params.id)
-          .executeTakeFirst(),
-      );
-      if (row === undefined) {
-        return yield* new NotFound({ message: "Account key not found" });
-      }
-      return toModel(row);
-    }),
-
-  listActiveByUsers: (params) =>
-    Effect.gen(function* () {
-      if (params.userIds.length === 0) {
-        return [];
-      }
       const db = yield* kyselyDb;
       const rows = yield* Effect.promise(async () =>
         db
           .selectFrom("account_keys")
           .select(COLUMNS)
-          .where("user_id", "in", params.userIds)
+          .where(
+            "user_id",
+            "in",
+            db
+              .selectFrom("member")
+              .select("user_id")
+              .where("organization_id", "=", params.organizationId),
+          )
           .where("revoked_at", "is", null)
           .execute(),
       );

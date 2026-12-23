@@ -23,29 +23,44 @@ const baseActor: AuthContextShape = {
   projectRoles: {},
   source: "session",
   transport: "cookie",
+  cliSession: false,
   sessionId: "sess-test",
   actorEmail: "dev@example.com",
   isSuperadmin: false,
   robotId: null,
 };
 
-// Binding fixtures (spec §1a): keystore "ks-bound" and GSA key "gsa-bound"
-// are bound to projBound; "*-unbound" rows have no binding (admin-only).
+// Binding fixtures (spec §1a): keystores "ks-bound" and "ks-protected-bound" and
+// GSA key "gsa-bound" are bound to projBound; "ks-shared" to all projects;
+// "*-unbound" rows have no binding (admin-only).
 const BINDINGS: Readonly<Record<string, readonly string[]>> = {
   "ks-bound": ["projBound"],
+  "ks-protected-bound": ["projBound"],
   "gsa-bound": ["projBound"],
+  "ks-shared": ["projBound", "projOther"],
 };
 
 const stubBindingRepo: ProjectCredentialBindingRepository = {
   boundProjectIds: ({ resourceId }) => Effect.succeed(BINDINGS[resourceId] ?? []),
-  boundProjectIdsByResource: () => Effect.succeed(BINDINGS),
-  allProjectsResourceIds: () => Effect.succeed([]),
+  boundProjectIdsByResource: () => Effect.die(new Error("not stubbed")),
+  bindingsByResource: () => Effect.die(new Error("not stubbed")),
   listByProject: () => Effect.die(new Error("not stubbed")),
   bind: () => Effect.die(new Error("not stubbed")),
   unbind: () => Effect.die(new Error("not stubbed")),
   bindAllProjects: () => Effect.die(new Error("not stubbed")),
   unbindAllProjects: () => Effect.die(new Error("not stubbed")),
-  findAllProjectsBinding: () => Effect.succeed(null),
+  findAllProjectsBinding: ({ organizationId, resourceId, resourceType }) =>
+    Effect.succeed(
+      resourceId === "ks-shared"
+        ? {
+            id: "b1",
+            organizationId,
+            resourceType,
+            resourceId,
+            createdAt: "2026-01-01T00:00:00.000Z",
+          }
+        : null,
+    ),
   removeAllForResource: () => Effect.die(new Error("not stubbed")),
 };
 
@@ -97,6 +112,24 @@ describe(assertAndroidOrgCredentialAccess, () => {
         }).pipe(provide({ projectRoles: { projOther: "maintainer" } })),
       );
       expect(forbidden).toBe(true);
+    }),
+  );
+
+  it.effect("a row shared with all projects is used by its maintainers and deleted by admins", () =>
+    Effect.gen(function* () {
+      const refused = (action: "delete" | "download", overrides: Partial<AuthContextShape>) =>
+        isForbidden(
+          assertAndroidOrgCredentialAccess({
+            action,
+            resourceType: "androidUploadKeystore",
+            resourceId: "ks-shared",
+            isProtected: true,
+          }).pipe(provide(overrides)),
+        );
+      const maintainer = { projectRoles: { projBound: "maintainer" } } as const;
+      expect(yield* refused("download", maintainer)).toBe(false);
+      expect(yield* refused("delete", maintainer)).toBe(true);
+      expect(yield* refused("delete", { orgRole: "admin" })).toBe(false);
     }),
   );
 
@@ -197,20 +230,23 @@ describe(filterAndroidOrgCredentialRead, () => {
     { id: "ks-unbound", isProtected: false },
   ];
 
+  const bindings = new Map(
+    Object.entries(BINDINGS).map(([id, projectIds]) => [id, { projectIds }] as const),
+  );
+  const visibleTo = (overrides: Partial<AuthContextShape>) =>
+    filterAndroidOrgCredentialRead(items, bindings, (item) => item).pipe(
+      Effect.map((visible) => visible.map((item) => item.id)),
+      provide(overrides),
+    );
+
   it.effect("members see bound rows at their rank; admins see everything", () =>
     Effect.gen(function* () {
-      const asDeveloper = yield* filterAndroidOrgCredentialRead(
-        items,
-        "androidUploadKeystore",
-        (item) => item,
-      ).pipe(provide({ projectRoles: { projBound: "developer" } }));
-      const asAdmin = yield* filterAndroidOrgCredentialRead(
-        items,
-        "androidUploadKeystore",
-        (item) => item,
-      ).pipe(provide({ orgRole: "admin" }));
-      expect(asDeveloper.map((item) => item.id)).toStrictEqual(["ks-bound"]);
-      expect(asAdmin).toStrictEqual(items);
+      const asDeveloper = yield* visibleTo({ projectRoles: { projBound: "developer" } });
+      const asMaintainer = yield* visibleTo({ projectRoles: { projBound: "maintainer" } });
+      const asAdmin = yield* visibleTo({ orgRole: "admin" });
+      expect(asDeveloper).toStrictEqual(["ks-bound"]);
+      expect(asMaintainer).toStrictEqual(["ks-bound", "ks-protected-bound"]);
+      expect(asAdmin).toStrictEqual(items.map((item) => item.id));
     }),
   );
 });

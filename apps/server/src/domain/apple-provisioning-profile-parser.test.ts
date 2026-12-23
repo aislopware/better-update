@@ -15,7 +15,6 @@ describe(parseProvisioningProfile, () => {
         <key>Name</key><string>Example Distribution</string>
         <key>UUID</key><string>12345678-1234-1234-1234-123456789012</string>
         <key>ExpirationDate</key><date>2027-01-01T00:00:00Z</date>
-        <key>DeveloperCertificates</key><array><string>CERTBASE64</string></array>
       </dict>
     `;
     const result = await Effect.runPromise(parseProvisioningProfile(buildProfile(plist)));
@@ -24,7 +23,6 @@ describe(parseProvisioningProfile, () => {
     expect(result.bundleIdentifier).toBe("com.example.app");
     expect(result.distributionType).toBe("APP_STORE");
     expect(result.validUntil).toMatch(/2027/);
-    expect(result.certificateSerialNumbers).toStrictEqual(["CERTBASE64"]);
   });
 
   it("returns null teamName when TeamName key is absent", async () => {
@@ -66,6 +64,19 @@ describe(parseProvisioningProfile, () => {
     const result = await Effect.runPromise(parseProvisioningProfile(buildProfile(plist)));
     expect(result.teamName).toBe("Société Exemple");
     expect(result.profileName).toBe("Café Ad Hoc ✓");
+  });
+
+  it("strips an App ID prefix that is not the team id", async () => {
+    const plist = `
+      <dict>
+        <key>ApplicationIdentifierPrefix</key><array><string>ZYXWV98765</string></array>
+        <key>TeamIdentifier</key><array><string>ABCDE12345</string></array>
+        <key>application-identifier</key><string>ZYXWV98765.com.example.app</string>
+      </dict>
+    `;
+    const result = await Effect.runPromise(parseProvisioningProfile(buildProfile(plist)));
+    expect(result.appleTeamId).toBe("ABCDE12345");
+    expect(result.bundleIdentifier).toBe("com.example.app");
   });
 
   it("infers AD_HOC from ProvisionedDevices", async () => {

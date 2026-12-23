@@ -4,12 +4,22 @@ import { Context, Effect, Layer } from "effect";
 import type { Expression, Selectable, SqlBool } from "kysely";
 
 import { kyselyDb } from "../cloudflare/db";
-import { NotFound } from "../errors";
+import { Conflict, NotFound } from "../errors";
+import { onMissingParent } from "./d1-helpers";
+import { CREDENTIAL_PARENT_GONE_MESSAGE } from "./org-vault-guard";
 
 import type { AppleProvisioningProfiles } from "../db/schema";
 import type { AppleProvisioningProfileModel, ProfileDistributionType } from "../models";
 
 // -- Port -------------------------------------------------------------------
+
+/** What a profile is unique by: an upload with the same key replaces the row. */
+interface ProfileKey {
+  readonly organizationId: string;
+  readonly appleTeamId: string;
+  readonly bundleIdentifier: string;
+  readonly distributionType: ProfileDistributionType;
+}
 
 export interface AppleProvisioningProfileRepository {
   readonly upsert: (params: {
@@ -30,10 +40,13 @@ export interface AppleProvisioningProfileRepository {
      * on INSERT only; a re-upload keeps the existing row's own flag.
      */
     readonly isProtected: boolean;
-  }) => Effect.Effect<{
-    readonly model: AppleProvisioningProfileModel;
-    readonly previousR2Key: string | null;
-  }>;
+  }) => Effect.Effect<
+    {
+      readonly model: AppleProvisioningProfileModel;
+      readonly previousR2Key: string | null;
+    },
+    Conflict
+  >;
 
   readonly list: (params: {
     readonly organizationId: string;
@@ -45,6 +58,9 @@ export interface AppleProvisioningProfileRepository {
   readonly findById: (params: {
     readonly id: string;
   }) => Effect.Effect<AppleProvisioningProfileModel, NotFound>;
+
+  /** The row an `upsert` with this key would replace, or `null`. */
+  readonly findByKey: (params: ProfileKey) => Effect.Effect<AppleProvisioningProfileModel | null>;
 
   /** Toggle the per-row protected flag (GITLAB-RBAC-SPEC §3b). Idempotent. */
   readonly setProtection: (params: {
@@ -84,6 +100,21 @@ const toModel = (row: Selectable<AppleProvisioningProfiles>): AppleProvisioningP
   updatedAt: row.updated_at,
 });
 
+const findRowByKey = (params: ProfileKey) =>
+  Effect.gen(function* () {
+    const db = yield* kyselyDb;
+    return yield* Effect.promise(async () =>
+      db
+        .selectFrom("apple_provisioning_profiles")
+        .selectAll()
+        .where("organization_id", "=", params.organizationId)
+        .where("apple_team_id", "=", params.appleTeamId)
+        .where("bundle_identifier", "=", params.bundleIdentifier)
+        .where("distribution_type", "=", params.distributionType)
+        .executeTakeFirst(),
+    );
+  });
+
 export const AppleProvisioningProfileRepoLive = Layer.succeed(AppleProvisioningProfileRepo, {
   upsert: (params) =>
     Effect.gen(function* () {
@@ -91,16 +122,7 @@ export const AppleProvisioningProfileRepoLive = Layer.succeed(AppleProvisioningP
       const id = params.id ?? crypto.randomUUID();
       const now = new Date().toISOString();
 
-      const existing = yield* Effect.promise(async () =>
-        db
-          .selectFrom("apple_provisioning_profiles")
-          .select("r2_key")
-          .where("organization_id", "=", params.organizationId)
-          .where("apple_team_id", "=", params.appleTeamId)
-          .where("bundle_identifier", "=", params.bundleIdentifier)
-          .where("distribution_type", "=", params.distributionType)
-          .executeTakeFirst(),
-      );
+      const existing = yield* findRowByKey(params);
       const previousR2Key =
         existing !== undefined && existing.r2_key !== params.r2Key ? existing.r2_key : null;
 
@@ -147,7 +169,7 @@ export const AppleProvisioningProfileRepoLive = Layer.succeed(AppleProvisioningP
           )
           .returningAll()
           .executeTakeFirst(),
-      );
+      ).pipe(onMissingParent(new Conflict({ message: CREDENTIAL_PARENT_GONE_MESSAGE })));
 
       if (row === undefined) {
         return yield* Effect.die(new Error("Profile upsert failed"));
@@ -198,6 +220,9 @@ export const AppleProvisioningProfileRepoLive = Layer.succeed(AppleProvisioningP
       }
       return toModel(row);
     }),
+
+  findByKey: (params) =>
+    Effect.map(findRowByKey(params), (row) => (row === undefined ? null : toModel(row))),
 
   setProtection: (params) =>
     Effect.gen(function* () {

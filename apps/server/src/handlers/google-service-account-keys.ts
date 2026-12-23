@@ -5,12 +5,14 @@ import { HttpApiBuilder } from "effect/http-api";
 import { ManagementApi } from "../api";
 import { assertVaultVersionCurrent } from "../application/assert-vault-version";
 import { assertBindableProject, autoBindCredential } from "../application/auto-bind-credential";
-import { logAudit } from "../audit/logger";
+import { deleteCredential, storeCredentialRow } from "../application/credential-objects";
+import { logAudit, logSecretAccess } from "../audit/logger";
 import {
   assertAndroidOrgCredentialAccess,
   assertAndroidOrgCredentialCreate,
   filterAndroidOrgCredentialRead,
 } from "../auth/android-credential-access";
+import { boundProjectFields, loadBoundProjectFields } from "../auth/bound-projects";
 import { CurrentActor } from "../auth/current-actor";
 import { assertOrgOwnership } from "../auth/ownership";
 import { assertAccessAny, assertOrgAdmin } from "../auth/policy";
@@ -23,7 +25,6 @@ import {
   toApiWriteEffect,
 } from "../http/to-api-effect";
 import { toDbNull } from "../lib/nullable";
-import { withR2Compensation } from "../lib/r2-helpers";
 import { GoogleServiceAccountKeyRepo } from "../repositories/google-service-account-keys";
 import { ProjectCredentialBindingRepo } from "../repositories/project-credential-bindings";
 
@@ -40,7 +41,7 @@ const setProtectionEffect = (id: string, isProtected: boolean) =>
     Effect.gen(function* () {
       const repo = yield* GoogleServiceAccountKeyRepo;
       const existing = yield* repo.findById({ id });
-      yield* assertOrgOwnership(existing.organizationId);
+      yield* assertOrgOwnership(existing.organizationId, "Service account key");
       yield* assertOrgAdmin;
       const ctx = yield* CurrentActor;
       yield* repo.setProtection({
@@ -57,18 +58,11 @@ const setProtectionEffect = (id: string, isProtected: boolean) =>
         resourceId: id,
         metadata: { privateKeyId: existing.privateKeyId },
       });
-      const bindings = yield* ProjectCredentialBindingRepo;
-      const bound = yield* bindings.boundProjectIds({
-        organizationId: ctx.organizationId,
+      const bound = yield* loadBoundProjectFields({
         resourceType: "googleServiceAccountKey",
         resourceId: id,
       });
-      const orgWide = yield* bindings.findAllProjectsBinding({
-        organizationId: ctx.organizationId,
-        resourceType: "googleServiceAccountKey",
-        resourceId: id,
-      });
-      return toApiGoogleServiceAccountKey({ ...existing, isProtected }, bound, orgWide !== null);
+      return toApiGoogleServiceAccountKey({ ...existing, isProtected }, bound);
     }),
   );
 
@@ -83,27 +77,23 @@ export const GoogleServiceAccountKeysGroupLive = HttpApiBuilder.group(
             yield* assertAccessAny("androidCredential", "read");
             const ctx = yield* CurrentActor;
             const repo = yield* GoogleServiceAccountKeyRepo;
-            const items = yield* repo.listByOrg({ organizationId: ctx.organizationId });
-            // Binding gate (spec §1a) + protected ladder (spec §3b), per row.
-            const visible = yield* filterAndroidOrgCredentialRead(
-              items,
-              "googleServiceAccountKey",
-              (item) => ({ id: item.id, isProtected: item.isProtected }),
-            );
             const bindingsRepo = yield* ProjectCredentialBindingRepo;
-            const bindings = yield* bindingsRepo.boundProjectIdsByResource({
-              organizationId: ctx.organizationId,
-              resourceType: "googleServiceAccountKey",
-            });
-            const orgWide = new Set(
-              yield* bindingsRepo.allProjectsResourceIds({
-                organizationId: ctx.organizationId,
-                resourceType: "googleServiceAccountKey",
-              }),
+            const { organizationId } = ctx;
+            const [items, bindings] = yield* Effect.all(
+              [
+                repo.listByOrg({ organizationId }),
+                bindingsRepo.bindingsByResource({
+                  organizationId,
+                  resourceType: "googleServiceAccountKey",
+                }),
+              ],
+              { concurrency: "unbounded" },
             );
+            // Binding gate (spec §1a) + protected ladder (spec §3b), per row.
+            const visible = yield* filterAndroidOrgCredentialRead(items, bindings, (item) => item);
             return {
               items: visible.map((item) =>
-                toApiGoogleServiceAccountKey(item, bindings[item.id] ?? [], orgWide.has(item.id)),
+                toApiGoogleServiceAccountKey(item, boundProjectFields(ctx, bindings.get(item.id))),
               ),
             };
           }),
@@ -130,9 +120,9 @@ export const GoogleServiceAccountKeysGroupLive = HttpApiBuilder.group(
             yield* artifacts.put(r2Key, blob);
 
             const now = new Date().toISOString();
-            yield* withR2Compensation(
-              artifacts.delete(r2Key),
-              repo.insert({
+            yield* storeCredentialRow({
+              r2Key,
+              write: repo.insert({
                 id: payload.id,
                 organizationId: ctx.organizationId,
                 clientEmail: payload.clientEmail,
@@ -145,7 +135,8 @@ export const GoogleServiceAccountKeysGroupLive = HttpApiBuilder.group(
                 createdAt: now,
                 updatedAt: now,
               }),
-            );
+              findStored: repo.findById({ id: payload.id }),
+            });
 
             yield* autoBindCredential({
               resourceType: "googleServiceAccountKey",
@@ -179,7 +170,10 @@ export const GoogleServiceAccountKeysGroupLive = HttpApiBuilder.group(
                 createdAt: now,
                 updatedAt: now,
               },
-              payload.projectId === undefined ? [] : [payload.projectId],
+              yield* loadBoundProjectFields({
+                resourceType: "googleServiceAccountKey",
+                resourceId: payload.id,
+              }),
             );
           }),
         ),
@@ -187,20 +181,19 @@ export const GoogleServiceAccountKeysGroupLive = HttpApiBuilder.group(
       .handle("delete", ({ params }) =>
         toApiCrudEffect(
           Effect.gen(function* () {
-            const artifacts = yield* CredentialArtifacts;
             const repo = yield* GoogleServiceAccountKeyRepo;
             const existing = yield* repo.findById({ id: params.id });
-            yield* assertOrgOwnership(existing.organizationId);
+            yield* assertOrgOwnership(existing.organizationId, "Service account key");
             yield* assertAndroidOrgCredentialAccess({
               action: "delete",
               resourceType: "googleServiceAccountKey",
               resourceId: existing.id,
               isProtected: existing.isProtected,
             });
-            const { r2Key } = yield* repo.delete({ id: params.id });
-            if (r2Key !== null) {
-              yield* artifacts.delete(r2Key);
-            }
+            yield* deleteCredential({
+              r2Key: existing.r2Key,
+              deleteRow: repo.delete({ id: params.id }),
+            });
             // Binding rows die with the credential.
             yield* ProjectCredentialBindingRepo.pipe(
               Effect.flatMap((bindings) =>
@@ -230,7 +223,7 @@ export const GoogleServiceAccountKeysGroupLive = HttpApiBuilder.group(
             const artifacts = yield* CredentialArtifacts;
 
             const existing = yield* repo.findById({ id: params.id });
-            yield* assertOrgOwnership(existing.organizationId);
+            yield* assertOrgOwnership(existing.organizationId, "Service account key");
             yield* assertAndroidOrgCredentialAccess({
               action: "download",
               resourceType: "googleServiceAccountKey",
@@ -240,7 +233,7 @@ export const GoogleServiceAccountKeysGroupLive = HttpApiBuilder.group(
 
             const blob = yield* artifacts.get(existing.r2Key, "Google service account key");
 
-            yield* logAudit({
+            yield* logSecretAccess({
               action: "google.service-account-key.download",
               resourceType: "androidCredential",
               resourceId: params.id,

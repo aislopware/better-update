@@ -3,15 +3,16 @@
 // PER-ROW protected flag and PER-ROW project bindings: the base rank
 // (developer, delete = maintainer; protected ⇒ maintainer for every action)
 // must be held on some project the row is bound to — unbound rows are
-// admin-only. Handlers load the row anyway, so they pass its flag + row id
-// in; the binding set is resolved here. Creation is gated by
+// admin-only, and so is deleting a row bound to all projects. Handlers load the
+// row anyway, so they pass its flag + row id in; the binding set is resolved
+// here. Creation is gated by
 // {@link assertAndroidOrgCredentialCreate} (auto-bind path).
 
 import { Effect } from "effect";
 
 import { Forbidden } from "../errors";
 import { ProjectCredentialBindingRepo } from "../repositories/project-credential-bindings";
-import { bindingHint } from "./binding-hint";
+import { bindingHint, sharedCredentialDeleteDenied } from "./binding-hint";
 import { CurrentActor } from "./current-actor";
 import {
   boundCredentialAllowed,
@@ -22,6 +23,7 @@ import {
 } from "./role-matrix";
 
 import type { Action, CredentialBindingType, ProjectRole } from "../models";
+import type { CredentialBindingSummary } from "../repositories/project-credential-bindings";
 
 const baseRank = (action: Action): ProjectRole =>
   CREDENTIAL_RULES[`androidCredential:${action}`] ?? "maintainer";
@@ -47,7 +49,8 @@ export type AndroidBindingType = Extract<
 
 /**
  * Gate an action on an EXISTING org-shared Android credential row: protected
- * flag + binding set decide (spec §1a). Admin-tier actors bypass.
+ * flag + binding set decide (spec §1a), and a row bound to all projects is
+ * only deleted by an admin. Admin-tier actors bypass.
  */
 export const assertAndroidOrgCredentialAccess = (params: {
   readonly action: Action;
@@ -60,15 +63,13 @@ export const assertAndroidOrgCredentialAccess = (params: {
     if (ctx.isSuperadmin || ctx.isOwner || ctx.orgRole === "admin") {
       return;
     }
-    const bound = yield* ProjectCredentialBindingRepo.pipe(
-      Effect.flatMap((repo) =>
-        repo.boundProjectIds({
-          organizationId: ctx.organizationId,
-          resourceType: params.resourceType,
-          resourceId: params.resourceId,
-        }),
-      ),
-    );
+    const bindings = yield* ProjectCredentialBindingRepo;
+    const resource = {
+      organizationId: ctx.organizationId,
+      resourceType: params.resourceType,
+      resourceId: params.resourceId,
+    };
+    const bound = yield* bindings.boundProjectIds(resource);
     const required = credentialRequiredRank(baseRank(params.action), params.isProtected);
     if (!boundCredentialAllowed(ctx, bound, required)) {
       return yield* denied(
@@ -77,6 +78,9 @@ export const assertAndroidOrgCredentialAccess = (params: {
         params.resourceType,
         params.resourceId,
       );
+    }
+    if (params.action === "delete" && (yield* bindings.findAllProjectsBinding(resource)) !== null) {
+      return yield* sharedCredentialDeleteDenied("androidCredential");
     }
   });
 
@@ -107,11 +111,11 @@ export const assertAndroidOrgCredentialCreate = (params: {
 
 /**
  * Filter org-shared Android credential rows to the ones the actor may READ
- * under the binding gate — one bindings query per list.
+ * under the binding gate. `bindings` holds the bindings of the rows' type.
  */
 export const filterAndroidOrgCredentialRead = <T>(
   items: readonly T[],
-  resourceType: AndroidBindingType,
+  bindings: ReadonlyMap<string, Pick<CredentialBindingSummary, "projectIds">>,
   rowOf: (item: T) => { readonly id: string; readonly isProtected: boolean },
 ) =>
   Effect.gen(function* () {
@@ -119,19 +123,11 @@ export const filterAndroidOrgCredentialRead = <T>(
     if (ctx.isSuperadmin || ctx.isOwner || ctx.orgRole === "admin") {
       return items;
     }
-    const bindings = yield* ProjectCredentialBindingRepo.pipe(
-      Effect.flatMap((repo) =>
-        repo.boundProjectIdsByResource({
-          organizationId: ctx.organizationId,
-          resourceType,
-        }),
-      ),
-    );
     return items.filter((item) => {
       const row = rowOf(item);
       return boundCredentialAllowed(
         ctx,
-        bindings[row.id] ?? [],
+        bindings.get(row.id)?.projectIds ?? [],
         credentialRequiredRank(baseRank("read"), row.isProtected),
       );
     });

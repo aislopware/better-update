@@ -15,7 +15,6 @@ import { BadRequest } from "../errors";
 import { toApiEnvVar } from "../http/to-api";
 import {
   toApiBadRequestReadEffect,
-  toApiReadEffect,
   toApiResolveReadEffect,
   toApiWriteEffect,
 } from "../http/to-api-effect";
@@ -26,7 +25,7 @@ import { OrgVaultRepo } from "../repositories/org-vault";
 import { isEnvVaultForked } from "../vault-models";
 import {
   applyOverrideResolution,
-  assertEnvironmentExists,
+  assertEnvironmentsExist,
   assertEnvVarCountWithinCap,
   assertEnvVarDescribable,
   assertEnvVarScopedPermission,
@@ -36,10 +35,11 @@ import {
   parseEnvironmentsCsv,
   resolveEnvReadPredicate,
   resolveListScope,
+  toRevision,
   validateKey,
 } from "./env-vars-helpers";
 
-import type { EnvVarListFilters, EnvVarRevisionInput } from "../repositories/env-vars";
+import type { EnvVarListFilters } from "../repositories/env-vars";
 
 /**
  * Browser reveal of a sealed env-var value envelope (decrypted client-side).
@@ -51,8 +51,11 @@ const revealCurrentValue = (id: string) =>
     yield* assertWebEnvStepUp(yield* CurrentActor);
     const repo = yield* EnvVarRepo;
     const model = yield* repo.findById({ id });
-    yield* assertOrgOwnership(model.organizationId);
+    yield* assertOrgOwnership(model.organizationId, "Environment variable");
     yield* assertEnvVarScopedPermission("read", model.projectId, model.environment);
+    // A dropped recipient's cached key still opens the stored values until an admin
+    // rotates, as in `export`.
+    yield* assertEnvVaultRotationNotPending({ organizationId: model.organizationId });
     const value = yield* repo.findCurrentValue({ id });
     // Tell the browser which vault the value is sealed under so it folds the right
     // kind into the DEK AAD. Post-cutover every env value is re-keyed to the env
@@ -63,19 +66,6 @@ const revealCurrentValue = (id: string) =>
       vault !== null && isEnvVaultForked(vault) ? "env" : "credentials";
     return { ...value, vaultKind };
   });
-
-/** Reshape the wire envelope (`ciphertext`) into the repo's revision input (`valueCiphertext`). */
-const toRevision = (value: {
-  readonly id: string;
-  readonly ciphertext: string;
-  readonly wrappedDek: string;
-  readonly vaultVersion: number;
-}): EnvVarRevisionInput => ({
-  id: value.id,
-  valueCiphertext: value.ciphertext,
-  wrappedDek: value.wrappedDek,
-  vaultVersion: value.vaultVersion,
-});
 
 /**
  * Create a (scope,key,environment) variable with its first sealed revision. Value
@@ -94,7 +84,7 @@ const createEnvVarEffect = (payload: typeof CreateEnvVarBody.Type) =>
     yield* assertScopeOwnership(scope, projectId);
     yield* assertEnvVarScopedPermission("create", dbProjectId, payload.environment);
     yield* validateKey(payload.key);
-    yield* assertEnvironmentExists(ctx.organizationId, payload.environment);
+    yield* assertEnvironmentsExist(ctx.organizationId, [payload.environment]);
     yield* assertEnvVaultWriteAllowed({
       organizationId: ctx.organizationId,
       vaultVersion: payload.value.vaultVersion,
@@ -152,7 +142,7 @@ const upsertDescriptionEffect = (payload: typeof UpsertEnvVarDescriptionBody.Typ
     const projectId = scope === "project" ? toDbNull(payload.projectId) : null;
 
     yield* assertScopeOwnership(scope, payload.projectId);
-    yield* assertEnvVarDescribable(ctx.organizationId, scope, projectId, key);
+    yield* assertEnvVarDescribable(ctx.organizationId, projectId, key);
 
     const repo = yield* EnvVarRepo;
     const saved = yield* repo.upsertDescription({
@@ -234,7 +224,7 @@ export const EnvVarsGroupLive = HttpApiBuilder.group(ManagementApi, "env-vars", 
         Effect.gen(function* () {
           const repo = yield* EnvVarRepo;
           const model = yield* repo.findById({ id: params.id });
-          yield* assertOrgOwnership(model.organizationId);
+          yield* assertOrgOwnership(model.organizationId, "Environment variable");
 
           yield* assertEnvVarScopedPermission("read", model.projectId, model.environment);
 
@@ -242,7 +232,7 @@ export const EnvVarsGroupLive = HttpApiBuilder.group(ManagementApi, "env-vars", 
         }),
       ),
     )
-    .handle("getValue", ({ params }) => toApiReadEffect(revealCurrentValue(params.id)))
+    .handle("getValue", ({ params }) => toApiResolveReadEffect(revealCurrentValue(params.id)))
     .handle("update", ({ params, payload }) =>
       toApiWriteEffect(
         Effect.gen(function* () {
@@ -251,7 +241,7 @@ export const EnvVarsGroupLive = HttpApiBuilder.group(ManagementApi, "env-vars", 
 
           const repo = yield* EnvVarRepo;
           const existing = yield* repo.findById({ id: params.id });
-          yield* assertOrgOwnership(existing.organizationId);
+          yield* assertOrgOwnership(existing.organizationId, "Environment variable");
 
           yield* assertEnvVarScopedPermission("update", existing.projectId, existing.environment);
 
@@ -311,7 +301,7 @@ export const EnvVarsGroupLive = HttpApiBuilder.group(ManagementApi, "env-vars", 
           yield* assertWebEnvStepUp(yield* CurrentActor);
           const repo = yield* EnvVarRepo;
           const model = yield* repo.findById({ id: params.id });
-          yield* assertOrgOwnership(model.organizationId);
+          yield* assertOrgOwnership(model.organizationId, "Environment variable");
 
           yield* assertEnvVarScopedPermission("delete", model.projectId, model.environment);
 
@@ -334,7 +324,7 @@ export const EnvVarsGroupLive = HttpApiBuilder.group(ManagementApi, "env-vars", 
         Effect.gen(function* () {
           const repo = yield* EnvVarRepo;
           const model = yield* repo.findById({ id: params.id });
-          yield* assertOrgOwnership(model.organizationId);
+          yield* assertOrgOwnership(model.organizationId, "Environment variable");
 
           yield* assertEnvVarScopedPermission("read", model.projectId, model.environment);
 
@@ -358,7 +348,7 @@ export const EnvVarsGroupLive = HttpApiBuilder.group(ManagementApi, "env-vars", 
           yield* assertWebEnvStepUp(yield* CurrentActor);
           const repo = yield* EnvVarRepo;
           const existing = yield* repo.findById({ id: params.id });
-          yield* assertOrgOwnership(existing.organizationId);
+          yield* assertOrgOwnership(existing.organizationId, "Environment variable");
 
           yield* assertEnvVarScopedPermission("update", existing.projectId, existing.environment);
 

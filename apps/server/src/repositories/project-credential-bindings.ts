@@ -37,6 +37,15 @@ export interface OrgCredentialBindingModel {
   readonly createdAt: string;
 }
 
+/** One resource's project bindings, as credential responses report them. */
+export interface CredentialBindingSummary {
+  /** Bound project ids; the org's full project-id set when `allProjects`. */
+  readonly projectIds: readonly string[];
+  /** The explicitly bound projects by name; empty when `allProjects`. */
+  readonly projects: readonly { readonly id: string; readonly name: string }[];
+  readonly allProjects: boolean;
+}
+
 export interface ProjectCredentialBindingRepository {
   /**
    * Project ids one resource is bound to (per-object gate input). An org-wide
@@ -57,11 +66,11 @@ export interface ProjectCredentialBindingRepository {
     readonly resourceType: CredentialBindingType;
   }) => Effect.Effect<Readonly<Record<string, readonly string[]>>>;
 
-  /** Resource ids of one type carrying an org-wide ("all projects") binding. */
-  readonly allProjectsResourceIds: (params: {
+  /** resourceId → bindings with project names, for a whole type. Unbound resources are absent. */
+  readonly bindingsByResource: (params: {
     readonly organizationId: string;
     readonly resourceType: CredentialBindingType;
-  }) => Effect.Effect<readonly string[]>;
+  }) => Effect.Effect<ReadonlyMap<string, CredentialBindingSummary>>;
 
   /**
    * Explicit per-project bindings of one project, plus a synthesized entry
@@ -132,6 +141,64 @@ export class ProjectCredentialBindingRepo extends Context.Service<
 
 // -- D1 Adapter --------------------------------------------------------------
 
+const loadBindingsByResource = (params: {
+  readonly organizationId: string;
+  readonly resourceType: CredentialBindingType;
+}) =>
+  Effect.gen(function* () {
+    const db = yield* kyselyDb;
+    return yield* Effect.promise(async () => {
+      const [explicit, orgWide] = await Promise.all([
+        db
+          .selectFrom("project_credential_binding as b")
+          .innerJoin("projects as p", "p.id", "b.project_id")
+          .select(["b.resource_id", "p.id", "p.name"])
+          .where("b.organization_id", "=", params.organizationId)
+          .where("b.resource_type", "=", params.resourceType)
+          .orderBy("p.name")
+          .orderBy("p.id")
+          .execute(),
+        db
+          .selectFrom("org_credential_binding")
+          .select("resource_id")
+          .where("organization_id", "=", params.organizationId)
+          .where("resource_type", "=", params.resourceType)
+          .execute(),
+      ]);
+      const named = [...Map.groupBy(explicit, (row) => row.resource_id)].map(
+        ([resourceId, rows]): [string, CredentialBindingSummary] => [
+          resourceId,
+          {
+            projectIds: rows.map((row) => row.id),
+            projects: rows.map((row) => ({ id: row.id, name: row.name })),
+            allProjects: false,
+          },
+        ],
+      );
+      if (orgWide.length === 0) {
+        return new Map(named);
+      }
+      const projects = await db
+        .selectFrom("projects")
+        .select("id")
+        .where("organization_id", "=", params.organizationId)
+        .execute();
+      const everyProject: CredentialBindingSummary = {
+        projectIds: projects.map((row) => row.id),
+        projects: [],
+        allProjects: true,
+      };
+      // An org-wide entry comes last, so it replaces the resource's explicit one.
+      return new Map([
+        ...named,
+        ...orgWide.map((row): [string, CredentialBindingSummary] => [
+          row.resource_id,
+          everyProject,
+        ]),
+      ]);
+    });
+  });
+
 export const ProjectCredentialBindingRepoLive = Layer.succeed(ProjectCredentialBindingRepo, {
   boundProjectIds: (params) =>
     Effect.gen(function* () {
@@ -168,62 +235,13 @@ export const ProjectCredentialBindingRepoLive = Layer.succeed(ProjectCredentialB
     }),
 
   boundProjectIdsByResource: (params) =>
-    Effect.gen(function* () {
-      const db = yield* kyselyDb;
-      return yield* Effect.promise(async () => {
-        const [explicit, orgWide] = await Promise.all([
-          db
-            .selectFrom("project_credential_binding")
-            .select(["resource_id", "project_id"])
-            .where("organization_id", "=", params.organizationId)
-            .where("resource_type", "=", params.resourceType)
-            .execute(),
-          db
-            .selectFrom("org_credential_binding")
-            .select("resource_id")
-            .where("organization_id", "=", params.organizationId)
-            .where("resource_type", "=", params.resourceType)
-            .execute(),
-        ]);
-        const byResource = explicit.reduce<Record<string, readonly string[]>>(
-          (acc, row) => ({
-            ...acc,
-            [row.resource_id]: [...(acc[row.resource_id] ?? []), row.project_id],
-          }),
-          {},
-        );
-        if (orgWide.length === 0) {
-          return byResource;
-        }
-        const projects = await db
-          .selectFrom("projects")
-          .select("id")
-          .where("organization_id", "=", params.organizationId)
-          .execute();
-        const allIds = projects.map((row) => row.id);
-        return orgWide.reduce(
-          (acc, row) => ({
-            ...acc,
-            [row.resource_id]: [...new Set([...(acc[row.resource_id] ?? []), ...allIds])],
-          }),
-          byResource,
-        );
-      });
-    }),
+    Effect.map(loadBindingsByResource(params), (bindings) =>
+      Object.fromEntries(
+        [...bindings].map(([resourceId, binding]) => [resourceId, binding.projectIds]),
+      ),
+    ),
 
-  allProjectsResourceIds: (params) =>
-    Effect.gen(function* () {
-      const db = yield* kyselyDb;
-      const rows = yield* Effect.promise(async () =>
-        db
-          .selectFrom("org_credential_binding")
-          .select("resource_id")
-          .where("organization_id", "=", params.organizationId)
-          .where("resource_type", "=", params.resourceType)
-          .execute(),
-      );
-      return rows.map((row) => row.resource_id);
-    }),
+  bindingsByResource: loadBindingsByResource,
 
   listByProject: (params) =>
     Effect.gen(function* () {

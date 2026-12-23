@@ -5,7 +5,7 @@ import type { Selectable } from "kysely";
 
 import { kyselyDb } from "../cloudflare/db";
 import { NotFound } from "../errors";
-import { d1RunWithUniqueCheck } from "./d1-helpers";
+import { insertSealedCredential } from "./org-vault-guard";
 
 import type { AppleDistributionCertificates } from "../db/schema";
 import type { Conflict } from "../errors";
@@ -100,29 +100,27 @@ export const AppleDistributionCertificateRepoLive = Layer.succeed(
     insert: (params) =>
       Effect.gen(function* () {
         const db = yield* kyselyDb;
-        yield* d1RunWithUniqueCheck(
-          async () =>
-            db
-              .insertInto("apple_distribution_certificates")
-              .values({
-                id: params.id,
-                organization_id: params.organizationId,
-                apple_team_id: params.appleTeamId,
-                serial_number: params.serialNumber,
-                certificate_type: params.certificateType,
-                developer_id_identifier: params.developerIdIdentifier,
-                valid_from: params.validFrom,
-                valid_until: params.validUntil,
-                r2_key: params.r2Key,
-                wrapped_dek: params.wrappedDek,
-                vault_version: params.vaultVersion,
-                is_protected: params.isProtected ? 1 : 0,
-                created_at: params.createdAt,
-                updated_at: params.updatedAt,
-              })
-              .execute(),
-          `Distribution certificate with serial ${params.serialNumber} already exists`,
-        );
+        yield* insertSealedCredential({
+          organizationId: params.organizationId,
+          vaultVersion: params.vaultVersion,
+          insert: db.insertInto("apple_distribution_certificates").values({
+            id: params.id,
+            organization_id: params.organizationId,
+            apple_team_id: params.appleTeamId,
+            serial_number: params.serialNumber,
+            certificate_type: params.certificateType,
+            developer_id_identifier: params.developerIdIdentifier,
+            valid_from: params.validFrom,
+            valid_until: params.validUntil,
+            r2_key: params.r2Key,
+            wrapped_dek: params.wrappedDek,
+            vault_version: params.vaultVersion,
+            is_protected: params.isProtected ? 1 : 0,
+            created_at: params.createdAt,
+            updated_at: params.updatedAt,
+          }),
+          duplicateMessage: `Distribution certificate with serial ${params.serialNumber} already exists`,
+        });
       }),
 
     listByOrg: (params) =>

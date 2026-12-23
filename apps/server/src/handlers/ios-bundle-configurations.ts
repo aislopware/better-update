@@ -92,7 +92,7 @@ export const IosBundleConfigurationsGroupLive = HttpApiBuilder.group(
           Effect.gen(function* () {
             const repo = yield* IosBundleConfigurationRepo;
             const existing = yield* repo.findById({ id: params.id });
-            yield* assertOrgOwnership(existing.organizationId);
+            yield* assertOrgOwnership(existing.organizationId, "iOS bundle configuration");
             yield* assertAccess("iosBundleConfiguration", "update", {
               kind: "project",
               projectId: existing.projectId,
@@ -130,7 +130,7 @@ export const IosBundleConfigurationsGroupLive = HttpApiBuilder.group(
           Effect.gen(function* () {
             const repo = yield* IosBundleConfigurationRepo;
             const existing = yield* repo.findById({ id: params.id });
-            yield* assertOrgOwnership(existing.organizationId);
+            yield* assertOrgOwnership(existing.organizationId, "iOS bundle configuration");
             yield* assertAccess("iosBundleConfiguration", "delete", {
               kind: "project",
               projectId: existing.projectId,

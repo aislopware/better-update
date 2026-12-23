@@ -2,6 +2,10 @@ import { Effect } from "effect";
 
 import { Conflict } from "../errors";
 import { OrgVaultRepo } from "../repositories/org-vault";
+import {
+  ENV_VAULT_VERSION_STALE_MESSAGE,
+  VAULT_VERSION_STALE_MESSAGE,
+} from "../repositories/org-vault-guard";
 import { isEnvVaultForked } from "../vault-models";
 import { ENV_VAULT_ROTATION_PENDING_MESSAGE } from "./assert-vault-rotation";
 
@@ -13,6 +17,9 @@ import { ENV_VAULT_ROTATION_PENDING_MESSAGE } from "./assert-vault-rotation";
  * blocker for the next rotation (which re-wraps every DEK and cannot unwrap one
  * sealed under a key it no longer holds). The client must re-unlock at the
  * current version and re-encrypt, so we surface a `Conflict` to drive that.
+ *
+ * This is only the early refusal, before any upload work: the vault can still
+ * move. The insert itself repeats the check in its own batch.
  */
 export const assertVaultVersionCurrent = (params: {
   readonly organizationId: string;
@@ -27,8 +34,7 @@ export const assertVaultVersionCurrent = (params: {
     // (and a credential can't be sealed without one), so the absence is not gated.
     if (vault !== null && vault.vaultVersion !== params.vaultVersion) {
       return yield* new Conflict({
-        message:
-          "Vault version is out of date — the vault was rotated. Re-unlock the vault and upload this credential again.",
+        message: VAULT_VERSION_STALE_MESSAGE,
       });
     }
     return undefined;
@@ -54,6 +60,8 @@ export const assertVaultVersionCurrent = (params: {
  *    credentials flag — byte-identical to before the split).
  * 3. **Version freshness.** Same rotation-race reasoning as
  *    {@link assertVaultVersionCurrent}, against the live vault's version.
+ *
+ * Early refusal only: the write batch repeats all three checks atomically.
  */
 export const assertEnvVaultWriteAllowed = (params: {
   readonly organizationId: string;
@@ -85,8 +93,7 @@ export const assertEnvVaultWriteAllowed = (params: {
     const expected = forked ? vault.envVaultVersion : vault.vaultVersion;
     if (expected !== params.vaultVersion) {
       return yield* new Conflict({
-        message:
-          "Env vault version is out of date — the env vault was rotated or cut over. Re-unlock and upload again.",
+        message: ENV_VAULT_VERSION_STALE_MESSAGE,
       });
     }
     return undefined;

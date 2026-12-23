@@ -1,26 +1,19 @@
-import { compact } from "@better-update/type-guards";
 import { Effect } from "effect";
-import { sql } from "kysely";
 
 import type { Expression, ExpressionBuilder, Kysely, Selectable, SqlBool } from "kysely";
 
-import { D1_MAX_LIKE_PATTERN } from "../cloudflare/db";
 import { NotFound } from "../errors";
 import { toDbNull } from "../lib/nullable";
+import { containsText, isOneOf } from "./d1-helpers";
 
 import type { DB, EnvVarRevisions } from "../db/schema";
 import type { EnvVarModel, EnvVarRevisionModel } from "../env-var-models";
 import type { EnvVarEnvironment, EnvVarScope, EnvVarVisibility } from "../models";
 
 // Kysely plumbing for the env var repository — row types, mappers, the shared
-// metadata projection, and statement builders. Kept beside `env-vars.ts` (which
-// holds the port interface + Live adapter) so each file stays under the
-// max-lines budget.
-
-// Keep at most this many revisions per env var. Rotation re-wraps every retained
-// revision (one DEK each), so the cap bounds the rotation batch; older revisions
-// are pruned when a new one is added, and rollback targets the retained window.
-export const REVISION_HISTORY_CAP = 10;
+// metadata projection, and predicates. Kept beside `env-vars.ts` (which holds the
+// port interface + Live adapter) and `env-vars-write-sql.ts` (the write
+// statements) so each file stays under the max-lines budget.
 
 /**
  * A client-sealed value revision. `id` is the UUID the CLI bound as the AAD
@@ -31,6 +24,8 @@ export interface EnvVarRevisionInput {
   readonly valueCiphertext: string;
   readonly wrappedDek: string;
   readonly vaultVersion: number;
+  /** The vault the DEK is wrapped under. Absent means the credentials vault, as on the wire. */
+  readonly vaultKind?: "credentials" | "env" | undefined;
 }
 
 export type EnvVarListScope = "all" | "project" | "global";
@@ -58,15 +53,31 @@ export interface EnvVarExportRow {
   readonly vaultVersion: number;
 }
 
-export interface InsertParams {
+/** Whose variables: a project's own, or the organization's global ones when `projectId` is null. */
+export interface EnvVarOwner {
   readonly organizationId: string;
   readonly projectId: string | null;
+}
+
+export interface InsertParams extends EnvVarOwner {
   readonly scope: EnvVarScope;
   readonly environment: EnvVarEnvironment;
   readonly key: string;
   readonly visibility: EnvVarVisibility;
   readonly createdByUserId: string | null;
   readonly revision: EnvVarRevisionInput;
+}
+
+/** One variable of a bulk import: its latest value wins over whatever is stored. */
+export type EnvVarUpsertEntry = Pick<
+  InsertParams,
+  "environment" | "key" | "visibility" | "revision"
+>;
+
+export interface UpsertManyParams extends EnvVarOwner {
+  readonly createdByUserId: string | null;
+  /** All sealed alike: one vault check at the head of the batch stands for all of them. */
+  readonly entries: readonly EnvVarUpsertEntry[];
 }
 
 // Row shape of `selectEnvVarMeta` (the `env_vars` columns plus the two
@@ -148,13 +159,14 @@ export const selectEnvVarMeta = (db: Kysely<DB>) =>
       .as("revision_count"),
     // Non-secret documentation joined per variable (scope + key), shared across
     // environments. Correlated scalar subqueries (same shape as the counts above)
-    // match the description row on org + key, treating a NULL project_id (global
-    // scope) as equal via COALESCE so both scopes resolve with one predicate.
+    // match the description row on org + key + project. `IS` treats a NULL
+    // project_id (global scope) as equal and, unlike COALESCE, can use the
+    // (organization_id, key, project_id) index.
     eb
       .selectFrom("env_var_descriptions as dl")
       .whereRef("dl.organization_id", "=", "env_vars.organization_id")
       .whereRef("dl.key", "=", "env_vars.key")
-      .where(sql<boolean>`coalesce("dl"."project_id", '') = coalesce("env_vars"."project_id", '')`)
+      .whereRef("dl.project_id", "is", "env_vars.project_id")
       .select("dl.label")
       .$asScalar()
       .as("label"),
@@ -162,7 +174,7 @@ export const selectEnvVarMeta = (db: Kysely<DB>) =>
       .selectFrom("env_var_descriptions as dd")
       .whereRef("dd.organization_id", "=", "env_vars.organization_id")
       .whereRef("dd.key", "=", "env_vars.key")
-      .where(sql<boolean>`coalesce("dd"."project_id", '') = coalesce("env_vars"."project_id", '')`)
+      .whereRef("dd.project_id", "is", "env_vars.project_id")
       .select("dd.description")
       .$asScalar()
       .as("description"),
@@ -182,87 +194,23 @@ export const revisionColumns = [
   "updated_at",
 ] as const;
 
-export const escapeLike = (input: string) =>
-  input
-    .replaceAll("\\", String.raw`\\`)
-    .replaceAll("%", String.raw`\%`)
-    .replaceAll("_", String.raw`\_`);
+export type EnvVarPredicate = (eb: ExpressionBuilder<DB, "env_vars">) => Expression<SqlBool>;
 
-export const conflictMessage = (scope: EnvVarScope, key: string) =>
-  scope === "project"
-    ? `Variable "${key}" already exists for this environment in this project`
-    : `Variable "${key}" already exists for this environment in this organization`;
+/** The rows of one owner. */
+export const ownedBy =
+  (owner: EnvVarOwner): EnvVarPredicate =>
+  (eb) =>
+    owner.projectId === null
+      ? eb.and([
+          eb("env_vars.project_id", "is", null),
+          eb("env_vars.organization_id", "=", owner.organizationId),
+        ])
+      : eb("env_vars.project_id", "=", owner.projectId);
 
-// -- Statement builders (shared by insert/upsert/addRevision) ----------------
-
-export const insertEnvVarStmt = (
-  db: Kysely<DB>,
-  params: InsertParams & { readonly envVarId: string; readonly now: string },
-) =>
-  db.insertInto("env_vars").values({
-    id: params.envVarId,
-    organization_id: params.organizationId,
-    project_id: params.projectId,
-    scope: params.scope,
-    environment: params.environment,
-    key: params.key,
-    visibility: params.visibility,
-    current_revision_id: params.revision.id,
-    created_at: params.now,
-    updated_at: params.now,
-  });
-
-export const insertRevisionStmt = (
-  db: Kysely<DB>,
-  params: {
-    readonly envVarId: string;
-    readonly organizationId: string;
-    readonly revisionNumber: number;
-    readonly createdByUserId: string | null;
-    readonly revision: EnvVarRevisionInput;
-    readonly now: string;
-  },
-) =>
-  db.insertInto("env_var_revisions").values({
-    id: params.revision.id,
-    env_var_id: params.envVarId,
-    organization_id: params.organizationId,
-    revision_number: params.revisionNumber,
-    value_ciphertext: params.revision.valueCiphertext,
-    wrapped_dek: params.revision.wrappedDek,
-    vault_version: params.revision.vaultVersion,
-    created_by_user_id: params.createdByUserId,
-    created_at: params.now,
-    updated_at: params.now,
-  });
-
-export const advancePointerStmt = (
-  db: Kysely<DB>,
-  params: {
-    readonly id: string;
-    readonly revisionId: string;
-    readonly visibility: EnvVarVisibility | undefined;
-    readonly now: string;
-  },
-) =>
-  db
-    .updateTable("env_vars")
-    // `compact` drops `visibility` when undefined, leaving the pointer-only
-    // update (current_revision_id + updated_at always present, never empty).
-    .set(
-      compact({
-        current_revision_id: params.revisionId,
-        visibility: params.visibility,
-        updated_at: params.now,
-      }),
-    )
-    .where("id", "=", params.id);
-
-export const pruneStmt = (db: Kysely<DB>, envVarId: string, nextNumber: number) =>
-  db
-    .deleteFrom("env_var_revisions")
-    .where("env_var_id", "=", envVarId)
-    .where("revision_number", "<=", nextNumber - REVISION_HISTORY_CAP);
+export const envVarWithId =
+  (id: string): EnvVarPredicate =>
+  (eb) =>
+    eb("env_vars.id", "=", id);
 
 /** Fetch the env var metadata model by id, failing `NotFound` if absent. */
 export const requireModelById = (db: Kysely<DB>, id: string) =>
@@ -281,37 +229,24 @@ export const requireModelById = (db: Kysely<DB>, id: string) =>
 // the query builder / `sql` template, never concatenated.
 
 // Scope predicate: project-only, global-only (org rows with no project), or the
-// "all" union (project rows OR org-global rows). Project scope without a
-// projectId is short-circuited by `list`, so a real projectId is always present
-// on that branch (the `undefined` guard keeps the type honest but is unreachable).
+// "all" union (project rows OR org-global rows).
 const scopeCondition = (
   eb: ExpressionBuilder<DB, "env_vars">,
   filters: EnvVarListFilters,
 ): Expression<SqlBool> => {
-  if (filters.scope === "project") {
-    const { projectId } = filters;
-    if (projectId === undefined) {
-      // Unreachable: `list` short-circuits a project scope with no projectId.
-      return eb.and([]);
-    }
-    return eb("env_vars.project_id", "=", projectId);
-  }
+  const { organizationId, projectId } = filters;
+  const globals = ownedBy({ organizationId, projectId: null });
   if (filters.scope === "global") {
-    return eb.and([
-      eb("env_vars.project_id", "is", null),
-      eb("env_vars.organization_id", "=", filters.organizationId),
-    ]);
+    return globals(eb);
   }
-  if (filters.projectId) {
-    return eb.or([
-      eb("env_vars.project_id", "=", filters.projectId),
-      eb.and([
-        eb("env_vars.project_id", "is", null),
-        eb("env_vars.organization_id", "=", filters.organizationId),
-      ]),
-    ]);
+  if (projectId) {
+    const project = ownedBy({ organizationId, projectId });
+    return filters.scope === "project" ? project(eb) : eb.or([project(eb), globals(eb)]);
   }
-  return eb("env_vars.organization_id", "=", filters.organizationId);
+  // A project scope with no projectId never gets here: `list` returns nothing for it.
+  return filters.scope === "project"
+    ? eb.and([])
+    : eb("env_vars.organization_id", "=", organizationId);
 };
 
 const environmentsCondition = (
@@ -319,26 +254,15 @@ const environmentsCondition = (
   environments: readonly EnvVarEnvironment[] | undefined,
 ): Expression<SqlBool> | null =>
   environments && environments.length > 0
-    ? eb("env_vars.environment", "in", [...environments])
+    ? isOneOf(eb.ref("env_vars.environment"), environments)
     : null;
 
-// Case-insensitive key substring match. The escaped pattern is bound (not
-// concatenated); `ESCAPE '\'` neutralizes the LIKE wildcards in the user term.
-// D1 rejects a LIKE pattern over `D1_MAX_LIKE_PATTERN` chars (→ a bare 500), and
-// a long, underscore-dense key inflates the pattern past that once escaped, so
-// when the pattern would overflow we match the key exactly instead — a term that
-// long is effectively a full key anyway (keys are stored upper-case). See BU-19.
-const searchCondition = (search: string | undefined): Expression<SqlBool> | null => {
-  const trimmed = search?.trim();
-  if (!trimmed) {
-    return null;
-  }
-  const term = trimmed.toUpperCase();
-  const pattern = `%${escapeLike(term)}%`;
-  if (pattern.length > D1_MAX_LIKE_PATTERN) {
-    return sql<SqlBool>`"env_vars"."key" = ${term}`;
-  }
-  return sql<SqlBool>`"env_vars"."key" LIKE ${pattern} ESCAPE '\\'`;
+const searchCondition = (
+  eb: ExpressionBuilder<DB, "env_vars">,
+  search: string | undefined,
+): Expression<SqlBool> | null => {
+  const term = search?.trim();
+  return term ? containsText(eb.ref("env_vars.key"), term) : null;
 };
 
 export const envVarListWhere = (
@@ -348,7 +272,7 @@ export const envVarListWhere = (
   const conditions = [
     scopeCondition(eb, filters),
     environmentsCondition(eb, filters.environments),
-    searchCondition(filters.search),
+    searchCondition(eb, filters.search),
   ].filter((condition): condition is Expression<SqlBool> => condition !== null);
   return eb.and(conditions);
 };

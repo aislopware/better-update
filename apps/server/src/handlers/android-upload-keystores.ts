@@ -5,12 +5,14 @@ import { HttpApiBuilder } from "effect/http-api";
 import { ManagementApi } from "../api";
 import { assertVaultVersionCurrent } from "../application/assert-vault-version";
 import { assertBindableProject, autoBindCredential } from "../application/auto-bind-credential";
-import { logAudit } from "../audit/logger";
+import { deleteCredential, storeCredentialRow } from "../application/credential-objects";
+import { logAudit, logSecretAccess } from "../audit/logger";
 import {
   assertAndroidOrgCredentialAccess,
   assertAndroidOrgCredentialCreate,
   filterAndroidOrgCredentialRead,
 } from "../auth/android-credential-access";
+import { boundProjectFields, loadBoundProjectFields } from "../auth/bound-projects";
 import { CurrentActor } from "../auth/current-actor";
 import { assertOrgOwnership } from "../auth/ownership";
 import { assertAccessAny, assertOrgAdmin } from "../auth/policy";
@@ -23,7 +25,6 @@ import {
   toApiWriteEffect,
 } from "../http/to-api-effect";
 import { toDbNull } from "../lib/nullable";
-import { withR2Compensation } from "../lib/r2-helpers";
 import { AndroidUploadKeystoreRepo } from "../repositories/android-upload-keystores";
 import { ProjectCredentialBindingRepo } from "../repositories/project-credential-bindings";
 
@@ -40,7 +41,7 @@ const setProtectionEffect = (id: string, isProtected: boolean) =>
     Effect.gen(function* () {
       const repo = yield* AndroidUploadKeystoreRepo;
       const existing = yield* repo.findById({ id });
-      yield* assertOrgOwnership(existing.organizationId);
+      yield* assertOrgOwnership(existing.organizationId, "Android keystore");
       yield* assertOrgAdmin;
       const ctx = yield* CurrentActor;
       yield* repo.setProtection({
@@ -57,18 +58,11 @@ const setProtectionEffect = (id: string, isProtected: boolean) =>
         resourceId: id,
         metadata: { keyAlias: existing.keyAlias },
       });
-      const bindings = yield* ProjectCredentialBindingRepo;
-      const bound = yield* bindings.boundProjectIds({
-        organizationId: ctx.organizationId,
+      const bound = yield* loadBoundProjectFields({
         resourceType: "androidUploadKeystore",
         resourceId: id,
       });
-      const orgWide = yield* bindings.findAllProjectsBinding({
-        organizationId: ctx.organizationId,
-        resourceType: "androidUploadKeystore",
-        resourceId: id,
-      });
-      return toApiAndroidUploadKeystore({ ...existing, isProtected }, bound, orgWide !== null);
+      return toApiAndroidUploadKeystore({ ...existing, isProtected }, bound);
     }),
   );
 
@@ -83,27 +77,23 @@ export const AndroidUploadKeystoresGroupLive = HttpApiBuilder.group(
             yield* assertAccessAny("androidCredential", "read");
             const ctx = yield* CurrentActor;
             const repo = yield* AndroidUploadKeystoreRepo;
-            const items = yield* repo.listByOrg({ organizationId: ctx.organizationId });
-            // Binding gate (spec §1a) + protected ladder (spec §3b), per row.
-            const visible = yield* filterAndroidOrgCredentialRead(
-              items,
-              "androidUploadKeystore",
-              (item) => ({ id: item.id, isProtected: item.isProtected }),
-            );
             const bindingsRepo = yield* ProjectCredentialBindingRepo;
-            const bindings = yield* bindingsRepo.boundProjectIdsByResource({
-              organizationId: ctx.organizationId,
-              resourceType: "androidUploadKeystore",
-            });
-            const orgWide = new Set(
-              yield* bindingsRepo.allProjectsResourceIds({
-                organizationId: ctx.organizationId,
-                resourceType: "androidUploadKeystore",
-              }),
+            const { organizationId } = ctx;
+            const [items, bindings] = yield* Effect.all(
+              [
+                repo.listByOrg({ organizationId }),
+                bindingsRepo.bindingsByResource({
+                  organizationId,
+                  resourceType: "androidUploadKeystore",
+                }),
+              ],
+              { concurrency: "unbounded" },
             );
+            // Binding gate (spec §1a) + protected ladder (spec §3b), per row.
+            const visible = yield* filterAndroidOrgCredentialRead(items, bindings, (item) => item);
             return {
               items: visible.map((item) =>
-                toApiAndroidUploadKeystore(item, bindings[item.id] ?? [], orgWide.has(item.id)),
+                toApiAndroidUploadKeystore(item, boundProjectFields(ctx, bindings.get(item.id))),
               ),
             };
           }),
@@ -134,9 +124,9 @@ export const AndroidUploadKeystoresGroupLive = HttpApiBuilder.group(
             const sha256Fingerprint = toDbNull(payload.sha256Fingerprint);
             const keystoreType = toDbNull(payload.keystoreType);
             const now = new Date().toISOString();
-            yield* withR2Compensation(
-              artifacts.delete(r2Key),
-              repo.insert({
+            yield* storeCredentialRow({
+              r2Key,
+              write: repo.insert({
                 id: payload.id,
                 organizationId: ctx.organizationId,
                 name,
@@ -152,7 +142,8 @@ export const AndroidUploadKeystoresGroupLive = HttpApiBuilder.group(
                 createdAt: now,
                 updatedAt: now,
               }),
-            );
+              findStored: repo.findById({ id: payload.id }),
+            });
 
             yield* autoBindCredential({
               resourceType: "androidUploadKeystore",
@@ -185,7 +176,10 @@ export const AndroidUploadKeystoresGroupLive = HttpApiBuilder.group(
                 createdAt: now,
                 updatedAt: now,
               },
-              payload.projectId === undefined ? [] : [payload.projectId],
+              yield* loadBoundProjectFields({
+                resourceType: "androidUploadKeystore",
+                resourceId: payload.id,
+              }),
             );
           }),
         ),
@@ -193,20 +187,19 @@ export const AndroidUploadKeystoresGroupLive = HttpApiBuilder.group(
       .handle("delete", ({ params }) =>
         toApiCrudEffect(
           Effect.gen(function* () {
-            const artifacts = yield* CredentialArtifacts;
             const repo = yield* AndroidUploadKeystoreRepo;
             const existing = yield* repo.findById({ id: params.id });
-            yield* assertOrgOwnership(existing.organizationId);
+            yield* assertOrgOwnership(existing.organizationId, "Android keystore");
             yield* assertAndroidOrgCredentialAccess({
               action: "delete",
               resourceType: "androidUploadKeystore",
               resourceId: existing.id,
               isProtected: existing.isProtected,
             });
-            const { r2Key } = yield* repo.delete({ id: params.id });
-            if (r2Key !== null) {
-              yield* artifacts.delete(r2Key);
-            }
+            yield* deleteCredential({
+              r2Key: existing.r2Key,
+              deleteRow: repo.delete({ id: params.id }),
+            });
             // Binding rows die with the credential.
             yield* ProjectCredentialBindingRepo.pipe(
               Effect.flatMap((bindings) =>
@@ -236,7 +229,7 @@ export const AndroidUploadKeystoresGroupLive = HttpApiBuilder.group(
             const artifacts = yield* CredentialArtifacts;
 
             const existing = yield* repo.findById({ id: params.id });
-            yield* assertOrgOwnership(existing.organizationId);
+            yield* assertOrgOwnership(existing.organizationId, "Android keystore");
             yield* assertAndroidOrgCredentialAccess({
               action: "download",
               resourceType: "androidUploadKeystore",
@@ -246,7 +239,7 @@ export const AndroidUploadKeystoresGroupLive = HttpApiBuilder.group(
 
             const blob = yield* artifacts.get(existing.r2Key, "Keystore");
 
-            yield* logAudit({
+            yield* logSecretAccess({
               action: "android.upload-keystore.download",
               resourceType: "androidCredential",
               resourceId: params.id,

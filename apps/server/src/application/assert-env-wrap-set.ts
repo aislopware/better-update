@@ -15,7 +15,9 @@ export interface EnvWrapInputShape {
  * Recipient-set rules shared by every env-vault write that re-wraps the key to the
  * full recipient set (bootstrap / cutover / rotation): the set must be distinct and
  * must keep an offline recovery recipient (the break-glass invariant — a vault with
- * no recovery recipient is permanently lost if every device is lost).
+ * no recovery recipient is permanently lost if every device is lost). The kinds are
+ * the ones the client claims; `assert-vault-recipients.ts` checks them against the
+ * stored keys.
  */
 export const assertEnvWrapSet = (
   wraps: readonly EnvWrapInputShape[],

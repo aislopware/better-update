@@ -9,8 +9,8 @@ import { kyselyDb } from "../cloudflare/db";
  * step-up). Keyed by the better-auth `session.id` so a step-up authorizes only
  * the session that proved it. Written by the web-vault step-up handler after a
  * verified assertion; read by {@link ../application/assert-web-env-step-up} to
- * gate cookie-transport env mutations. CLI (bearer / api-key) callers never hit
- * this table — they are exempt by transport.
+ * gate browser env mutations. CLI logins and robots are exempt, so they never hit
+ * this table.
  */
 export interface PasskeyStepUpRepository {
   /** Upsert the step-up timestamp for a session (one row per session). */

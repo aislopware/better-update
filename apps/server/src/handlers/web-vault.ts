@@ -5,8 +5,9 @@ import { HttpApiBuilder } from "effect/http-api";
 
 import { ManagementApi } from "../api";
 import { logAudit } from "../audit/logger";
-import { createAuth } from "../auth";
+import { createStepUpAuth } from "../auth";
 import { CurrentActor } from "../auth/current-actor";
+import { assertLiveSession } from "../auth/live-session";
 import { toStandardHeaders } from "../auth/middleware";
 import { cloudflareEnv } from "../cloudflare/context";
 import { BadRequest, Forbidden } from "../errors";
@@ -34,8 +35,8 @@ export const WebVaultGroupLive = HttpApiBuilder.group(ManagementApi, "webVault",
     toApiBadRequestForbiddenEffect(
       Effect.gen(function* () {
         const ctx = yield* CurrentActor;
-        // Step-up is a browser concept: it re-proves a cookie session. CLI/CI
-        // (bearer / api-key) callers are exempt from the gate and never call this.
+        // Step-up is a browser concept: it re-proves a cookie session. CLI logins
+        // and robots are exempt from the gate and never call this.
         if (ctx.transport !== "cookie" || ctx.sessionId === null || ctx.userId === null) {
           return yield* new BadRequest({
             message: "A passkey step-up applies only to an interactive browser session.",
@@ -48,7 +49,8 @@ export const WebVaultGroupLive = HttpApiBuilder.group(ManagementApi, "webVault",
         });
 
         const env = yield* cloudflareEnv;
-        const passkeyApi = resolvePasskeyApi(createAuth(env).api);
+        const auth = createStepUpAuth(env);
+        const passkeyApi = resolvePasskeyApi(auth.api);
         if (passkeyApi === null) {
           return yield* new BadRequest({
             message: "WebAuthn is not enabled on this server.",
@@ -57,6 +59,8 @@ export const WebVaultGroupLive = HttpApiBuilder.group(ManagementApi, "webVault",
 
         const request = yield* HttpServerRequest.HttpServerRequest;
         const headers = toStandardHeaders(request.headers);
+
+        yield* assertLiveSession;
 
         // Delegate the assertion verification to the passkey plugin (it checks the
         // challenge it issued via generate-authenticate-options). A throw —

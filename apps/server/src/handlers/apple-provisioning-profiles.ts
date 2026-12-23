@@ -4,7 +4,13 @@ import { HttpApiBuilder } from "effect/http-api";
 
 import { ManagementApi } from "../api";
 import { assertBindableProject, autoBindCredential } from "../application/auto-bind-credential";
-import { logAudit } from "../audit/logger";
+import {
+  deleteCredential,
+  discardFile,
+  storeCredentialRow,
+} from "../application/credential-objects";
+import { assertDistributionCertificateRef } from "../application/validate-credential-refs";
+import { logAudit, logSecretAccess } from "../audit/logger";
 import {
   assertAppleCredentialAccess,
   assertAppleCredentialCreate,
@@ -23,7 +29,6 @@ import {
   toApiWriteEffect,
 } from "../http/to-api-effect";
 import { toDbNull } from "../lib/nullable";
-import { withR2Compensation } from "../lib/r2-helpers";
 import { AppleProvisioningProfileRepo } from "../repositories/apple-provisioning-profiles";
 import { AppleTeamRepo } from "../repositories/apple-teams";
 
@@ -46,7 +51,7 @@ const setProtectionEffect = (id: string, isProtected: boolean) =>
     Effect.gen(function* () {
       const repo = yield* AppleProvisioningProfileRepo;
       const existing = yield* repo.findById({ id });
-      yield* assertOrgOwnership(existing.organizationId);
+      yield* assertOrgOwnership(existing.organizationId, "Provisioning profile");
       yield* assertOrgAdmin;
       const ctx = yield* CurrentActor;
       yield* repo.setProtection({
@@ -111,13 +116,30 @@ export const AppleProvisioningProfilesGroupLive = HttpApiBuilder.group(
               projectId: payload.projectId,
             });
             yield* assertBindableProject(payload.projectId);
+            yield* assertDistributionCertificateRef(payload.appleDistributionCertificateId);
 
             const team = yield* teams.upsertByAppleTeamId({
               organizationId: ctx.organizationId,
               appleTeamId: parsed.appleTeamId,
-              appleTeamType: "COMPANY_ORGANIZATION",
               name: parsed.teamName,
             });
+
+            // The create gate reads the team's flag only. An upload that replaces a
+            // stored profile must also pass that profile's own flag.
+            const profileKey = {
+              organizationId: ctx.organizationId,
+              appleTeamId: team.id,
+              bundleIdentifier: parsed.bundleIdentifier,
+              distributionType: parsed.distributionType,
+            };
+            const replaced = yield* repo.findByKey(profileKey);
+            if (replaced !== null) {
+              yield* assertAppleCredentialAccess({
+                action: "update",
+                appleTeamRowId: team.id,
+                credentialIsProtected: replaced.isProtected,
+              });
+            }
 
             yield* autoBindCredential({
               resourceType: "appleTeam",
@@ -129,9 +151,10 @@ export const AppleProvisioningProfilesGroupLive = HttpApiBuilder.group(
             const r2Key = `apple-provisioning-profiles/${ctx.organizationId}/${id}.mobileprovision`;
             yield* artifacts.put(r2Key, bytes);
 
-            const { model: profile, previousR2Key } = yield* withR2Compensation(
-              artifacts.delete(r2Key),
-              repo.upsert({
+            const { model: profile, previousR2Key } = yield* storeCredentialRow({
+              r2Key,
+              replacedR2Key: replaced?.r2Key,
+              write: repo.upsert({
                 id,
                 organizationId: ctx.organizationId,
                 appleTeamId: team.id,
@@ -146,10 +169,11 @@ export const AppleProvisioningProfilesGroupLive = HttpApiBuilder.group(
                 deviceRosterHash: toDbNull(payload.deviceRosterHash),
                 isProtected: team.isProtected,
               }),
-            );
+              findStored: repo.findByKey(profileKey),
+            });
 
             if (previousR2Key !== null) {
-              yield* artifacts.delete(previousR2Key);
+              yield* discardFile(previousR2Key);
             }
 
             yield* logAudit({
@@ -171,19 +195,18 @@ export const AppleProvisioningProfilesGroupLive = HttpApiBuilder.group(
       .handle("delete", ({ params }) =>
         toApiCrudEffect(
           Effect.gen(function* () {
-            const artifacts = yield* CredentialArtifacts;
             const repo = yield* AppleProvisioningProfileRepo;
             const existing = yield* repo.findById({ id: params.id });
-            yield* assertOrgOwnership(existing.organizationId);
+            yield* assertOrgOwnership(existing.organizationId, "Provisioning profile");
             yield* assertAppleCredentialAccess({
               action: "delete",
               appleTeamRowId: existing.appleTeamId,
               credentialIsProtected: existing.isProtected,
             });
-            const { r2Key } = yield* repo.delete({ id: params.id });
-            if (r2Key !== null) {
-              yield* artifacts.delete(r2Key);
-            }
+            yield* deleteCredential({
+              r2Key: existing.r2Key,
+              deleteRow: repo.delete({ id: params.id }),
+            });
             yield* logAudit({
               action: "apple.provisioning-profile.delete",
               resourceType: "appleCredential",
@@ -204,7 +227,7 @@ export const AppleProvisioningProfilesGroupLive = HttpApiBuilder.group(
             const artifacts = yield* CredentialArtifacts;
 
             const existing = yield* repo.findById({ id: params.id });
-            yield* assertOrgOwnership(existing.organizationId);
+            yield* assertOrgOwnership(existing.organizationId, "Provisioning profile");
             yield* assertAppleCredentialAccess({
               action: "download",
               appleTeamRowId: existing.appleTeamId,
@@ -213,7 +236,7 @@ export const AppleProvisioningProfilesGroupLive = HttpApiBuilder.group(
 
             const profileBytes = yield* artifacts.get(existing.r2Key, "Provisioning profile");
 
-            yield* logAudit({
+            yield* logSecretAccess({
               action: "apple.provisioning-profile.download",
               resourceType: "appleCredential",
               resourceId: params.id,

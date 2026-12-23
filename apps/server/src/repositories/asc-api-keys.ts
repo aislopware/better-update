@@ -5,7 +5,7 @@ import type { Selectable } from "kysely";
 
 import { kyselyDb } from "../cloudflare/db";
 import { NotFound } from "../errors";
-import { d1RunWithUniqueCheck } from "./d1-helpers";
+import { insertSealedCredential } from "./org-vault-guard";
 
 import type { AscApiKeys } from "../db/schema";
 import type { Conflict } from "../errors";
@@ -101,28 +101,26 @@ export const AscApiKeyRepoLive = Layer.succeed(AscApiKeyRepo, {
   insert: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
-      yield* d1RunWithUniqueCheck(
-        async () =>
-          db
-            .insertInto("asc_api_keys")
-            .values({
-              id: params.id,
-              organization_id: params.organizationId,
-              apple_team_id: params.appleTeamId,
-              key_id: params.keyId,
-              issuer_id: params.issuerId ?? NO_ISSUER,
-              name: params.name,
-              roles: params.roles,
-              r2_key: params.r2Key,
-              wrapped_dek: params.wrappedDek,
-              vault_version: params.vaultVersion,
-              is_protected: params.isProtected ? 1 : 0,
-              created_at: params.createdAt,
-              updated_at: params.updatedAt,
-            })
-            .execute(),
-        `ASC API key ${params.keyId} already uploaded`,
-      );
+      yield* insertSealedCredential({
+        organizationId: params.organizationId,
+        vaultVersion: params.vaultVersion,
+        insert: db.insertInto("asc_api_keys").values({
+          id: params.id,
+          organization_id: params.organizationId,
+          apple_team_id: params.appleTeamId,
+          key_id: params.keyId,
+          issuer_id: params.issuerId ?? NO_ISSUER,
+          name: params.name,
+          roles: params.roles,
+          r2_key: params.r2Key,
+          wrapped_dek: params.wrappedDek,
+          vault_version: params.vaultVersion,
+          is_protected: params.isProtected ? 1 : 0,
+          created_at: params.createdAt,
+          updated_at: params.updatedAt,
+        }),
+        duplicateMessage: `ASC API key ${params.keyId} already uploaded`,
+      });
     }),
 
   listByOrg: (params) =>

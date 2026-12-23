@@ -4,6 +4,7 @@ import { HttpApiBuilder } from "effect/http-api";
 import { ManagementApi } from "../api";
 import { logAudit } from "../audit/logger";
 import { canReadAppleTeamCredentials } from "../auth/apple-team-access";
+import { boundProjectFields, loadBoundProjectFields } from "../auth/bound-projects";
 import { CurrentActor } from "../auth/current-actor";
 import { assertOrgOwnership } from "../auth/ownership";
 import { assertAccessAny, assertOrgAdmin } from "../auth/policy";
@@ -21,7 +22,7 @@ const setProtectionEffect = (id: string, isProtected: boolean) =>
     Effect.gen(function* () {
       const repo = yield* AppleTeamRepo;
       const team = yield* repo.findById({ id });
-      yield* assertOrgOwnership(team.organizationId);
+      yield* assertOrgOwnership(team.organizationId, "Apple team");
       yield* assertOrgAdmin;
       const ctx = yield* CurrentActor;
       yield* repo.setProtection({
@@ -41,18 +42,8 @@ const setProtectionEffect = (id: string, isProtected: boolean) =>
       if (updated === undefined) {
         return yield* Effect.die(new Error("Apple team vanished during protection toggle"));
       }
-      const bindings = yield* ProjectCredentialBindingRepo;
-      const bound = yield* bindings.boundProjectIds({
-        organizationId: ctx.organizationId,
-        resourceType: "appleTeam",
-        resourceId: id,
-      });
-      const orgWide = yield* bindings.findAllProjectsBinding({
-        organizationId: ctx.organizationId,
-        resourceType: "appleTeam",
-        resourceId: id,
-      });
-      return toApiAppleTeamWithCounts(updated, bound, orgWide !== null);
+      const bound = yield* loadBoundProjectFields({ resourceType: "appleTeam", resourceId: id });
+      return toApiAppleTeamWithCounts(updated, bound);
     }),
   );
 
@@ -67,24 +58,21 @@ export const AppleTeamsGroupLive = HttpApiBuilder.group(ManagementApi, "appleTea
           yield* assertAccessAny("appleCredential", "read");
           const ctx = yield* CurrentActor;
           const repo = yield* AppleTeamRepo;
-          const teams = yield* repo.listWithCounts({ organizationId: ctx.organizationId });
           const bindingsRepo = yield* ProjectCredentialBindingRepo;
-          const bindings = yield* bindingsRepo.boundProjectIdsByResource({
-            organizationId: ctx.organizationId,
-            resourceType: "appleTeam",
-          });
-          const orgWide = new Set(
-            yield* bindingsRepo.allProjectsResourceIds({
-              organizationId: ctx.organizationId,
-              resourceType: "appleTeam",
-            }),
+          const { organizationId } = ctx;
+          const [teams, bindings] = yield* Effect.all(
+            [
+              repo.listWithCounts({ organizationId }),
+              bindingsRepo.bindingsByResource({ organizationId, resourceType: "appleTeam" }),
+            ],
+            { concurrency: "unbounded" },
           );
           const visible = teams.filter((team) =>
-            canReadAppleTeamCredentials(ctx, team, bindings[team.id] ?? []),
+            canReadAppleTeamCredentials(ctx, team, bindings.get(team.id)?.projectIds ?? []),
           );
           return {
             items: visible.map((team) =>
-              toApiAppleTeamWithCounts(team, bindings[team.id] ?? [], orgWide.has(team.id)),
+              toApiAppleTeamWithCounts(team, boundProjectFields(ctx, bindings.get(team.id))),
             ),
           };
         }),

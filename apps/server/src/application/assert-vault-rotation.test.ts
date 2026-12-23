@@ -41,6 +41,9 @@ const repo = (vault: OrgVaultModel | null) =>
     listCredentialDeks: () => Effect.die("unused"),
     rotate: () => Effect.die("unused"),
     dropDeviceWrapsForUser: () => Effect.die("unused"),
+    dropRevokedMachineWraps: () => Effect.die("unused"),
+    findRecipientOwner: () => Effect.die("unused"),
+    listRecipientOwners: () => Effect.die("unused"),
   });
 
 describe(assertVaultRotationNotPending, () => {

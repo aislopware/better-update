@@ -23,7 +23,8 @@ export interface AppleTeamRepository {
   readonly upsertByAppleTeamId: (params: {
     readonly organizationId: string;
     readonly appleTeamId: string;
-    readonly appleTeamType: AppleTeamType;
+    /** Omitted: a new team gets the default type, an existing one keeps its own. */
+    readonly appleTeamType?: AppleTeamType | undefined;
     readonly name: string | null;
   }) => Effect.Effect<AppleTeamModel>;
 
@@ -146,14 +147,16 @@ export const AppleTeamRepoLive = Layer.succeed(AppleTeamRepo, {
             id,
             organization_id: params.organizationId,
             apple_team_id: params.appleTeamId,
-            apple_team_type: params.appleTeamType,
+            apple_team_type: params.appleTeamType ?? "COMPANY_ORGANIZATION",
             name: params.name,
             created_at: now,
             updated_at: now,
           })
           .onConflict((oc) =>
             oc.columns(["organization_id", "apple_team_id"]).doUpdateSet((eb) => ({
-              apple_team_type: eb.ref("excluded.apple_team_type"),
+              ...(params.appleTeamType === undefined
+                ? {}
+                : { apple_team_type: eb.ref("excluded.apple_team_type") }),
               // Preserve the stored name when the incoming name is null
               name: sql<string | null>`COALESCE(excluded."name", "apple_teams"."name")`,
               updated_at: eb.ref("excluded.updated_at"),

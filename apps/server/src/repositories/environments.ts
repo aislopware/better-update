@@ -1,15 +1,15 @@
+import { BUILTIN_ENVIRONMENTS } from "@better-update/api";
 import { Context, Effect, Layer } from "effect";
 import { sql } from "kysely";
 
-import type { Selectable } from "kysely";
+import type { Kysely, Selectable, SqlBool } from "kysely";
 
 import { d1Session } from "../cloudflare/context";
 import { kyselyDb } from "../cloudflare/db";
-import { NotFound } from "../errors";
-import { d1RunWithUniqueCheck } from "./d1-helpers";
+import { Conflict, NotFound } from "../errors";
+import { bindForBatch, d1RunWithUniqueCheck, d1WithUniqueCheck } from "./d1-helpers";
 
-import type { Environments } from "../db/schema";
-import type { Conflict } from "../errors";
+import type { DB, Environments } from "../db/schema";
 import type { EnvironmentModel } from "../models";
 
 // -- Port ------------------------------------------------------------------
@@ -33,9 +33,10 @@ export interface EnvironmentRepository {
   }) => Effect.Effect<void, Conflict>;
 
   /**
-   * Rename a user-defined environment and re-point every env var bound to the
-   * old name, atomically. A unique collision (a var already exists at the target
-   * name with the same key) surfaces as Conflict.
+   * Rename a user-defined environment, taking its protection along, in one
+   * batch. Fails with Conflict, writing nothing, when the new name is taken or
+   * when any env var uses the old one: the name is sealed inside every value,
+   * so a value cannot follow a rename.
    */
   readonly rename: (params: {
     readonly organizationId: string;
@@ -49,10 +50,15 @@ export interface EnvironmentRepository {
     readonly name: string;
   }) => Effect.Effect<number>;
 
+  /**
+   * Delete a user-defined environment and its protection in one batch, so that a
+   * later environment of the same name has to opt in again. Fails with Conflict
+   * when any env var uses it, writing nothing, and when it is already gone.
+   */
   readonly deleteByName: (params: {
     readonly organizationId: string;
     readonly name: string;
-  }) => Effect.Effect<void>;
+  }) => Effect.Effect<void, Conflict>;
 }
 
 export class EnvironmentRepo extends Context.Service<EnvironmentRepo, EnvironmentRepository>()(
@@ -71,6 +77,36 @@ const toEnvironment = (row: Selectable<Environments>) =>
     createdAt: row.created_at,
   }) satisfies EnvironmentModel;
 
+/** No env var uses the environment, checked by the write itself: the handler counts earlier. */
+const noVarUses = (
+  db: Kysely<DB>,
+  params: { readonly organizationId: string; readonly name: string },
+) =>
+  sql<SqlBool>`not exists ${db
+    .selectFrom("env_vars")
+    .select("env_vars.id")
+    .where("env_vars.organization_id", "=", params.organizationId)
+    .where("env_vars.environment", "=", params.name)}`;
+
+const BUILTIN_NAMES: ReadonlySet<string> = new Set(BUILTIN_ENVIRONMENTS);
+
+/**
+ * `name` as a column value, or NULL when the environment was renamed or deleted
+ * since the handler looked it up. Written to a NOT NULL column, the NULL fails the
+ * statement and its batch, so nothing is stored under a name that is gone.
+ */
+export const environmentNameOrNull = (
+  db: Kysely<DB>,
+  params: { readonly organizationId: string; readonly name: string },
+) =>
+  BUILTIN_NAMES.has(params.name)
+    ? sql<string>`${params.name}`
+    : sql<string>`${db
+        .selectFrom("environments")
+        .select("environments.name")
+        .where("environments.organization_id", "=", params.organizationId)
+        .where("environments.name", "=", params.name)}`;
+
 export const EnvironmentRepoLive = Layer.succeed(EnvironmentRepo, {
   listByOrg: (params) =>
     Effect.gen(function* () {
@@ -80,7 +116,7 @@ export const EnvironmentRepoLive = Layer.succeed(EnvironmentRepo, {
           .selectFrom("environments")
           .select(ENVIRONMENT_COLUMNS)
           .where("organization_id", "=", params.organizationId)
-          .orderBy(sql`"name" collate nocase`, "asc")
+          .orderBy("name", (ob) => ob.collate("nocase").asc())
           .execute(),
       );
       return rows.map(toEnvironment);
@@ -125,30 +161,48 @@ export const EnvironmentRepoLive = Layer.succeed(EnvironmentRepo, {
     Effect.gen(function* () {
       const db = yield* kyselyDb;
       const session = yield* d1Session;
-      const now = new Date().toISOString();
 
-      // Rename + re-point run as one atomic D1 batch (D1 has no interactive
-      // transactions) so a name collision rolls the rename back too. d1Batch
-      // can't carry the typed Conflict, so the batch is routed through the
-      // unique-check helper here.
-      yield* d1RunWithUniqueCheck(async () => {
-        const statements = [
-          db
-            .updateTable("environments")
-            .set({ name: params.newName })
-            .where("organization_id", "=", params.organizationId)
-            .where("name", "=", params.oldName),
-          db
-            .updateTable("env_vars")
-            .set({ environment: params.newName, updated_at: now })
-            .where("organization_id", "=", params.organizationId)
-            .where("environment", "=", params.oldName),
-        ].map((query) => {
-          const { sql: compiledSql, parameters } = query.compile();
-          return session.prepare(compiledSql).bind(...parameters);
+      const unused = noVarUses(db, {
+        organizationId: params.organizationId,
+        name: params.oldName,
+      });
+
+      const stillThere = sql<SqlBool>`exists ${db
+        .selectFrom("environments")
+        .select("environments.id")
+        .where("environments.organization_id", "=", params.organizationId)
+        .where("environments.name", "=", params.oldName)}`;
+
+      const renameQuery = db
+        .updateTable("environments")
+        .set({ name: params.newName })
+        .where("organization_id", "=", params.organizationId)
+        .where("name", "=", params.oldName)
+        .where(unused);
+      // OR REPLACE: a protection row left behind at the new name must not abort
+      // the batch as if the name were taken. Kysely has no builder for it.
+      const moveProtection = sql`
+        update or replace "protected_environment"
+        set "environment" = ${params.newName}
+        where "organization_id" = ${params.organizationId}
+          and "environment" = ${params.oldName}
+          and ${unused}
+          and ${stillThere}`;
+
+      // Protection moves first, while the old name can still be looked up: a row
+      // left without its environment must not end up on another one.
+      const [, renamed] = yield* d1WithUniqueCheck(
+        async () =>
+          session.batch(
+            bindForBatch(session, [{ compile: () => moveProtection.compile(db) }, renameQuery]),
+          ),
+        `An environment named "${params.newName}" already exists`,
+      );
+      if (renamed?.meta.changes !== 1) {
+        return yield* new Conflict({
+          message: `Environment "${params.oldName}" changed while it was being renamed. Try again.`,
         });
-        return session.batch(statements);
-      }, `An environment named "${params.newName}" already exists`);
+      }
     }),
 
   countEnvVarsUsing: (params) =>
@@ -168,12 +222,28 @@ export const EnvironmentRepoLive = Layer.succeed(EnvironmentRepo, {
   deleteByName: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
-      yield* Effect.promise(async () =>
-        db
-          .deleteFrom("environments")
-          .where("organization_id", "=", params.organizationId)
-          .where("name", "=", params.name)
-          .execute(),
+      const session = yield* d1Session;
+      const unused = noVarUses(db, params);
+      const [, deleted] = yield* Effect.promise(async () =>
+        session.batch(
+          bindForBatch(session, [
+            db
+              .deleteFrom("protected_environment")
+              .where("organization_id", "=", params.organizationId)
+              .where("environment", "=", params.name)
+              .where(unused),
+            db
+              .deleteFrom("environments")
+              .where("organization_id", "=", params.organizationId)
+              .where("name", "=", params.name)
+              .where(unused),
+          ]),
+        ),
       );
+      if (deleted?.meta.changes !== 1) {
+        return yield* new Conflict({
+          message: `Environment "${params.name}" changed while it was being deleted. Try again.`,
+        });
+      }
     }),
 });

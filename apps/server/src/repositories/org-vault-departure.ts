@@ -1,6 +1,6 @@
 import { sql } from "kysely";
 
-import type { Compilable, Kysely } from "kysely";
+import type { Compilable, Kysely, SelectQueryBuilder } from "kysely";
 
 import type { DB } from "../db/schema";
 
@@ -68,6 +68,97 @@ export const discoverDepartureRecipients = async (
   };
 };
 
+interface VaultFlagParams {
+  readonly organizationId: string;
+  readonly now: string;
+  readonly reason: string;
+}
+
+/** Flag the credentials vault for rotation, keeping the first pending time and reason. */
+const flagCredentialsVault = (db: Kysely<DB>, params: VaultFlagParams) =>
+  db
+    .updateTable("org_vaults")
+    .set((eb) => ({
+      rotation_pending: 1,
+      rotation_pending_since: eb.fn.coalesce("rotation_pending_since", eb.val(params.now)),
+      rotation_pending_reason: eb.fn.coalesce("rotation_pending_reason", eb.val(params.reason)),
+    }))
+    .where("organization_id", "=", params.organizationId);
+
+/** Flag the env vault for rotation, keeping the first pending time and reason. */
+const flagEnvVault = (db: Kysely<DB>, params: VaultFlagParams) =>
+  db
+    .updateTable("org_vaults")
+    .set((eb) => ({
+      env_rotation_pending: 1,
+      env_rotation_pending_since: eb.fn.coalesce("env_rotation_pending_since", eb.val(params.now)),
+      env_rotation_pending_reason: eb.fn.coalesce(
+        "env_rotation_pending_reason",
+        eb.val(params.reason),
+      ),
+    }))
+    .where("organization_id", "=", params.organizationId);
+
+/**
+ * The statements that end the vault access of robots about to be deleted: flag
+ * each vault that holds a wrap for one of their machine keys, drop those wraps,
+ * revoke the keys. `robotKeyIds` is a subquery on `robot_account`, so the keys
+ * are resolved inside the batch and no robot can slip in between; the caller's
+ * robot delete must therefore come AFTER these statements.
+ */
+export const buildMachineKeyDepartureQueries = (
+  db: Kysely<DB>,
+  params: VaultFlagParams & {
+    readonly robotKeyIds: SelectQueryBuilder<
+      DB,
+      "robot_account" | "user_encryption_keys",
+      { user_encryption_key_id: string | null }
+    >;
+  },
+) => {
+  const credentialWraps = db
+    .selectFrom("org_vault_key_wraps")
+    .select("user_encryption_key_id")
+    .where("organization_id", "=", params.organizationId)
+    .where("user_encryption_key_id", "in", params.robotKeyIds);
+  const envWraps = db
+    .selectFrom("org_env_vault_key_wraps")
+    .select("recipient_id")
+    .where("organization_id", "=", params.organizationId)
+    .where("recipient_kind", "=", "machine")
+    .where("recipient_id", "in", params.robotKeyIds);
+  return [
+    flagCredentialsVault(db, params).where((eb) => eb.exists(credentialWraps)),
+    flagEnvVault(db, params).where((eb) => eb.exists(envWraps)),
+    db
+      .deleteFrom("org_vault_key_wraps")
+      .where("organization_id", "=", params.organizationId)
+      .where("user_encryption_key_id", "in", params.robotKeyIds)
+      .returning("user_encryption_key_id as key_id"),
+    db
+      .deleteFrom("org_env_vault_key_wraps")
+      .where("organization_id", "=", params.organizationId)
+      .where("recipient_kind", "=", "machine")
+      .where("recipient_id", "in", params.robotKeyIds)
+      .returning("recipient_id as key_id"),
+    db
+      .updateTable("user_encryption_keys")
+      .set({ revoked_at: params.now })
+      .where("id", "in", params.robotKeyIds)
+      .where("revoked_at", "is", null),
+  ] as const;
+};
+
+/** The machine keys that lost a wrap, from the results of the two wrap deletes. */
+export const droppedMachineKeyIds = (
+  credentialWraps: readonly { readonly key_id: string }[],
+  envWraps: readonly { readonly key_id: string }[],
+): readonly string[] => [...new Set([...credentialWraps, ...envWraps].map((row) => row.key_id))];
+
+/** Ids as one JSON parameter: a member can hold more keys than the 100 parameters D1 binds. */
+const idsIn = (ids: readonly string[]) =>
+  sql<string>`(SELECT "value" FROM json_each(${JSON.stringify(ids)}))`;
+
 /**
  * Build the ordered D1 batch that binds a member's departure to the vault
  * recipient set — extracted from `org-vault.ts` to keep that file + method under
@@ -99,15 +190,8 @@ export const buildDepartureQueries = (
       db
         .deleteFrom("org_vault_key_wraps")
         .where("organization_id", "=", params.organizationId)
-        .where("user_encryption_key_id", "in", params.cvKeyIds),
-      db
-        .updateTable("org_vaults")
-        .set({
-          rotation_pending: 1,
-          rotation_pending_since: sql`coalesce("rotation_pending_since", ${params.now})`,
-          rotation_pending_reason: sql`coalesce("rotation_pending_reason", ${params.reason})`,
-        })
-        .where("organization_id", "=", params.organizationId),
+        .where("user_encryption_key_id", "in", idsIn(params.cvKeyIds)),
+      flagCredentialsVault(db, params),
     );
   }
 
@@ -118,7 +202,7 @@ export const buildDepartureQueries = (
         .deleteFrom("org_env_vault_key_wraps")
         .where("organization_id", "=", params.organizationId)
         .where("recipient_kind", "=", "device")
-        .where("recipient_id", "in", params.evDeviceKeyIds),
+        .where("recipient_id", "in", idsIn(params.evDeviceKeyIds)),
     );
   }
   if (params.accountKeyIds.length > 0) {
@@ -127,20 +211,11 @@ export const buildDepartureQueries = (
         .deleteFrom("org_env_vault_key_wraps")
         .where("organization_id", "=", params.organizationId)
         .where("recipient_kind", "=", "account")
-        .where("recipient_id", "in", params.accountKeyIds),
+        .where("recipient_id", "in", idsIn(params.accountKeyIds)),
     );
   }
   if (touchesEv) {
-    queries.push(
-      db
-        .updateTable("org_vaults")
-        .set({
-          env_rotation_pending: 1,
-          env_rotation_pending_since: sql`coalesce("env_rotation_pending_since", ${params.now})`,
-          env_rotation_pending_reason: sql`coalesce("env_rotation_pending_reason", ${params.reason})`,
-        })
-        .where("organization_id", "=", params.organizationId),
-    );
+    queries.push(flagEnvVault(db, params));
   }
 
   // Globally revoke a device key only if, after the drops above, it holds no wrap
@@ -150,7 +225,7 @@ export const buildDepartureQueries = (
       db
         .updateTable("user_encryption_keys")
         .set({ revoked_at: params.now })
-        .where("id", "in", params.allDeviceKeyIds)
+        .where("id", "in", idsIn(params.allDeviceKeyIds))
         .where("revoked_at", "is", null)
         .where((eb) =>
           eb.and([
@@ -158,7 +233,7 @@ export const buildDepartureQueries = (
               eb.exists(
                 eb
                   .selectFrom("org_vault_key_wraps as w2")
-                  .select(sql`1`.as("one"))
+                  .select(eb.lit(1).as("one"))
                   .whereRef("w2.user_encryption_key_id", "=", "user_encryption_keys.id"),
               ),
             ),
@@ -166,7 +241,7 @@ export const buildDepartureQueries = (
               eb.exists(
                 eb
                   .selectFrom("org_env_vault_key_wraps as w3")
-                  .select(sql`1`.as("one"))
+                  .select(eb.lit(1).as("one"))
                   .where("w3.recipient_kind", "=", "device")
                   .whereRef("w3.recipient_id", "=", "user_encryption_keys.id"),
               ),

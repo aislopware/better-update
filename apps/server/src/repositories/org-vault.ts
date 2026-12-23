@@ -1,16 +1,25 @@
+import { toDbNull } from "@better-update/type-guards";
 import { Context, Effect, Layer } from "effect";
 
-import type { Compilable, Kysely, Selectable } from "kysely";
+import type { Compilable, Selectable } from "kysely";
 
 import { d1Session } from "../cloudflare/context";
 import { d1Batch, kyselyDb } from "../cloudflare/db";
 import { Conflict } from "../errors";
 import { bindForBatch, d1WithUniqueCheck } from "./d1-helpers";
+import { buildRotateQueries, insertWrapGuarded } from "./org-vault-batch";
 import { credentialDekQueries, credentialRefQueries } from "./org-vault-credential-queries";
-import { buildDepartureQueries, discoverDepartureRecipients } from "./org-vault-departure";
+import {
+  buildDepartureQueries,
+  buildMachineKeyDepartureQueries,
+  discoverDepartureRecipients,
+  droppedMachineKeyIds,
+} from "./org-vault-departure";
+import { revokedMachineKeyIds, runGuardedBatch, VAULT_CHANGED_MESSAGE } from "./org-vault-guard";
+import { findRecipientOwner, listRecipientOwners } from "./org-vault-recipient-owners";
 import { toVaultModel, VAULT_COLUMNS } from "./org-vault-row";
 
-import type { DB, OrgVaultKeyWraps } from "../db/schema";
+import type { OrgVaultKeyWraps } from "../db/schema";
 import type {
   CredentialDekRefModel,
   CredentialRef,
@@ -19,6 +28,7 @@ import type {
   OrgVaultKeyWrapModel,
   OrgVaultModel,
 } from "../vault-models";
+import type { VaultRecipientOwner } from "./org-vault-recipient-owners";
 
 export interface OrgVaultRepository {
   /** The org's vault row (version + timestamps), or `null` if not yet bootstrapped. */
@@ -56,9 +66,10 @@ export interface OrgVaultRepository {
 
   /**
    * Insert one wrap row, but only if `vaultVersion` still equals the current
-   * version (compare-and-swap). A version mismatch fails `Conflict` so the
-   * caller re-reads and retries; a duplicate recipient at the version also fails
-   * `Conflict`.
+   * version (compare-and-swap) and the recipient may still hold one: its key is not
+   * revoked, and a person's key belongs to a member. Otherwise it fails `Conflict`
+   * so the caller re-reads and retries; a duplicate recipient at the version also
+   * fails `Conflict`.
    */
   readonly addWrap: (params: {
     readonly organizationId: string;
@@ -95,8 +106,10 @@ export interface OrgVaultRepository {
    * recipient, drop the old wraps, re-wrap every credential's DEK, and bump the
    * version `fromVersion → fromVersion + 1` — all guarded by compare-and-swap on
    * `fromVersion`. A lost CAS (a concurrent rotation moved the version) mutates
-   * nothing and fails `Conflict`. Covering every credential is the caller's
-   * responsibility (validated in the handler against {@link listCredentialRefs}).
+   * nothing and fails `Conflict`, and so does a credential left at `fromVersion`
+   * (uploaded since the caller checked coverage against {@link listCredentialRefs}),
+   * a recipient that lost its wrap in the meantime, or an env value in
+   * `credentialDeks` after a cutover moved those to the env vault.
    */
   readonly rotate: (params: {
     readonly organizationId: string;
@@ -118,8 +131,10 @@ export interface OrgVaultRepository {
    * device keys owned by `userId` (the org-scoped revoke), flip the vault to
    * `rotation_pending`, and globally revoke a device key only if it no longer
    * holds a wrap in ANY org — device keys are user-global (shared across orgs),
-   * so one still wrapped elsewhere stays live. Returns the dropped key ids for
-   * audit; a no-op returning `[]` if the user has no wrap here (or no vault).
+   * so one still wrapped elsewhere stays live. After the env-vault cutover the
+   * user's env wraps go too, those of their account key included. Returns the id of
+   * every dropped recipient, device and account, for audit; a no-op returning `[]`
+   * if the user has no wrap here (or no vault).
    */
   readonly dropDeviceWrapsForUser: (params: {
     readonly organizationId: string;
@@ -127,6 +142,31 @@ export interface OrgVaultRepository {
     readonly reason: string;
     readonly now: string;
   }) => Effect.Effect<readonly string[]>;
+
+  /**
+   * Drop every wrap still held by a revoked machine key of the org and flag each
+   * vault that had one. Returns the ids of those keys. Revoking a robot drops its
+   * wraps itself; this catches one granted at the same moment.
+   */
+  readonly dropRevokedMachineWraps: (params: {
+    readonly organizationId: string;
+    readonly reason: string;
+    readonly now: string;
+  }) => Effect.Effect<readonly string[]>;
+
+  /** One person with the roles that decide whether they may be a recipient, or `null`. */
+  readonly findRecipientOwner: (params: {
+    readonly organizationId: string;
+    readonly userId: string;
+  }) => Effect.Effect<VaultRecipientOwner | null>;
+
+  /**
+   * The people behind the device and account recipients of both vaults, each once,
+   * with the roles that decide whether they may still be one.
+   */
+  readonly listRecipientOwners: (params: {
+    readonly organizationId: string;
+  }) => Effect.Effect<readonly VaultRecipientOwner[]>;
 }
 
 export class OrgVaultRepo extends Context.Service<OrgVaultRepo, OrgVaultRepository>()(
@@ -143,19 +183,6 @@ const WRAP_COLUMNS = [
   "created_at",
 ] as const;
 
-/** Typed allowlist of credential table names for rotation, keyed by `CredentialType`. */
-const CREDENTIAL_TABLES = {
-  appleDistributionCertificate: "apple_distribution_certificates",
-  applePushKey: "apple_push_keys",
-  applePushCertificate: "apple_push_certificates",
-  applePayCertificate: "apple_pay_certificates",
-  applePassTypeCertificate: "apple_pass_type_certificates",
-  ascApiKey: "asc_api_keys",
-  googleServiceAccountKey: "google_service_account_keys",
-  androidUploadKeystore: "android_upload_keystores",
-  envVarValue: "env_var_revisions",
-} as const satisfies Record<EncryptedCredentialType, keyof DB>;
-
 const toWrapModel = (row: Selectable<OrgVaultKeyWraps>): OrgVaultKeyWrapModel => ({
   organizationId: row.organization_id,
   vaultVersion: row.vault_version,
@@ -163,41 +190,6 @@ const toWrapModel = (row: Selectable<OrgVaultKeyWraps>): OrgVaultKeyWrapModel =>
   wrappedKey: row.wrapped_key,
   createdAt: row.created_at,
 });
-
-/** Version-guarded atomic INSERT … SELECT … WHERE vault_version = guardVersion. */
-const insertWrapGuarded = (
-  db: Kysely<DB>,
-  params: {
-    readonly organizationId: string;
-    readonly insertVersion: number;
-    readonly guardVersion: number;
-    readonly userEncryptionKeyId: string;
-    readonly wrappedKey: string;
-    readonly now: string;
-  },
-) =>
-  db
-    .insertInto("org_vault_key_wraps")
-    .columns([
-      "organization_id",
-      "vault_version",
-      "user_encryption_key_id",
-      "wrapped_key",
-      "created_at",
-    ])
-    .expression((eb) =>
-      eb
-        .selectFrom("org_vaults")
-        .select([
-          eb.val(params.organizationId).as("organization_id"),
-          eb.val(params.insertVersion).as("vault_version"),
-          eb.val(params.userEncryptionKeyId).as("user_encryption_key_id"),
-          eb.val(params.wrappedKey).as("wrapped_key"),
-          eb.val(params.now).as("created_at"),
-        ])
-        .where("organization_id", "=", params.organizationId)
-        .where("vault_version", "=", params.guardVersion),
-    );
 
 export const OrgVaultRepoLive = Layer.succeed(OrgVaultRepo, {
   getVault: (params) =>
@@ -294,8 +286,9 @@ export const OrgVaultRepoLive = Layer.succeed(OrgVaultRepo, {
         userEncryptionKeyId: params.userEncryptionKeyId,
         wrappedKey: params.wrappedKey,
         now: params.now,
+        liveOnly: true,
       });
-      // Version-guarded: the WHERE clause and INSERT are one atomic statement.
+      // The WHERE clause (version, recipient) and the INSERT are one atomic statement.
       const result = yield* d1WithUniqueCheck(async () => {
         const compiled = insertQuery.compile();
         return session
@@ -305,7 +298,8 @@ export const OrgVaultRepoLive = Layer.succeed(OrgVaultRepo, {
       }, "Recipient already holds a vault key wrap at this version");
       if (result.meta.changes === 0) {
         return yield* new Conflict({
-          message: "Vault version changed since read; re-fetch and retry",
+          message:
+            "Vault version changed, or the recipient lost access, since read; re-fetch and retry",
         });
       }
       return {
@@ -361,58 +355,12 @@ export const OrgVaultRepoLive = Layer.succeed(OrgVaultRepo, {
   rotate: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
-      const session = yield* d1Session;
       const newVersion = params.fromVersion + 1;
 
-      // CAS batch: all writes guard on `fromVersion`, version bump is last.
-      // Concurrent rotation → version-guarded statements match nothing → 0 changes
-      // on the final bump → Conflict. D1 runs the batch as one implicit transaction.
-      const queries: Compilable[] = [
-        ...params.recipientWraps.map((wrap) =>
-          insertWrapGuarded(db, {
-            organizationId: params.organizationId,
-            insertVersion: newVersion,
-            guardVersion: params.fromVersion,
-            userEncryptionKeyId: wrap.userEncryptionKeyId,
-            wrappedKey: wrap.wrappedKey,
-            now: params.now,
-          }),
-        ),
-        db
-          .deleteFrom("org_vault_key_wraps")
-          .where("organization_id", "=", params.organizationId)
-          .where("vault_version", "=", params.fromVersion),
-        ...params.credentialDeks.map((dek) =>
-          db
-            .updateTable(CREDENTIAL_TABLES[dek.credentialType])
-            .set({
-              wrapped_dek: dek.wrappedDek,
-              vault_version: newVersion,
-              updated_at: params.now,
-            })
-            .where("id", "=", dek.credentialId)
-            .where("organization_id", "=", params.organizationId)
-            .where("vault_version", "=", params.fromVersion),
-        ),
-        db
-          .updateTable("org_vaults")
-          // A rotation re-keys the vault, so it also clears any pending-rotation
-          // flag set by a member removal/downgrade — this is the resolution.
-          .set({
-            vault_version: newVersion,
-            updated_at: params.now,
-            rotation_pending: 0,
-            rotation_pending_since: null,
-            rotation_pending_reason: null,
-          })
-          .where("organization_id", "=", params.organizationId)
-          .where("vault_version", "=", params.fromVersion),
-      ];
-
-      const results = yield* d1WithUniqueCheck(
-        async () => session.batch(bindForBatch(session, queries)),
-        "Recipient appears twice in the rotation wraps",
-      );
+      const results = yield* runGuardedBatch(buildRotateQueries(db, { ...params, newVersion }), {
+        abortMessage: VAULT_CHANGED_MESSAGE,
+        duplicateMessage: "Recipient appears twice in the rotation wraps",
+      });
 
       // 0 changes on the version bump = concurrent rotation; CAS guard fired.
       const cas = results.at(-1);
@@ -473,6 +421,31 @@ export const OrgVaultRepoLive = Layer.succeed(OrgVaultRepo, {
         allDeviceKeyIds,
       });
       yield* Effect.promise(async () => session.batch(bindForBatch(session, queries)));
-      return allDeviceKeyIds;
+      return [...allDeviceKeyIds, ...accountKeyIds];
     }),
+
+  dropRevokedMachineWraps: (params) =>
+    Effect.gen(function* () {
+      const db = yield* kyselyDb;
+      const { 2: credentialWraps, 3: envWraps } = yield* d1Batch(
+        buildMachineKeyDepartureQueries(db, {
+          ...params,
+          robotKeyIds: revokedMachineKeyIds(db, params.organizationId),
+        }),
+      );
+      return droppedMachineKeyIds(credentialWraps, envWraps);
+    }),
+
+  findRecipientOwner: (params) =>
+    kyselyDb.pipe(
+      Effect.flatMap((db) => Effect.promise(async () => findRecipientOwner(db, params))),
+      Effect.map(toDbNull),
+    ),
+
+  listRecipientOwners: (params) =>
+    kyselyDb.pipe(
+      Effect.flatMap((db) =>
+        Effect.promise(async () => listRecipientOwners(db, params.organizationId)),
+      ),
+    ),
 });

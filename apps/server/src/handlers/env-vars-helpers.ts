@@ -2,6 +2,7 @@ import { BUILTIN_ENVIRONMENTS } from "@better-update/api";
 import { Effect } from "effect";
 
 import { assertEnvVaultWriteAllowed } from "../application/assert-vault-version";
+import { isCliOrRobot } from "../application/assert-web-env-step-up";
 import { CurrentActor } from "../auth/current-actor";
 import { assertOrgOwnership, assertProjectOwnership } from "../auth/ownership";
 import { assertAccess, matrixAllows } from "../auth/policy";
@@ -12,7 +13,7 @@ import { EnvironmentRepo } from "../repositories/environments";
 
 import type { EnvVarModel } from "../env-var-models";
 import type { Action, EnvVarEnvironment, EnvVarVisibility } from "../models";
-import type { EnvVarListScope } from "../repositories/env-vars";
+import type { EnvVarListScope, EnvVarRevisionInput } from "../repositories/env-vars";
 
 /** Sentinel project-id segment for an org-global env-var scope (SPEC §2). */
 export const ENV_VAR_GLOBAL_SENTINEL = "global" as const;
@@ -34,22 +35,24 @@ export const isValidEnvironment = (value: string): boolean =>
   ENVIRONMENT_NAME_PATTERN.test(value) && value.length <= 64;
 
 /** The org's valid environment names: the built-ins plus user-defined rows. */
-export const resolveOrgEnvironmentNames = (organizationId: string) =>
+const resolveOrgEnvironmentNames = (organizationId: string) =>
   Effect.gen(function* () {
     const repo = yield* EnvironmentRepo;
     const custom = yield* repo.listByOrg({ organizationId });
     return new Set<string>([...BUILTIN_ENVIRONMENT_NAMES, ...custom.map((env) => env.name)]);
   });
 
-/** Reject an env-var write whose environment is not one the org defines. */
-export const assertEnvironmentExists = (organizationId: string, environment: string) =>
+/** Reject environments the org does not define. */
+export const assertEnvironmentsExist = (organizationId: string, environments: readonly string[]) =>
   Effect.gen(function* () {
     const names = yield* resolveOrgEnvironmentNames(organizationId);
-    if (!names.has(environment)) {
+    const unknown = environments.find((environment) => !names.has(environment));
+    if (unknown !== undefined) {
       return yield* new BadRequest({
-        message: `Unknown environment "${environment}". Create it first, or use a built-in (development, preview, production).`,
+        message: `Unknown environment "${unknown}". Create it first, or use a built-in (development, preview, production).`,
       });
     }
+    return undefined;
   });
 
 /**
@@ -98,23 +101,13 @@ export const resolveEnvReadPredicate = () =>
  */
 export const assertEnvVarDescribable = (
   organizationId: string,
-  scope: "project" | "global",
   projectId: string | null,
   key: string,
 ) =>
   Effect.gen(function* () {
     const repo = yield* EnvVarRepo;
-    const { items } = yield* repo.list({
-      organizationId,
-      ...(projectId ? { projectId } : {}),
-      scope,
-      search: key,
-      limit: 1000,
-      offset: 0,
-    });
-    const environments = [
-      ...new Set(items.filter((model) => model.key === key).map((model) => model.environment)),
-    ];
+    const variables = yield* repo.listKeys({ organizationId, projectId, key });
+    const environments = variables.map((variable) => variable.environment);
     if (environments.length === 0) {
       return yield* new BadRequest({
         message: `No variable "${key}" exists for this scope yet — create it before documenting it.`,
@@ -225,17 +218,15 @@ export const handleExport = (urlParams: {
   Effect.gen(function* () {
     const ctx = yield* CurrentActor;
     // Export returns sealed value envelopes (the CLI decrypts them), so it stays
-    // off the browser dashboard. Gate on transport (Authorization-bearer = CLI
-    // session or CI API key) rather than source, since the CLI is a real session.
-    if (ctx.transport !== "bearer") {
+    // off the browser dashboard.
+    if (!isCliOrRobot(ctx)) {
       return yield* new Forbidden({
-        message:
-          "This endpoint requires CLI or API-key (bearer) authentication, not a browser session",
+        message: "This endpoint requires a CLI login or a robot token, not a browser session",
       });
     }
 
     yield* assertProjectOwnership(urlParams.projectId);
-    yield* assertEnvironmentExists(ctx.organizationId, urlParams.environment);
+    yield* assertEnvironmentsExist(ctx.organizationId, [urlParams.environment]);
     yield* assertEnvVarScopedPermission("read", urlParams.projectId, urlParams.environment);
 
     const repo = yield* EnvVarRepo;
@@ -316,18 +307,29 @@ export const assertEnvVarCountWithinCap = (
     return undefined;
   });
 
+/** A sealed value as it arrives on the wire. */
+interface SealedValue {
+  readonly id: string;
+  readonly ciphertext: string;
+  readonly wrappedDek: string;
+  readonly vaultVersion: number;
+  readonly vaultKind?: "credentials" | "env" | undefined;
+}
+
+/** Reshape the wire envelope (`ciphertext`) into the repo's revision input (`valueCiphertext`). */
+export const toRevision = (value: SealedValue): EnvVarRevisionInput => ({
+  id: value.id,
+  valueCiphertext: value.ciphertext,
+  wrappedDek: value.wrappedDek,
+  vaultVersion: value.vaultVersion,
+  vaultKind: value.vaultKind,
+});
+
 export interface BulkImportEntryInput {
   readonly key: string;
   readonly environment: EnvVarEnvironment;
   readonly visibility: EnvVarVisibility;
-  // The wire envelope (`ciphertext`), reshaped to the repo's revision input below.
-  readonly value: {
-    readonly id: string;
-    readonly ciphertext: string;
-    readonly wrappedDek: string;
-    readonly vaultVersion: number;
-    readonly vaultKind?: "credentials" | "env" | undefined;
-  };
+  readonly value: SealedValue;
 }
 
 export interface BulkImportPayload {
@@ -336,7 +338,7 @@ export interface BulkImportPayload {
   readonly entries: readonly BulkImportEntryInput[];
 }
 
-const dedupeKey = (environment: EnvVarEnvironment, key: string) => `${environment} ${key}`;
+const dedupeKey = (environment: EnvVarEnvironment, key: string) => `${environment}\u0000${key}`;
 
 // Every entry must be sealed at the same, current vault version + kind. An empty
 // entry set has no version to check (a no-op).
@@ -374,11 +376,7 @@ export const handleBulkImport = (payload: BulkImportPayload) =>
 
     const projectId = payload.scope === "project" ? toDbNull(payload.projectId) : null;
     const distinctEnvironments = [...new Set(payload.entries.map((entry) => entry.environment))];
-    yield* Effect.forEach(
-      distinctEnvironments,
-      (environment) => assertEnvironmentExists(ctx.organizationId, environment),
-      { discard: true },
-    );
+    yield* assertEnvironmentsExist(ctx.organizationId, distinctEnvironments);
     yield* Effect.forEach(
       distinctEnvironments,
       (environment) => assertEnvVarScopedPermission("create", projectId, environment),
@@ -395,47 +393,29 @@ export const handleBulkImport = (payload: BulkImportPayload) =>
     );
     const skipped = payload.entries.length - deduped.size;
 
-    // Cap = existing rows for the scope + the brand-new (key,environment) rows.
-    const existing = yield* repo.list({
-      organizationId: ctx.organizationId,
-      ...(payload.projectId ? { projectId: payload.projectId } : {}),
-      scope: payload.scope,
-      limit: 1000,
-      offset: 0,
-    });
-    const existingPairs = new Set(
-      existing.items.map((model) => dedupeKey(model.environment, model.key)),
-    );
-    const newCount = [...deduped.keys()].filter((pair) => !existingPairs.has(pair)).length;
+    const existing = yield* repo.listKeys({ organizationId: ctx.organizationId, projectId });
+    const updated = existing.filter((variable) =>
+      deduped.has(dedupeKey(variable.environment, variable.key)),
+    ).length;
+    const created = deduped.size - updated;
     const limitMax = payload.scope === "project" ? MAX_VARS_PER_PROJECT : MAX_VARS_PER_ORG_GLOBAL;
-    if (existing.items.length + newCount > limitMax) {
+    // An import that only updates still passes once the scope is full.
+    if (created > 0 && existing.length + created > limitMax) {
       return yield* new BadRequest({
         message: `Import would exceed the ${limitMax} variable limit`,
       });
     }
 
-    const results = yield* Effect.forEach(
-      [...deduped.values()],
-      (entry) =>
-        repo.upsert({
-          organizationId: ctx.organizationId,
-          projectId,
-          scope: payload.scope,
-          environment: entry.environment,
-          key: entry.key,
-          visibility: entry.visibility,
-          createdByUserId: ctx.userId,
-          revision: {
-            id: entry.value.id,
-            valueCiphertext: entry.value.ciphertext,
-            wrappedDek: entry.value.wrappedDek,
-            vaultVersion: entry.value.vaultVersion,
-          },
-        }),
-      { concurrency: 5 },
-    );
-
-    const created = results.filter((result) => result === "created").length;
-    const updated = results.filter((result) => result === "updated").length;
+    yield* repo.upsertMany({
+      organizationId: ctx.organizationId,
+      projectId,
+      createdByUserId: ctx.userId,
+      entries: [...deduped.values()].map((entry) => ({
+        environment: entry.environment,
+        key: entry.key,
+        visibility: entry.visibility,
+        revision: toRevision(entry.value),
+      })),
+    });
     return { created, updated, skipped };
   });

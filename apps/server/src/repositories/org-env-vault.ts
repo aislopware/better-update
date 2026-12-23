@@ -5,13 +5,14 @@ import type { Selectable } from "kysely";
 import { d1Session } from "../cloudflare/context";
 import { kyselyDb } from "../cloudflare/db";
 import { Conflict } from "../errors";
-import { bindForBatch, d1WithUniqueCheck } from "./d1-helpers";
+import { d1WithUniqueCheck } from "./d1-helpers";
 import {
   buildCutoverQueries,
   buildEnvRotateQueries,
   insertEnvWrapGuarded,
 } from "./org-env-vault-batch";
 import { envCredentialDekQuery, envCredentialRefQuery } from "./org-vault-credential-queries";
+import { runGuardedBatch, VAULT_CHANGED_MESSAGE } from "./org-vault-guard";
 import { toVaultModel, VAULT_COLUMNS } from "./org-vault-row";
 
 import type { OrgEnvVaultKeyWraps } from "../db/schema";
@@ -67,7 +68,8 @@ export interface OrgEnvVaultRepository {
   /**
    * The one-shot cutover: fork the org's env values into a separate env vault.
    * Atomic + idempotent — CAS-guarded on `env_vault_cutover_at IS NULL`, so a
-   * second attempt mutates nothing and fails `Conflict`.
+   * second attempt mutates nothing and fails `Conflict`. So does a cutover that
+   * missed an env value written since the caller read them.
    */
   readonly cutover: (params: {
     readonly organizationId: string;
@@ -76,7 +78,11 @@ export interface OrgEnvVaultRepository {
     readonly now: string;
   }) => Effect.Effect<OrgVaultModel, Conflict>;
 
-  /** Rotate the env vault key (CAS on `env_vault_version`); clears `env_rotation_pending`. */
+  /**
+   * Rotate the env vault key (CAS on `env_vault_version`); clears `env_rotation_pending`.
+   * Fails `Conflict`, changing nothing, when it missed an env value or names a
+   * recipient that lost its wrap since the caller read them.
+   */
   readonly rotateEnv: (params: {
     readonly organizationId: string;
     readonly fromVersion: number;
@@ -181,6 +187,7 @@ export const OrgEnvVaultRepoLive = Layer.succeed(OrgEnvVaultRepo, {
         },
         now: params.now,
         guard: { kind: "version", version: params.envVaultVersion },
+        liveOnly: true,
       });
       const result = yield* d1WithUniqueCheck(async () => {
         const compiled = insertQuery.compile();
@@ -191,7 +198,8 @@ export const OrgEnvVaultRepoLive = Layer.succeed(OrgEnvVaultRepo, {
       }, "Recipient already holds an env-vault key wrap at this version");
       if (result.meta.changes === 0) {
         return yield* new Conflict({
-          message: "Env vault version changed since read; re-fetch and retry",
+          message:
+            "Env vault version changed, or the recipient lost access, since read; re-fetch and retry",
         });
       }
       return {
@@ -230,24 +238,22 @@ export const OrgEnvVaultRepoLive = Layer.succeed(OrgEnvVaultRepo, {
   cutover: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
-      const session = yield* d1Session;
       const queries = buildCutoverQueries(db, {
         organizationId: params.organizationId,
         wraps: params.wraps,
         envDeks: params.envDeks,
         now: params.now,
       });
-      const results = yield* d1WithUniqueCheck(
-        async () => session.batch(bindForBatch(session, queries)),
-        "Recipient appears twice in the cutover wraps",
-      );
+      const results = yield* runGuardedBatch(queries, {
+        abortMessage: VAULT_CHANGED_MESSAGE,
+        duplicateMessage: "Recipient appears twice in the cutover wraps",
+      });
       return yield* readVaultAfterCas(params.organizationId, results.at(-1)?.meta.changes ?? 0);
     }),
 
   rotateEnv: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
-      const session = yield* d1Session;
       const queries = buildEnvRotateQueries(db, {
         organizationId: params.organizationId,
         fromVersion: params.fromVersion,
@@ -255,10 +261,10 @@ export const OrgEnvVaultRepoLive = Layer.succeed(OrgEnvVaultRepo, {
         envDeks: params.envDeks,
         now: params.now,
       });
-      const results = yield* d1WithUniqueCheck(
-        async () => session.batch(bindForBatch(session, queries)),
-        "Recipient appears twice in the env rotation wraps",
-      );
+      const results = yield* runGuardedBatch(queries, {
+        abortMessage: VAULT_CHANGED_MESSAGE,
+        duplicateMessage: "Recipient appears twice in the env rotation wraps",
+      });
       return yield* readVaultAfterCas(params.organizationId, results.at(-1)?.meta.changes ?? 0);
     }),
 });

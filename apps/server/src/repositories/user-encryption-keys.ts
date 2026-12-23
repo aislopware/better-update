@@ -1,4 +1,5 @@
 import { Context, Effect, Layer } from "effect";
+import { sql } from "kysely";
 
 import type { Selectable } from "kysely";
 
@@ -9,9 +10,20 @@ import { d1RunWithUniqueCheck } from "./d1-helpers";
 import type { UserEncryptionKeys } from "../db/schema";
 import type { Conflict } from "../errors";
 import type { EncryptionKeyKind } from "../models";
-import type { UserEncryptionKeyModel } from "../vault-models";
+import type { EnvVaultRecipientKind, UserEncryptionKeyModel } from "../vault-models";
 
 // -- Port -------------------------------------------------------------------
+
+/** What decides whether a key may receive a vault key, whichever table it is in. */
+export interface VaultRecipientKey {
+  readonly id: string;
+  readonly kind: EnvVaultRecipientKind;
+  /** The person behind a device or account key; `null` for an org-owned key. */
+  readonly ownerUserId: string | null;
+  /** The org a recovery or machine key belongs to; `null` for a personal key. */
+  readonly organizationId: string | null;
+  readonly revoked: boolean;
+}
 
 export interface UserEncryptionKeyRepository {
   readonly insert: (params: {
@@ -28,6 +40,14 @@ export interface UserEncryptionKeyRepository {
   readonly findById: (params: {
     readonly id: string;
   }) => Effect.Effect<UserEncryptionKeyModel, NotFound>;
+
+  /**
+   * The stored facts about vault recipients, in one query. The ids may name device,
+   * recovery and machine keys or account keys; an unknown id has no entry.
+   */
+  readonly findVaultRecipients: (params: {
+    readonly ids: readonly string[];
+  }) => Effect.Effect<readonly VaultRecipientKey[]>;
 
   /** Keys visible to the actor in this org: org-owned (machine/recovery) plus the caller's own devices. */
   readonly listForActor: (params: {
@@ -123,6 +143,45 @@ export const UserEncryptionKeyRepoLive = Layer.succeed(UserEncryptionKeyRepo, {
         return yield* new NotFound({ message: "Encryption key not found" });
       }
       return toModel(row);
+    }),
+
+  findVaultRecipients: (params) =>
+    Effect.gen(function* () {
+      const db = yield* kyselyDb;
+      // One JSON parameter: a recipient set can outgrow D1's limit of 100.
+      const ids = sql<string>`(SELECT "value" FROM json_each(${JSON.stringify(params.ids)}))`;
+      const rows = yield* Effect.promise(async () =>
+        db
+          .selectFrom("user_encryption_keys")
+          .select((eb) => [
+            "id",
+            eb.ref("kind").$castTo<EnvVaultRecipientKind>().as("kind"),
+            "user_id",
+            "organization_id",
+            "revoked_at",
+          ])
+          .where("id", "in", ids)
+          .unionAll(
+            db
+              .selectFrom("account_keys")
+              .select((eb) => [
+                "id",
+                sql.lit<EnvVaultRecipientKind>("account").as("kind"),
+                eb.ref("user_id").$castTo<string | null>().as("user_id"),
+                sql<string | null>`NULL`.as("organization_id"),
+                "revoked_at",
+              ])
+              .where("id", "in", ids),
+          )
+          .execute(),
+      );
+      return rows.map((row) => ({
+        id: row.id,
+        kind: row.kind,
+        ownerUserId: row.user_id,
+        organizationId: row.organization_id,
+        revoked: row.revoked_at !== null,
+      }));
     }),
 
   listForActor: (params) =>

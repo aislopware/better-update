@@ -4,6 +4,11 @@ import { HttpApiBuilder } from "effect/http-api";
 import { ManagementApi } from "../api";
 import { assertEnvWrapSet } from "../application/assert-env-wrap-set";
 import { assertVaultRecipientOwnerInOrg } from "../application/assert-vault-recipient-in-org";
+import {
+  assertRecipientsEligible,
+  assertRotationRecipients,
+  resolveRecipient,
+} from "../application/assert-vault-recipients";
 import { logAudit } from "../audit/logger";
 import { CurrentActor } from "../auth/current-actor";
 import { assertPermission, assertVaultParticipant } from "../auth/permissions";
@@ -15,11 +20,14 @@ import { OrgEnvVaultRepo } from "../repositories/org-env-vault";
 import { OrgVaultRepo } from "../repositories/org-vault";
 import { UserEncryptionKeyRepo } from "../repositories/user-encryption-keys";
 import { isEnvVaultForked } from "../vault-models";
+import { reconcileVaultAccess } from "./reconcile-vault-access";
 
 import type { CurrentActor as Actor } from "../models";
-import type { EnvVaultRecipientKind } from "../vault-models";
 
-/** Coverage rule: a cutover / rotation must re-key EVERY env-var revision. */
+/**
+ * Coverage rule: a cutover / rotation must re-key EVERY env-var revision. A value
+ * written after this read makes the repo's batch abort.
+ */
 const assertCoversAllEnvDeks = (
   refIds: readonly string[],
   envDeks: readonly { readonly credentialId: string }[],
@@ -39,37 +47,9 @@ const assertCoversAllEnvDeks = (
     }
   });
 
-/** Resolve a polymorphic env recipient's owner + state for grant/fetch authz. */
-const resolveEnvRecipient = (params: {
-  readonly recipientKind: EnvVaultRecipientKind;
-  readonly recipientId: string;
-}) =>
-  Effect.gen(function* () {
-    if (params.recipientKind === "account") {
-      const accountRepo = yield* AccountKeyRepo;
-      const accountKey = yield* accountRepo.findById({ id: params.recipientId });
-      return {
-        ownerUserId: accountKey.userId,
-        organizationId: null,
-        revoked: accountKey.revokedAt !== null,
-        isOwnable: true,
-      };
-    }
-    const keyRepo = yield* UserEncryptionKeyRepo;
-    const key = yield* keyRepo.findById({ id: params.recipientId });
-    return {
-      ownerUserId: key.userId,
-      organizationId: key.organizationId,
-      revoked: key.revokedAt !== null,
-      isOwnable: key.kind === "device",
-    };
-  });
-
 /** Is this recipient the caller's own (their device or their account key)? */
-const isSelfRecipient = (
-  recipient: { readonly ownerUserId: string | null; readonly isOwnable: boolean },
-  ctx: Actor,
-): boolean => recipient.isOwnable && ctx.userId !== null && recipient.ownerUserId === ctx.userId;
+const isSelfRecipient = (recipient: { readonly ownerUserId: string | null }, ctx: Actor): boolean =>
+  ctx.userId !== null && recipient.ownerUserId === ctx.userId;
 
 export const EnvVaultGroupLive = HttpApiBuilder.group(ManagementApi, "envVault", (handlers) =>
   handlers
@@ -97,6 +77,10 @@ export const EnvVaultGroupLive = HttpApiBuilder.group(ManagementApi, "envVault",
           }
 
           yield* assertEnvWrapSet(payload.wraps);
+          yield* assertRecipientsEligible({
+            organizationId: ctx.organizationId,
+            recipients: payload.wraps,
+          });
           const refs = yield* envRepo.listEnvCredentialRefs({ organizationId: ctx.organizationId });
           yield* assertCoversAllEnvDeks(
             refs.map((ref) => ref.id),
@@ -156,17 +140,9 @@ export const EnvVaultGroupLive = HttpApiBuilder.group(ManagementApi, "envVault",
           const vaultRepo = yield* OrgVaultRepo;
           const envRepo = yield* OrgEnvVaultRepo;
 
-          const recipient = yield* resolveEnvRecipient(payload.wrap);
+          const recipient = yield* resolveRecipient(ctx.organizationId, payload.wrap);
           if (recipient.revoked) {
             return yield* new BadRequest({ message: "Cannot wrap the env vault to a revoked key" });
-          }
-          if (
-            recipient.organizationId !== null &&
-            recipient.organizationId !== ctx.organizationId
-          ) {
-            return yield* new BadRequest({
-              message: "Recipient key belongs to another organization",
-            });
           }
           // Self-link (own device / own account key) is self-service; wrapping to
           // anyone else's recipient is an admin grant.
@@ -209,6 +185,14 @@ export const EnvVaultGroupLive = HttpApiBuilder.group(ManagementApi, "envVault",
             },
           });
 
+          // As for a credentials-vault grant: the owner may have lost their role.
+          if (recipient.ownerUserId !== null) {
+            yield* reconcileVaultAccess({
+              organizationId: ctx.organizationId,
+              reason: `env-vault-grant:${recipient.id}`,
+            });
+          }
+
           return toApiOrgEnvVaultKeyWrap(wrap);
         }),
       ),
@@ -221,11 +205,11 @@ export const EnvVaultGroupLive = HttpApiBuilder.group(ManagementApi, "envVault",
           const vaultRepo = yield* OrgVaultRepo;
           const envRepo = yield* OrgEnvVaultRepo;
 
-          const recipient = yield* resolveEnvRecipient(params);
+          const recipient = yield* resolveRecipient(ctx.organizationId, params);
           const isOwn = isSelfRecipient(recipient, ctx);
           const isOrgKey = recipient.organizationId === ctx.organizationId;
           if (!isOwn && !isOrgKey) {
-            return yield* new NotFound({ message: "Env recipient not found" });
+            return yield* new NotFound({ message: "Encryption key not found" });
           }
 
           const vault = yield* vaultRepo.getVault({ organizationId: ctx.organizationId });
@@ -306,6 +290,14 @@ export const EnvVaultGroupLive = HttpApiBuilder.group(ManagementApi, "envVault",
           }
 
           yield* assertEnvWrapSet(payload.wraps);
+          yield* assertRotationRecipients({
+            organizationId: ctx.organizationId,
+            recipients: payload.wraps,
+            holders: yield* envRepo.listEnvWraps({
+              organizationId: ctx.organizationId,
+              envVaultVersion: payload.fromVersion,
+            }),
+          });
           const refs = yield* envRepo.listEnvCredentialRefs({ organizationId: ctx.organizationId });
           yield* assertCoversAllEnvDeks(
             refs.map((ref) => ref.id),

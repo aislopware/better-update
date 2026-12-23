@@ -5,12 +5,14 @@ import { HttpApiBuilder } from "effect/http-api";
 import { ManagementApi } from "../api";
 import { assertVaultVersionCurrent } from "../application/assert-vault-version";
 import { assertBindableProject, autoBindCredential } from "../application/auto-bind-credential";
-import { logAudit } from "../audit/logger";
+import { deleteCredential, storeCredentialRow } from "../application/credential-objects";
+import { logAudit, logSecretAccess } from "../audit/logger";
 import {
   assertAppleCredentialAccess,
   assertAppleCredentialCreate,
   filterByAppleTeamRead,
 } from "../auth/apple-team-access";
+import { boundProjectFields, loadBoundProjectFields } from "../auth/bound-projects";
 import { CurrentActor } from "../auth/current-actor";
 import { assertOrgOwnership } from "../auth/ownership";
 import { assertAccessAny, assertOrgAdmin } from "../auth/policy";
@@ -23,7 +25,6 @@ import {
   toApiWriteEffect,
 } from "../http/to-api-effect";
 import { toDbNull } from "../lib/nullable";
-import { withR2Compensation } from "../lib/r2-helpers";
 import { AppleTeamRepo } from "../repositories/apple-teams";
 import { AscApiKeyRepo } from "../repositories/asc-api-keys";
 import { ProjectCredentialBindingRepo } from "../repositories/project-credential-bindings";
@@ -34,6 +35,13 @@ const decodeBase64 = (value: string) =>
     catch: () => new BadRequest({ message: "ASC API key must be valid base64" }),
   });
 
+// The row whose bindings a key answers with: its team's (cascade, spec §1a), or
+// its own when it is team-less.
+const bindingRefOf = (key: { readonly id: string; readonly appleTeamId: string | null }) =>
+  key.appleTeamId === null
+    ? { resourceType: "ascApiKey" as const, resourceId: key.id }
+    : { resourceType: "appleTeam" as const, resourceId: key.appleTeamId };
+
 // Toggle the per-row protected flag (GITLAB-RBAC-SPEC §3b) — org admin only,
 // idempotent, audit-logged. The row flag is the whole gate for this key; the
 // team flag only guards team-level interactions. Team-less keys are created
@@ -43,7 +51,7 @@ const setProtectionEffect = (id: string, isProtected: boolean) =>
     Effect.gen(function* () {
       const repo = yield* AscApiKeyRepo;
       const existing = yield* repo.findById({ id });
-      yield* assertOrgOwnership(existing.organizationId);
+      yield* assertOrgOwnership(existing.organizationId, "ASC API key");
       yield* assertOrgAdmin;
       const ctx = yield* CurrentActor;
       yield* repo.setProtection({
@@ -58,23 +66,8 @@ const setProtectionEffect = (id: string, isProtected: boolean) =>
         resourceId: id,
         metadata: { keyId: existing.keyId, name: existing.name },
       });
-      // Response bindings mirror `list`: a team-scoped key surfaces its
-      // team's bound projects AND org-wide flag (cascade); a team-less key
-      // its own.
-      const bindings = yield* ProjectCredentialBindingRepo;
-      const bindingRef =
-        existing.appleTeamId === null
-          ? { resourceType: "ascApiKey" as const, resourceId: existing.id }
-          : { resourceType: "appleTeam" as const, resourceId: existing.appleTeamId };
-      const bound = yield* bindings.boundProjectIds({
-        organizationId: ctx.organizationId,
-        ...bindingRef,
-      });
-      const orgWide = yield* bindings.findAllProjectsBinding({
-        organizationId: ctx.organizationId,
-        ...bindingRef,
-      });
-      return toApiAscApiKey({ ...existing, isProtected }, bound, orgWide !== null);
+      const bound = yield* loadBoundProjectFields(bindingRefOf(existing));
+      return toApiAscApiKey({ ...existing, isProtected }, bound);
     }),
   );
 
@@ -86,48 +79,34 @@ export const AscApiKeysGroupLive = HttpApiBuilder.group(ManagementApi, "ascApiKe
           yield* assertAccessAny("appleCredential", "read");
           const ctx = yield* CurrentActor;
           const repo = yield* AscApiKeyRepo;
-          const items = yield* repo.listByOrg({ organizationId: ctx.organizationId });
-          const visible = yield* filterByAppleTeamRead(
-            items,
-            (item) => item.appleTeamId,
-            (item) => item.isProtected,
-            { teamlessBindingIdOf: (item) => item.id },
-          );
-          // Response bindings: a team-scoped key surfaces its TEAM's bound
-          // projects and org-wide flag (cascade); a team-less key its own.
           const bindingsRepo = yield* ProjectCredentialBindingRepo;
-          const teamBindings = yield* bindingsRepo.boundProjectIdsByResource({
-            organizationId: ctx.organizationId,
-            resourceType: "appleTeam",
-          });
-          const keyBindings = yield* bindingsRepo.boundProjectIdsByResource({
-            organizationId: ctx.organizationId,
-            resourceType: "ascApiKey",
-          });
-          const orgWideTeams = new Set(
-            yield* bindingsRepo.allProjectsResourceIds({
-              organizationId: ctx.organizationId,
-              resourceType: "appleTeam",
-            }),
-          );
-          const orgWideKeys = new Set(
-            yield* bindingsRepo.allProjectsResourceIds({
-              organizationId: ctx.organizationId,
-              resourceType: "ascApiKey",
-            }),
-          );
-          return {
-            items: visible.map((item) =>
-              toApiAscApiKey(
-                item,
-                item.appleTeamId === null
-                  ? (keyBindings[item.id] ?? [])
-                  : (teamBindings[item.appleTeamId] ?? []),
-                item.appleTeamId === null
-                  ? orgWideKeys.has(item.id)
-                  : orgWideTeams.has(item.appleTeamId),
+          const { organizationId } = ctx;
+          const [visible, appleTeam, ascApiKey] = yield* Effect.all(
+            [
+              repo.listByOrg({ organizationId }).pipe(
+                Effect.flatMap((items) =>
+                  filterByAppleTeamRead(
+                    items,
+                    (item) => item.appleTeamId,
+                    (item) => item.isProtected,
+                    { teamlessBindingIdOf: (item) => item.id },
+                  ),
+                ),
               ),
-            ),
+              bindingsRepo.bindingsByResource({ organizationId, resourceType: "appleTeam" }),
+              bindingsRepo.bindingsByResource({ organizationId, resourceType: "ascApiKey" }),
+            ],
+            { concurrency: "unbounded" },
+          );
+          const bindings = { appleTeam, ascApiKey };
+          return {
+            items: visible.map((item) => {
+              const { resourceType, resourceId } = bindingRefOf(item);
+              return toApiAscApiKey(
+                item,
+                boundProjectFields(ctx, bindings[resourceType].get(resourceId)),
+              );
+            }),
           };
         }),
       ),
@@ -156,7 +135,7 @@ export const AscApiKeysGroupLive = HttpApiBuilder.group(ManagementApi, "ascApiKe
             ? yield* teams.upsertByAppleTeamId({
                 organizationId: ctx.organizationId,
                 appleTeamId: payload.appleTeamIdentifier,
-                appleTeamType: payload.appleTeamType ?? "COMPANY_ORGANIZATION",
+                appleTeamType: payload.appleTeamType,
                 name: toDbNull(payload.appleTeamName),
               })
             : null;
@@ -170,9 +149,9 @@ export const AscApiKeysGroupLive = HttpApiBuilder.group(ManagementApi, "ascApiKe
           // snapshot their team's flag. An org admin can toggle afterwards.
           const isProtected = team === null ? true : team.isProtected;
           const now = new Date().toISOString();
-          yield* withR2Compensation(
-            artifacts.delete(r2Key),
-            repo.insert({
+          yield* storeCredentialRow({
+            r2Key,
+            write: repo.insert({
               id: payload.id,
               organizationId: ctx.organizationId,
               appleTeamId: teamId,
@@ -187,13 +166,11 @@ export const AscApiKeysGroupLive = HttpApiBuilder.group(ManagementApi, "ascApiKe
               createdAt: now,
               updatedAt: now,
             }),
-          );
+            findStored: repo.findById({ id: payload.id }),
+          });
 
-          yield* autoBindCredential(
-            teamId === null
-              ? { resourceType: "ascApiKey", resourceId: payload.id, projectId: payload.projectId }
-              : { resourceType: "appleTeam", resourceId: teamId, projectId: payload.projectId },
-          );
+          const bindingRef = bindingRefOf({ id: payload.id, appleTeamId: teamId });
+          yield* autoBindCredential({ ...bindingRef, projectId: payload.projectId });
 
           yield* logAudit({
             action: "apple.asc-api-key.upload",
@@ -218,7 +195,7 @@ export const AscApiKeysGroupLive = HttpApiBuilder.group(ManagementApi, "ascApiKe
               createdAt: now,
               updatedAt: now,
             },
-            payload.projectId === undefined ? [] : [payload.projectId],
+            yield* loadBoundProjectFields(bindingRef),
           );
         }),
       ),
@@ -226,20 +203,19 @@ export const AscApiKeysGroupLive = HttpApiBuilder.group(ManagementApi, "ascApiKe
     .handle("delete", ({ params }) =>
       toApiCrudEffect(
         Effect.gen(function* () {
-          const artifacts = yield* CredentialArtifacts;
           const repo = yield* AscApiKeyRepo;
           const existing = yield* repo.findById({ id: params.id });
-          yield* assertOrgOwnership(existing.organizationId);
+          yield* assertOrgOwnership(existing.organizationId, "ASC API key");
           yield* assertAppleCredentialAccess({
             action: "delete",
             appleTeamRowId: existing.appleTeamId,
             credentialIsProtected: existing.isProtected,
             ascApiKeyId: existing.id,
           });
-          const { r2Key } = yield* repo.delete({ id: params.id });
-          if (r2Key !== null) {
-            yield* artifacts.delete(r2Key);
-          }
+          yield* deleteCredential({
+            r2Key: existing.r2Key,
+            deleteRow: repo.delete({ id: params.id }),
+          });
           // Team-less keys bind individually — their rows die with the key.
           const bindings = yield* ProjectCredentialBindingRepo;
           yield* bindings.removeAllForResource({
@@ -265,7 +241,7 @@ export const AscApiKeysGroupLive = HttpApiBuilder.group(ManagementApi, "ascApiKe
           const artifacts = yield* CredentialArtifacts;
 
           const key = yield* repo.findById({ id: params.id });
-          yield* assertOrgOwnership(key.organizationId);
+          yield* assertOrgOwnership(key.organizationId, "ASC API key");
 
           const teamIdentifier =
             key.appleTeamId === null
@@ -283,7 +259,7 @@ export const AscApiKeysGroupLive = HttpApiBuilder.group(ManagementApi, "ascApiKe
 
           const blob = yield* artifacts.get(key.r2Key, "ASC API key");
 
-          yield* logAudit({
+          yield* logSecretAccess({
             action: "apple.asc-api-key.download-credentials",
             resourceType: "appleCredential",
             resourceId: key.id,

@@ -1,14 +1,14 @@
 import { compact } from "@better-update/type-guards";
 import { Context, Effect, Layer } from "effect";
 
-import type { Selectable } from "kysely";
+import type { Kysely, Selectable } from "kysely";
 
 import { d1Session } from "../cloudflare/context";
 import { kyselyDb } from "../cloudflare/db";
 import { NotFound } from "../errors";
-import { d1RunWithUniqueCheck } from "./d1-helpers";
+import { bindForBatch, d1RunWithUniqueCheck } from "./d1-helpers";
 
-import type { AndroidBuildCredentials } from "../db/schema";
+import type { AndroidBuildCredentials, DB } from "../db/schema";
 import type { Conflict } from "../errors";
 import type { AndroidBuildCredentialsModel } from "../models";
 
@@ -50,20 +50,17 @@ export interface AndroidBuildCredentialsRepository {
     readonly name: string;
   }) => Effect.Effect<AndroidBuildCredentialsModel | null>;
 
+  /** Promoting a group (`isDefault: true`) demotes the app's other groups in the same batch. */
   readonly update: (params: {
     readonly id: string;
+    readonly androidApplicationIdentifierId: string;
     readonly name?: string | undefined;
     readonly androidUploadKeystoreId?: string | null | undefined;
     readonly googleServiceAccountKeyForSubmissionsId?: string | null | undefined;
     readonly googleServiceAccountKeyForFcmV1Id?: string | null | undefined;
     readonly isDefault?: boolean | undefined;
     readonly updatedAt: string;
-  }) => Effect.Effect<void>;
-
-  readonly clearDefault: (params: {
-    readonly androidApplicationIdentifierId: string;
-    readonly exceptId: string;
-  }) => Effect.Effect<void>;
+  }) => Effect.Effect<void, Conflict>;
 
   readonly delete: (params: { readonly id: string }) => Effect.Effect<void>;
 }
@@ -101,6 +98,19 @@ const toModel = (row: Selectable<AndroidBuildCredentials>): AndroidBuildCredenti
   updatedAt: row.updated_at,
 });
 
+const NAME_TAKEN =
+  "A build credentials group with this name already exists for this app identifier";
+
+const clearOtherDefaults = (
+  db: Kysely<DB>,
+  params: { readonly id: string; readonly androidApplicationIdentifierId: string },
+) =>
+  db
+    .updateTable("android_build_credentials")
+    .set({ is_default: 0 })
+    .where("android_application_identifier_id", "=", params.androidApplicationIdentifierId)
+    .where("id", "<>", params.id);
+
 export const AndroidBuildCredentialsRepoLive = Layer.succeed(AndroidBuildCredentialsRepo, {
   insert: (params) =>
     Effect.gen(function* () {
@@ -128,21 +138,13 @@ export const AndroidBuildCredentialsRepoLive = Layer.succeed(AndroidBuildCredent
       // run as one atomic D1 batch (D1 has no interactive transactions) so a
       // name collision rolls the clear back too. d1Batch can't carry the typed
       // Conflict, so the batch is routed through the unique-check helper here.
-      yield* d1RunWithUniqueCheck(async () => {
-        if (params.clearOtherDefaults === true) {
-          const clearQuery = db
-            .updateTable("android_build_credentials")
-            .set({ is_default: 0 })
-            .where("android_application_identifier_id", "=", params.androidApplicationIdentifierId)
-            .where("id", "<>", params.id);
-          const statements = [clearQuery, insertQuery].map((query) => {
-            const { sql, parameters } = query.compile();
-            return session.prepare(sql).bind(...parameters);
-          });
-          return session.batch(statements);
-        }
-        return insertQuery.execute();
-      }, "A build credentials group with this name already exists for this app identifier");
+      yield* d1RunWithUniqueCheck(
+        async () =>
+          params.clearOtherDefaults === true
+            ? session.batch(bindForBatch(session, [clearOtherDefaults(db, params), insertQuery]))
+            : insertQuery.execute(),
+        NAME_TAKEN,
+      );
     }),
 
   listByAppIdentifier: (params) =>
@@ -225,6 +227,7 @@ export const AndroidBuildCredentialsRepoLive = Layer.succeed(AndroidBuildCredent
   update: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
+      const session = yield* d1Session;
       const patch = compact({
         updated_at: params.updatedAt,
         name: params.name,
@@ -234,25 +237,20 @@ export const AndroidBuildCredentialsRepoLive = Layer.succeed(AndroidBuildCredent
         google_service_account_key_for_fcm_v1_id: params.googleServiceAccountKeyForFcmV1Id,
         is_default: params.isDefault === undefined ? undefined : Number(params.isDefault),
       });
-      yield* Effect.promise(async () =>
-        db
-          .updateTable("android_build_credentials")
-          .set(patch)
-          .where("id", "=", params.id)
-          .execute(),
-      );
-    }),
+      const updateQuery = db
+        .updateTable("android_build_credentials")
+        .set(patch)
+        .where("id", "=", params.id);
 
-  clearDefault: (params) =>
-    Effect.gen(function* () {
-      const db = yield* kyselyDb;
-      yield* Effect.promise(async () =>
-        db
-          .updateTable("android_build_credentials")
-          .set({ is_default: 0 })
-          .where("android_application_identifier_id", "=", params.androidApplicationIdentifierId)
-          .where("id", "<>", params.exceptId)
-          .execute(),
+      // One batch, as in `insert`: a rename onto a taken name must not leave the
+      // app without a default group. The clear comes first because the index
+      // allowing a single default is checked per statement.
+      yield* d1RunWithUniqueCheck(
+        async () =>
+          params.isDefault === true
+            ? session.batch(bindForBatch(session, [clearOtherDefaults(db, params), updateQuery]))
+            : updateQuery.execute(),
+        NAME_TAKEN,
       );
     }),
 

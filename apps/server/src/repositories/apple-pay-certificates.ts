@@ -5,7 +5,7 @@ import type { Selectable } from "kysely";
 
 import { kyselyDb } from "../cloudflare/db";
 import { NotFound } from "../errors";
-import { d1RunWithUniqueCheck } from "./d1-helpers";
+import { insertSealedCredential } from "./org-vault-guard";
 
 import type { ApplePayCertificates } from "../db/schema";
 import type { Conflict } from "../errors";
@@ -95,28 +95,26 @@ export const ApplePayCertificateRepoLive = Layer.succeed(ApplePayCertificateRepo
   insert: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
-      yield* d1RunWithUniqueCheck(
-        async () =>
-          db
-            .insertInto("apple_pay_certificates")
-            .values({
-              id: params.id,
-              organization_id: params.organizationId,
-              apple_team_id: params.appleTeamId,
-              merchant_identifier: params.merchantIdentifier,
-              serial_number: params.serialNumber,
-              valid_from: params.validFrom,
-              valid_until: params.validUntil,
-              r2_key: params.r2Key,
-              wrapped_dek: params.wrappedDek,
-              vault_version: params.vaultVersion,
-              is_protected: params.isProtected ? 1 : 0,
-              created_at: params.createdAt,
-              updated_at: params.updatedAt,
-            })
-            .execute(),
-        `Apple Pay certificate ${params.serialNumber} already uploaded`,
-      );
+      yield* insertSealedCredential({
+        organizationId: params.organizationId,
+        vaultVersion: params.vaultVersion,
+        insert: db.insertInto("apple_pay_certificates").values({
+          id: params.id,
+          organization_id: params.organizationId,
+          apple_team_id: params.appleTeamId,
+          merchant_identifier: params.merchantIdentifier,
+          serial_number: params.serialNumber,
+          valid_from: params.validFrom,
+          valid_until: params.validUntil,
+          r2_key: params.r2Key,
+          wrapped_dek: params.wrappedDek,
+          vault_version: params.vaultVersion,
+          is_protected: params.isProtected ? 1 : 0,
+          created_at: params.createdAt,
+          updated_at: params.updatedAt,
+        }),
+        duplicateMessage: `Apple Pay certificate ${params.serialNumber} already uploaded`,
+      });
     }),
 
   listByOrg: (params) =>

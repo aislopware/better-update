@@ -6,6 +6,11 @@ import type { AddVaultWrapBody } from "@better-update/api";
 import { ManagementApi } from "../api";
 import { assertEnvWrapSet } from "../application/assert-env-wrap-set";
 import { assertVaultRecipientOwnerInOrg } from "../application/assert-vault-recipient-in-org";
+import {
+  assertRecipientsEligible,
+  assertRotationRecipients,
+  isForeignOrgKey,
+} from "../application/assert-vault-recipients";
 import { logAudit } from "../audit/logger";
 import { CurrentActor } from "../auth/current-actor";
 import { assertPermission, assertVaultParticipant } from "../auth/permissions";
@@ -15,41 +20,15 @@ import { toApiOrgVault, toApiOrgVaultKeyWrap } from "../http/to-api-vault";
 import { OrgVaultRepo } from "../repositories/org-vault";
 import { UserEncryptionKeyRepo } from "../repositories/user-encryption-keys";
 import { isEnvVaultForked } from "../vault-models";
+import { reconcileVaultAccess } from "./reconcile-vault-access";
 
-import type { CurrentActor as Actor } from "../models";
-import type { CredentialRef, UserEncryptionKeyModel } from "../vault-models";
-
-const FOREIGN_ORG_KEY_MESSAGE = "Recipient key belongs to another organization";
-
-/** A recovery/machine key is org-owned; one registered under another org is invalid here. */
-const isForeignOrgKey = (key: UserEncryptionKeyModel, ctx: Actor): boolean =>
-  key.kind !== "device" && key.organizationId !== ctx.organizationId;
-
-/** Recipient-set rules for a rotation: distinct, all in-org, recovery retained. */
-const assertRotationRecipients = (
-  keys: readonly UserEncryptionKeyModel[],
-  recipientIds: readonly string[],
-  ctx: Actor,
-): Effect.Effect<void, BadRequest> =>
-  Effect.gen(function* () {
-    // Each guard `return yield*`s a yieldable tagged error — a definitive
-    // generator exit; otherwise the generator falls through to a void success.
-    if (new Set(recipientIds).size !== recipientIds.length) {
-      return yield* new BadRequest({ message: "Duplicate recipient in rotation wraps" });
-    }
-    if (keys.some((key) => isForeignOrgKey(key, ctx))) {
-      return yield* new BadRequest({ message: FOREIGN_ORG_KEY_MESSAGE });
-    }
-    if (!keys.some((key) => key.kind === "recovery")) {
-      return yield* new BadRequest({ message: "Rotation must keep an offline recovery recipient" });
-    }
-  });
+import type { CredentialRef } from "../vault-models";
 
 /**
  * Coverage rule: a rotation must re-wrap EVERY credential at the current version.
  * A partial rotation would leave some credential decryptable by the old key, so
- * it is refused outright (concurrent uploads are kept out by the upload path's
- * own version check).
+ * it is refused outright. An upload that lands after this read is caught by
+ * `repo.rotate`, whose batch aborts when it leaves a credential behind.
  */
 const assertCoversAllCredentials = (
   refs: readonly CredentialRef[],
@@ -85,8 +64,8 @@ const handleAddWrap = ({ payload }: { readonly payload: typeof AddVaultWrapBody.
       const keyRepo = yield* UserEncryptionKeyRepo;
 
       const key = yield* keyRepo.findById({ id: payload.wrap.userEncryptionKeyId });
-      if (isForeignOrgKey(key, ctx)) {
-        return yield* new BadRequest({ message: FOREIGN_ORG_KEY_MESSAGE });
+      if (isForeignOrgKey(key, ctx.organizationId)) {
+        return yield* new NotFound({ message: "Encryption key not found" });
       }
 
       // Revocation is one-way: a revoked key may never re-enter the recipient set
@@ -131,6 +110,15 @@ const handleAddWrap = ({ payload }: { readonly payload: typeof AddVaultWrapBody.
         metadata: { kind: key.kind, selfLink: isSelfLink, vaultVersion: payload.vaultVersion },
       });
 
+      // The insert checks the membership but not the roles: the owner of the key can
+      // have lost theirs since the checks above, with a reconcile that ran too early.
+      if (key.kind === "device") {
+        yield* reconcileVaultAccess({
+          organizationId: ctx.organizationId,
+          reason: `vault-grant:${key.id}`,
+        });
+      }
+
       return toApiOrgVaultKeyWrap(wrap);
     }),
   );
@@ -157,47 +145,32 @@ export const OrgVaultGroupLive = HttpApiBuilder.group(ManagementApi, "orgVault",
           yield* assertPermission("vaultAccess", "create");
           const ctx = yield* CurrentActor;
           const repo = yield* OrgVaultRepo;
-          const keyRepo = yield* UserEncryptionKeyRepo;
 
           const ids = payload.wraps.map((wrap) => wrap.userEncryptionKeyId);
           if (new Set(ids).size !== ids.length) {
             return yield* new BadRequest({ message: "Duplicate recipient in bootstrap wraps" });
           }
 
-          const keys = yield* Effect.forEach(
-            payload.wraps,
-            (wrap) => keyRepo.findById({ id: wrap.userEncryptionKeyId }),
-            { concurrency: "unbounded" },
-          );
-          if (keys.some((key) => isForeignOrgKey(key, ctx))) {
-            return yield* new BadRequest({ message: FOREIGN_ORG_KEY_MESSAGE });
+          // Born forked: env vault is set up at bootstrap. At genesis its recipients
+          // are the same device + recovery keys as the credentials vault, so both sets
+          // follow the same rules, and neither can hold an account key yet.
+          yield* assertEnvWrapSet(payload.envWraps);
+          const keys = yield* assertRecipientsEligible({
+            organizationId: ctx.organizationId,
+            recipients: [...ids.map((recipientId) => ({ recipientId })), ...payload.envWraps],
+          });
+          if (keys.some((key) => key.kind === "account")) {
+            return yield* new BadRequest({
+              message: "Bootstrap wraps cannot target an account key (none exist at genesis)",
+            });
           }
 
           // Break-glass invariant: a vault with no offline recovery recipient can
           // be permanently lost if every device is lost, so require one up front.
-          if (!keys.some((key) => key.kind === "recovery")) {
+          if (!keys.some((key) => key.kind === "recovery" && ids.includes(key.id))) {
             return yield* new BadRequest({
               message: "Bootstrap must include an offline recovery recipient",
             });
-          }
-
-          // Born forked: env vault is set up at bootstrap. At genesis its recipients
-          // are the same device + recovery keys as the credentials vault (no account
-          // keys yet), so reject `account` recipients and validate every env recipient
-          // against the in-org key set.
-          yield* assertEnvWrapSet(payload.envWraps);
-          if (payload.envWraps.some((wrap) => wrap.recipientKind === "account")) {
-            return yield* new BadRequest({
-              message: "Bootstrap env wraps cannot target an account key (none exist at genesis)",
-            });
-          }
-          const envKeys = yield* Effect.forEach(
-            payload.envWraps,
-            (wrap) => keyRepo.findById({ id: wrap.recipientId }),
-            { concurrency: "unbounded" },
-          );
-          if (envKeys.some((key) => isForeignOrgKey(key, ctx))) {
-            return yield* new BadRequest({ message: FOREIGN_ORG_KEY_MESSAGE });
           }
 
           const now = new Date().toISOString();
@@ -316,17 +289,14 @@ export const OrgVaultGroupLive = HttpApiBuilder.group(ManagementApi, "orgVault",
           yield* assertPermission("vaultAccess", "delete");
           const ctx = yield* CurrentActor;
           const repo = yield* OrgVaultRepo;
-          const keyRepo = yield* UserEncryptionKeyRepo;
 
           const recipientIds = payload.recipientWraps.map((wrap) => wrap.userEncryptionKeyId);
-          const keys = yield* Effect.forEach(
-            payload.recipientWraps,
-            (wrap) => keyRepo.findById({ id: wrap.userEncryptionKeyId }),
-            { concurrency: "unbounded" },
-          );
-          yield* assertRotationRecipients(keys, recipientIds, ctx);
+          if (new Set(recipientIds).size !== recipientIds.length) {
+            return yield* new BadRequest({ message: "Duplicate recipient in rotation wraps" });
+          }
 
-          // Cheap precheck; `repo.rotate` re-checks the same version atomically via CAS.
+          // Cheap prechecks, for readable errors: `repo.rotate` repeats the version,
+          // recipient and coverage rules atomically.
           const vault = yield* repo.getVault({ organizationId: ctx.organizationId });
           if (vault === null) {
             return yield* new NotFound({ message: "Vault not initialized" });
@@ -337,18 +307,23 @@ export const OrgVaultGroupLive = HttpApiBuilder.group(ManagementApi, "orgVault",
             });
           }
 
+          const previousWraps = yield* repo.listWraps({
+            organizationId: ctx.organizationId,
+            vaultVersion: payload.fromVersion,
+          });
+          yield* assertRotationRecipients({
+            organizationId: ctx.organizationId,
+            recipients: recipientIds.map((recipientId) => ({ recipientId })),
+            holders: previousWraps.map((wrap) => ({ recipientId: wrap.userEncryptionKeyId })),
+          });
+
           const refs = yield* repo.listCredentialRefs({
             organizationId: ctx.organizationId,
             includeEnv: !isEnvVaultForked(vault),
           });
           yield* assertCoversAllCredentials(refs, payload.credentialDeks);
 
-          // Capture the revoked recipients for the audit trail before the old
-          // wraps are dropped.
-          const previousWraps = yield* repo.listWraps({
-            organizationId: ctx.organizationId,
-            vaultVersion: payload.fromVersion,
-          });
+          // The revoked recipients, for the audit trail.
           const surviving = new Set(recipientIds);
           const removedRecipients = previousWraps
             .map((wrap) => wrap.userEncryptionKeyId)

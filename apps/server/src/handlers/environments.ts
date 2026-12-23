@@ -176,36 +176,34 @@ export const EnvironmentsGroupLive = HttpApiBuilder.group(
               organizationId: ctx.organizationId,
               name: params.name,
             });
+            const usage = yield* repo.countEnvVarsUsing({
+              organizationId: ctx.organizationId,
+              name: params.name,
+            });
+            if (usage > 0) {
+              return yield* new Conflict({
+                message: `Cannot rename environment "${params.name}" while ${usage} variable(s) use it. Values are encrypted for this name. Create the new environment, set the variables there, update --environment in CI, then delete this one.`,
+              });
+            }
             yield* repo.rename({
               organizationId: ctx.organizationId,
               oldName: params.name,
               newName: payload.name,
             });
-            // Protection follows the name: a protected environment stays
-            // protected across a rename.
             const protectedRepo = yield* ProtectedEnvironmentRepo;
             const protectedSet = yield* protectedRepo.listByOrg({
               organizationId: ctx.organizationId,
             });
-            const wasProtected = protectedSet.has(params.name);
-            if (wasProtected) {
-              yield* protectedRepo.unprotect({
-                organizationId: ctx.organizationId,
-                environment: params.name,
-              });
-              yield* protectedRepo.protect({
-                organizationId: ctx.organizationId,
-                environment: payload.name,
-                createdAt: new Date().toISOString(),
-              });
-            }
             yield* logAudit({
               action: "environment.rename",
               resourceType: "environment",
               resourceId: existing.id,
               metadata: { from: params.name, to: payload.name },
             });
-            return toApiEnvironment({ ...existing, name: payload.name }, wasProtected);
+            return toApiEnvironment(
+              { ...existing, name: payload.name },
+              protectedSet.has(payload.name),
+            );
           }),
         ),
       )
@@ -234,13 +232,6 @@ export const EnvironmentsGroupLive = HttpApiBuilder.group(
               });
             }
             yield* repo.deleteByName({ organizationId: ctx.organizationId, name: params.name });
-            // Deleting an environment drops its protection row too — a future
-            // environment reusing the name must opt back in explicitly.
-            const protectedRepo = yield* ProtectedEnvironmentRepo;
-            yield* protectedRepo.unprotect({
-              organizationId: ctx.organizationId,
-              environment: params.name,
-            });
             yield* logAudit({
               action: "environment.delete",
               resourceType: "environment",

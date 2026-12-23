@@ -5,7 +5,7 @@ import type { Selectable } from "kysely";
 
 import { kyselyDb } from "../cloudflare/db";
 import { NotFound } from "../errors";
-import { d1RunWithUniqueCheck } from "./d1-helpers";
+import { insertSealedCredential } from "./org-vault-guard";
 
 import type { GoogleServiceAccountKeys } from "../db/schema";
 import type { Conflict } from "../errors";
@@ -73,26 +73,24 @@ export const GoogleServiceAccountKeyRepoLive = Layer.succeed(GoogleServiceAccoun
   insert: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
-      yield* d1RunWithUniqueCheck(
-        async () =>
-          db
-            .insertInto("google_service_account_keys")
-            .values({
-              id: params.id,
-              organization_id: params.organizationId,
-              client_email: params.clientEmail,
-              private_key_id: params.privateKeyId,
-              google_project_id: params.googleProjectId,
-              client_id: params.clientId,
-              r2_key: params.r2Key,
-              wrapped_dek: params.wrappedDek,
-              vault_version: params.vaultVersion,
-              created_at: params.createdAt,
-              updated_at: params.updatedAt,
-            })
-            .execute(),
-        `Google service account key ${params.privateKeyId} already uploaded`,
-      );
+      yield* insertSealedCredential({
+        organizationId: params.organizationId,
+        vaultVersion: params.vaultVersion,
+        insert: db.insertInto("google_service_account_keys").values({
+          id: params.id,
+          organization_id: params.organizationId,
+          client_email: params.clientEmail,
+          private_key_id: params.privateKeyId,
+          google_project_id: params.googleProjectId,
+          client_id: params.clientId,
+          r2_key: params.r2Key,
+          wrapped_dek: params.wrappedDek,
+          vault_version: params.vaultVersion,
+          created_at: params.createdAt,
+          updated_at: params.updatedAt,
+        }),
+        duplicateMessage: `Google service account key ${params.privateKeyId} already uploaded`,
+      });
     }),
 
   listByOrg: (params) =>

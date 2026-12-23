@@ -84,7 +84,7 @@ export const AndroidApplicationIdentifiersGroupLive = HttpApiBuilder.group(
           Effect.gen(function* () {
             const repo = yield* AndroidApplicationIdentifierRepo;
             const existing = yield* repo.findById({ id: params.id });
-            yield* assertOrgOwnership(existing.organizationId);
+            yield* assertOrgOwnership(existing.organizationId, "Android application identifier");
             yield* assertAccess("androidCredential", "delete", {
               kind: "project",
               projectId: existing.projectId,

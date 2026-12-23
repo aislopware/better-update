@@ -41,6 +41,20 @@ const check = <Entity extends { readonly organizationId: string }, Deps>(
   });
 
 /**
+ * The certificate a provisioning profile names. Any type passes: a Developer ID
+ * profile references a macOS certificate.
+ */
+export const assertDistributionCertificateRef = (id: Ref) =>
+  check(
+    id,
+    (certId) =>
+      AppleDistributionCertificateRepo.pipe(
+        Effect.flatMap((repo) => repo.findById({ id: certId })),
+      ),
+    "Distribution certificate",
+  );
+
+/**
  * A macOS certificate lives in the same table as the iOS ones (mig 0101), so an
  * id that exists and belongs to the org can still be the wrong kind of
  * certificate for an iOS config. Nothing downstream would sign with it — the

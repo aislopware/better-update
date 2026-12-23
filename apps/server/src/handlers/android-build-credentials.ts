@@ -24,7 +24,7 @@ export const AndroidBuildCredentialsGroupLive = HttpApiBuilder.group(
           Effect.gen(function* () {
             const appIds = yield* AndroidApplicationIdentifierRepo;
             const parent = yield* appIds.findById({ id: params.applicationIdentifierId });
-            yield* assertOrgOwnership(parent.organizationId);
+            yield* assertOrgOwnership(parent.organizationId, "Android application identifier");
             yield* assertAccess("androidCredential", "read", {
               kind: "project",
               projectId: parent.projectId,
@@ -43,7 +43,7 @@ export const AndroidBuildCredentialsGroupLive = HttpApiBuilder.group(
             const ctx = yield* CurrentActor;
             const appIds = yield* AndroidApplicationIdentifierRepo;
             const parent = yield* appIds.findById({ id: params.applicationIdentifierId });
-            yield* assertOrgOwnership(parent.organizationId);
+            yield* assertOrgOwnership(parent.organizationId, "Android application identifier");
             yield* assertAccess("androidCredential", "create", {
               kind: "project",
               projectId: parent.projectId,
@@ -89,7 +89,7 @@ export const AndroidBuildCredentialsGroupLive = HttpApiBuilder.group(
           Effect.gen(function* () {
             const repo = yield* AndroidBuildCredentialsRepo;
             const existing = yield* repo.findById({ id: params.id });
-            yield* assertOrgOwnership(existing.organizationId);
+            yield* assertOrgOwnership(existing.organizationId, "Android build credentials");
             const appIds = yield* AndroidApplicationIdentifierRepo;
             const parent = yield* appIds.findById({ id: existing.androidApplicationIdentifierId });
             yield* assertAccess("androidCredential", "update", {
@@ -99,14 +99,9 @@ export const AndroidBuildCredentialsGroupLive = HttpApiBuilder.group(
             yield* assertAndroidCredentialRefs(payload);
 
             const now = new Date().toISOString();
-            if (payload.isDefault === true) {
-              yield* repo.clearDefault({
-                androidApplicationIdentifierId: existing.androidApplicationIdentifierId,
-                exceptId: params.id,
-              });
-            }
             yield* repo.update({
               id: params.id,
+              androidApplicationIdentifierId: existing.androidApplicationIdentifierId,
               androidUploadKeystoreId: payload.androidUploadKeystoreId,
               googleServiceAccountKeyForSubmissionsId:
                 payload.googleServiceAccountKeyForSubmissionsId,
@@ -130,7 +125,7 @@ export const AndroidBuildCredentialsGroupLive = HttpApiBuilder.group(
           Effect.gen(function* () {
             const repo = yield* AndroidBuildCredentialsRepo;
             const existing = yield* repo.findById({ id: params.id });
-            yield* assertOrgOwnership(existing.organizationId);
+            yield* assertOrgOwnership(existing.organizationId, "Android build credentials");
             const appIds = yield* AndroidApplicationIdentifierRepo;
             const parent = yield* appIds.findById({ id: existing.androidApplicationIdentifierId });
             yield* assertAccess("androidCredential", "delete", {

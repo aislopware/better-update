@@ -10,7 +10,6 @@ import { BadRequest, NotFound } from "../errors";
 import { toApiCrudEffect, toApiWriteEffect } from "../http/to-api-effect";
 import { toApiAccountKey, toApiAccountKeyEscrow } from "../http/to-api-vault";
 import { AccountKeyRepo } from "../repositories/account-keys";
-import { MemberRepo } from "../repositories/member-repo";
 
 export const AccountKeysGroupLive = HttpApiBuilder.group(ManagementApi, "accountKeys", (handlers) =>
   handlers
@@ -78,11 +77,11 @@ export const AccountKeysGroupLive = HttpApiBuilder.group(ManagementApi, "account
           // (participant-gated); the cutover/rotate need it to wrap the env key.
           yield* assertVaultParticipant;
           const ctx = yield* CurrentActor;
-          const memberRepo = yield* MemberRepo;
           const accountRepo = yield* AccountKeyRepo;
           // Account keys are per-user; the org's set is its members' live keys.
-          const userIds = yield* memberRepo.listUserIds({ organizationId: ctx.organizationId });
-          const keys = yield* accountRepo.listActiveByUsers({ userIds });
+          const keys = yield* accountRepo.listActiveByOrganization({
+            organizationId: ctx.organizationId,
+          });
           return { items: keys.map(toApiAccountKey) };
         }),
       ),

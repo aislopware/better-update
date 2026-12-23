@@ -5,7 +5,7 @@ import type { Selectable } from "kysely";
 
 import { kyselyDb } from "../cloudflare/db";
 import { NotFound } from "../errors";
-import { d1RunWithUniqueCheck } from "./d1-helpers";
+import { insertSealedCredential } from "./org-vault-guard";
 
 import type { AndroidUploadKeystores } from "../db/schema";
 import type { Conflict } from "../errors";
@@ -97,29 +97,27 @@ export const AndroidUploadKeystoreRepoLive = Layer.succeed(AndroidUploadKeystore
   insert: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
-      yield* d1RunWithUniqueCheck(
-        async () =>
-          db
-            .insertInto("android_upload_keystores")
-            .values({
-              id: params.id,
-              organization_id: params.organizationId,
-              name: params.name,
-              key_alias: params.keyAlias,
-              r2_key: params.r2Key,
-              wrapped_dek: params.wrappedDek,
-              vault_version: params.vaultVersion,
-              md5_fingerprint: params.md5Fingerprint,
-              sha1_fingerprint: params.sha1Fingerprint,
-              sha256_fingerprint: params.sha256Fingerprint,
-              keystore_type: params.keystoreType,
-              valid_until: params.validUntil,
-              created_at: params.createdAt,
-              updated_at: params.updatedAt,
-            })
-            .execute(),
-        "This keystore has already been uploaded",
-      );
+      yield* insertSealedCredential({
+        organizationId: params.organizationId,
+        vaultVersion: params.vaultVersion,
+        insert: db.insertInto("android_upload_keystores").values({
+          id: params.id,
+          organization_id: params.organizationId,
+          name: params.name,
+          key_alias: params.keyAlias,
+          r2_key: params.r2Key,
+          wrapped_dek: params.wrappedDek,
+          vault_version: params.vaultVersion,
+          md5_fingerprint: params.md5Fingerprint,
+          sha1_fingerprint: params.sha1Fingerprint,
+          sha256_fingerprint: params.sha256Fingerprint,
+          keystore_type: params.keystoreType,
+          valid_until: params.validUntil,
+          created_at: params.createdAt,
+          updated_at: params.updatedAt,
+        }),
+        duplicateMessage: "This keystore has already been uploaded",
+      });
     }),
 
   listByOrg: (params) =>

@@ -20,32 +20,16 @@ const compileSearch = (search: string) =>
     .compile();
 
 describe(envVarListWhere, () => {
-  it("renders a short search term as a case-insensitive LIKE substring match", () => {
-    const compiled = compileSearch("api");
-    expect(compiled.sql).toContain(`"env_vars"."key" LIKE ? ESCAPE '\\'`);
-    expect(compiled.parameters).toContain("%API%");
-  });
-
-  it("escapes LIKE wildcards in the bound pattern so underscores match literally", () => {
-    const compiled = compileSearch("MY_KEY");
-    expect(compiled.parameters).toContain(String.raw`%MY\_KEY%`);
-  });
-
-  // A long, underscore-dense key inflates the escaped `%…%` pattern past D1's
-  // 50-char LIKE ceiling; D1 would reject it (a bare 500), so the builder falls
-  // back to an exact key match instead. Regression guard for BU-19.
-  it("matches the key exactly when the escaped pattern would exceed D1's LIKE ceiling", () => {
-    const key = "EXPO_PUBLIC_STOREFRONT_PERSISTENT_KEY_ENCRYPTION";
-    const compiled = compileSearch(key);
-    expect(compiled.sql).toContain('"env_vars"."key" = ?');
+  // D1 rejects a LIKE pattern over 50 bytes, and `_` in it matches any character.
+  it("binds a search term of any length as it is, without LIKE", () => {
+    const key = "EXPO_PUBLIC_STOREFRONT_PERSISTENT_KEY_ENCRYPTION_SECRET";
+    const compiled = compileSearch(` ${key} `);
+    expect(compiled.sql).toContain(`instr(lower("env_vars"."key"), lower(?)) > 0`);
     expect(compiled.sql).not.toContain("LIKE");
     expect(compiled.parameters).toContain(key);
   });
 
-  it("keeps LIKE right up to the ceiling and switches to equality one char past it", () => {
-    // 48 raw chars → `%…%` is exactly 50 (the ceiling) → still LIKE.
-    expect(compileSearch("A".repeat(48)).sql).toContain("LIKE ?");
-    // 49 raw chars → pattern is 51 → exact match.
-    expect(compileSearch("A".repeat(49)).sql).toContain('"env_vars"."key" = ?');
+  it("does not filter on a blank search term", () => {
+    expect(compileSearch("  ").sql).not.toContain("instr");
   });
 });

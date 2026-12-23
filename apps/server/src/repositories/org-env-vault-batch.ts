@@ -1,6 +1,13 @@
 import { sql } from "kysely";
 
-import type { Compilable, Kysely } from "kysely";
+import type { Compilable, Kysely, SqlBool } from "kysely";
+
+import {
+  envRotationRecipientsGuard,
+  isLiveRecipient,
+  revokedMachineKeyIds,
+  versionUnless,
+} from "./org-vault-guard";
 
 import type { DB } from "../db/schema";
 import type { EnvVaultRecipientKind } from "../vault-models";
@@ -9,7 +16,9 @@ import type { EnvVaultRecipientKind } from "../vault-models";
 // (fork env values into their own key) and the rotation. Extracted from
 // `org-env-vault.ts` to keep that file + its methods under the line/statement caps.
 // Mirrors the credentials-vault `rotate` pattern: every write guards on the same
-// state the final org-row update CAS-checks, so a lost race mutates nothing.
+// state the final org-row update CAS-checks, so a lost race mutates nothing. That
+// last update also aborts the whole batch when an env value was missed: one written
+// after the caller read which values to re-key.
 
 export interface EnvWrapInput {
   readonly recipientKind: EnvVaultRecipientKind;
@@ -35,7 +44,8 @@ const WRAP_COLUMNS = [
  * INSERT one env wrap at `insertVersion`, but only if the org row still passes the
  * cutover guard (`env_vault_version = guardVersion` for a rotation, or
  * `env_vault_cutover_at IS NULL` for the cutover). The WHERE and INSERT are one
- * atomic statement (INSERT … SELECT … FROM org_vaults WHERE …).
+ * atomic statement (INSERT … SELECT … FROM org_vaults WHERE …). `liveOnly` as for
+ * `insertWrapGuarded`.
  */
 export const insertEnvWrapGuarded = (
   db: Kysely<DB>,
@@ -47,6 +57,7 @@ export const insertEnvWrapGuarded = (
     readonly guard:
       | { readonly kind: "version"; readonly version: number }
       | { readonly kind: "cutover" };
+    readonly liveOnly?: boolean;
   },
 ) =>
   db
@@ -63,7 +74,10 @@ export const insertEnvWrapGuarded = (
           eb.val(params.wrap.wrappedKey).as("wrapped_key"),
           eb.val(params.now).as("created_at"),
         ])
-        .where("organization_id", "=", params.organizationId);
+        .where("organization_id", "=", params.organizationId)
+        .$if(params.liveOnly === true, (query) =>
+          query.where(isLiveRecipient(params.organizationId, params.wrap.recipientId)),
+        );
       return params.guard.kind === "version"
         ? base.where("env_vault_version", "=", params.guard.version)
         : base.where("env_vault_cutover_at", "is", null);
@@ -92,6 +106,7 @@ export const buildCutoverQueries = (
       wrap,
       now: params.now,
       guard: { kind: "cutover" },
+      liveOnly: true,
     }),
   ),
   ...params.envDeks.map((dek) =>
@@ -104,7 +119,7 @@ export const buildCutoverQueries = (
         eb.exists(
           eb
             .selectFrom("org_vaults")
-            .select(sql`1`.as("one"))
+            .select(eb.lit(1).as("one"))
             .where("organization_id", "=", params.organizationId)
             .where("env_vault_cutover_at", "is", null),
         ),
@@ -112,7 +127,15 @@ export const buildCutoverQueries = (
   ),
   db
     .updateTable("org_vaults")
-    .set({ env_vault_cutover_at: params.now, env_vault_version: 1, updated_at: params.now })
+    .set({
+      env_vault_cutover_at: params.now,
+      env_vault_version: versionUnless(
+        // By id, not by version: the credentials vault may be at version 1 too.
+        sql<SqlBool>`EXISTS (SELECT 1 FROM "env_var_revisions" WHERE "organization_id" = ${params.organizationId} AND "id" NOT IN (SELECT "value" FROM json_each(${JSON.stringify(params.envDeks.map((dek) => dek.credentialId))})))`,
+        1,
+      ),
+      updated_at: params.now,
+    })
     .where("organization_id", "=", params.organizationId)
     .where("env_vault_cutover_at", "is", null),
 ];
@@ -134,6 +157,12 @@ export const buildEnvRotateQueries = (
 ): Compilable[] => {
   const newVersion = params.fromVersion + 1;
   return [
+    // First: the old wraps it reads are deleted below.
+    envRotationRecipientsGuard(db, {
+      organizationId: params.organizationId,
+      fromVersion: params.fromVersion,
+      recipients: params.wraps,
+    }),
     ...params.wraps.map((wrap) =>
       insertEnvWrapGuarded(db, {
         organizationId: params.organizationId,
@@ -143,6 +172,13 @@ export const buildEnvRotateQueries = (
         guard: { kind: "version", version: params.fromVersion },
       }),
     ),
+    // As in the credentials vault: the new key skips a robot that is gone.
+    db
+      .deleteFrom("org_env_vault_key_wraps")
+      .where("organization_id", "=", params.organizationId)
+      .where("env_vault_version", "=", newVersion)
+      .where("recipient_kind", "=", "machine")
+      .where("recipient_id", "in", revokedMachineKeyIds(db, params.organizationId)),
     db
       .deleteFrom("org_env_vault_key_wraps")
       .where("organization_id", "=", params.organizationId)
@@ -158,7 +194,10 @@ export const buildEnvRotateQueries = (
     db
       .updateTable("org_vaults")
       .set({
-        env_vault_version: newVersion,
+        env_vault_version: versionUnless(
+          sql<SqlBool>`EXISTS (SELECT 1 FROM "env_var_revisions" WHERE "organization_id" = ${params.organizationId} AND "vault_version" = ${params.fromVersion})`,
+          newVersion,
+        ),
         updated_at: params.now,
         env_rotation_pending: 0,
         env_rotation_pending_since: null,

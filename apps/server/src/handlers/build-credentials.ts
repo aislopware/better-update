@@ -9,7 +9,7 @@ import {
   resolveAndroidBuildCredentials,
   resolveIosBuildCredentials,
 } from "../application/resolve-build-credentials";
-import { logAudit } from "../audit/logger";
+import { logSecretAccess } from "../audit/logger";
 import { assertAndroidOrgCredentialAccess } from "../auth/android-credential-access";
 import { assertAppleCredentialAccess } from "../auth/apple-team-access";
 import { bindingHint } from "../auth/binding-hint";
@@ -102,7 +102,7 @@ export const BuildCredentialsGroupLive = HttpApiBuilder.group(
               appleTeamRowId: team.id,
               credentialIsProtected: resolvedIds.anyReturnedCredentialProtected,
             });
-            yield* logAudit({
+            yield* logSecretAccess({
               action: "build-credentials.resolve",
               resourceType: "appleCredential",
               resourceId: resolvedIds.provisioningProfileId,
@@ -144,7 +144,7 @@ export const BuildCredentialsGroupLive = HttpApiBuilder.group(
             resourceId: keystore.id,
             isProtected: keystore.isProtected,
           });
-          yield* logAudit({
+          yield* logSecretAccess({
             action: "build-credentials.resolve",
             resourceType: "androidCredential",
             resourceId: resolvedIds.keystoreId,

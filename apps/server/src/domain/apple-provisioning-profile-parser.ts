@@ -2,6 +2,7 @@ import { Data, Effect } from "effect";
 
 import { toDbNull } from "../lib/nullable";
 import {
+  extractPlist,
   getPlistBoolean,
   getPlistDateString,
   getPlistObject,
@@ -26,26 +27,7 @@ export interface ParsedProvisioningProfile {
   readonly developerPortalIdentifier: string | null;
   readonly profileName: string | null;
   readonly validUntil: string | null;
-  readonly certificateSerialNumbers: readonly string[];
 }
-
-const PLIST_START = "<?xml";
-const PLIST_END = "</plist>";
-
-const extractPlist = (bytes: Uint8Array): string | null => {
-  // A single-byte decoding keeps string offsets equal to byte offsets.
-  const text = new TextDecoder("latin1").decode(bytes);
-  const start = text.indexOf(PLIST_START);
-  if (start === -1) {
-    return null;
-  }
-  const end = text.indexOf(PLIST_END, start);
-  if (end === -1) {
-    return null;
-  }
-  // The plist itself is UTF-8: a profile name need not be ASCII.
-  return new TextDecoder().decode(bytes.subarray(start, end + PLIST_END.length));
-};
 
 // iOS profiles name the app id `application-identifier`; macOS ones
 // `com.apple.application-identifier`.
@@ -55,6 +37,13 @@ const readApplicationIdentifier = (plist: PlistObject): string | null => {
     getPlistString(entitlements, "application-identifier") ??
     getPlistString(entitlements, "com.apple.application-identifier")
   );
+};
+
+// App IDs created on older Apple accounts are prefixed with a seed id of their
+// own instead of the team id; the profile lists it.
+const stripAppIdPrefix = (appIdentifier: string, prefixes: readonly string[]): string => {
+  const prefix = prefixes.find((candidate) => appIdentifier.startsWith(`${candidate}.`));
+  return prefix === undefined ? appIdentifier : appIdentifier.slice(prefix.length + 1);
 };
 
 const isMacProfile = (plist: PlistObject): boolean =>
@@ -123,10 +112,10 @@ export const parseProvisioningProfile = (bytes: Uint8Array) =>
         message: "application-identifier missing from profile plist",
       });
     }
-    const bundlePrefix = `${appleTeamId}.`;
-    const bundleIdentifier = appIdentifier.startsWith(bundlePrefix)
-      ? appIdentifier.slice(bundlePrefix.length)
-      : appIdentifier;
+    const bundleIdentifier = stripAppIdPrefix(appIdentifier, [
+      ...getPlistStringArray(plist, "ApplicationIdentifierPrefix"),
+      appleTeamId,
+    ]);
     if (bundleIdentifier.length === 0) {
       return yield* new InvalidProvisioningProfile({
         message: "Bundle identifier is empty",
@@ -141,7 +130,6 @@ export const parseProvisioningProfile = (bytes: Uint8Array) =>
       developerPortalIdentifier: getPlistString(plist, "UUID"),
       profileName: getPlistString(plist, "Name"),
       validUntil: getPlistDateString(plist, "ExpirationDate"),
-      certificateSerialNumbers: getPlistStringArray(plist, "DeveloperCertificates"),
     };
     return parsed;
   });

@@ -18,6 +18,9 @@ import type { EncryptedCredentialType } from "../vault-models";
 // env DEKs are wrapped under the credentials-vault key and rotate with it
 // (`includeEnv = true`). After the cutover they belong to the env vault and are
 // rotated via the env-vault builders below (`includeEnv = false`).
+//
+// The type tags go through `sql.lit`, which checks each one against
+// `EncryptedCredentialType`. It does not escape: pass it constants only.
 
 /** Rotation coverage refs (type + id) for the credentials vault. */
 export const credentialRefQueries = (
@@ -28,27 +31,27 @@ export const credentialRefQueries = (
   const credentialRefs = db
     .selectFrom("apple_distribution_certificates")
     .select([
-      sql<EncryptedCredentialType>`'appleDistributionCertificate'`.as("credential_type"),
+      sql.lit<EncryptedCredentialType>("appleDistributionCertificate").as("credential_type"),
       "id",
     ])
     .where("organization_id", "=", organizationId)
     .unionAll(
       db
         .selectFrom("apple_push_keys")
-        .select([sql<EncryptedCredentialType>`'applePushKey'`.as("credential_type"), "id"])
+        .select([sql.lit<EncryptedCredentialType>("applePushKey").as("credential_type"), "id"])
         .where("organization_id", "=", organizationId),
     )
     .unionAll(
       db
         .selectFrom("asc_api_keys")
-        .select([sql<EncryptedCredentialType>`'ascApiKey'`.as("credential_type"), "id"])
+        .select([sql.lit<EncryptedCredentialType>("ascApiKey").as("credential_type"), "id"])
         .where("organization_id", "=", organizationId),
     )
     .unionAll(
       db
         .selectFrom("google_service_account_keys")
         .select([
-          sql<EncryptedCredentialType>`'googleServiceAccountKey'`.as("credential_type"),
+          sql.lit<EncryptedCredentialType>("googleServiceAccountKey").as("credential_type"),
           "id",
         ])
         .where("organization_id", "=", organizationId),
@@ -56,24 +59,30 @@ export const credentialRefQueries = (
     .unionAll(
       db
         .selectFrom("android_upload_keystores")
-        .select([sql<EncryptedCredentialType>`'androidUploadKeystore'`.as("credential_type"), "id"])
+        .select([
+          sql.lit<EncryptedCredentialType>("androidUploadKeystore").as("credential_type"),
+          "id",
+        ])
         .where("organization_id", "=", organizationId),
     );
   const auxRefs = db
     .selectFrom("apple_push_certificates")
-    .select([sql<EncryptedCredentialType>`'applePushCertificate'`.as("credential_type"), "id"])
+    .select([sql.lit<EncryptedCredentialType>("applePushCertificate").as("credential_type"), "id"])
     .where("organization_id", "=", organizationId)
     .unionAll(
       db
         .selectFrom("apple_pay_certificates")
-        .select([sql<EncryptedCredentialType>`'applePayCertificate'`.as("credential_type"), "id"])
+        .select([
+          sql.lit<EncryptedCredentialType>("applePayCertificate").as("credential_type"),
+          "id",
+        ])
         .where("organization_id", "=", organizationId),
     )
     .unionAll(
       db
         .selectFrom("apple_pass_type_certificates")
         .select([
-          sql<EncryptedCredentialType>`'applePassTypeCertificate'`.as("credential_type"),
+          sql.lit<EncryptedCredentialType>("applePassTypeCertificate").as("credential_type"),
           "id",
         ])
         .where("organization_id", "=", organizationId),
@@ -81,7 +90,7 @@ export const credentialRefQueries = (
   const auxRefsWithEnv = auxRefs.unionAll(
     db
       .selectFrom("env_var_revisions")
-      .select([sql<EncryptedCredentialType>`'envVarValue'`.as("credential_type"), "id"])
+      .select([sql.lit<EncryptedCredentialType>("envVarValue").as("credential_type"), "id"])
       .where("organization_id", "=", organizationId),
   );
   return [credentialRefs, includeEnv ? auxRefsWithEnv : auxRefs] as const;
@@ -96,7 +105,7 @@ export const credentialDekQueries = (
   const credentialDeks = db
     .selectFrom("apple_distribution_certificates")
     .select([
-      sql<EncryptedCredentialType>`'appleDistributionCertificate'`.as("credential_type"),
+      sql.lit<EncryptedCredentialType>("appleDistributionCertificate").as("credential_type"),
       "id",
       "wrapped_dek",
       "vault_version",
@@ -106,7 +115,7 @@ export const credentialDekQueries = (
       db
         .selectFrom("apple_push_keys")
         .select([
-          sql<EncryptedCredentialType>`'applePushKey'`.as("credential_type"),
+          sql.lit<EncryptedCredentialType>("applePushKey").as("credential_type"),
           "id",
           "wrapped_dek",
           "vault_version",
@@ -117,7 +126,7 @@ export const credentialDekQueries = (
       db
         .selectFrom("asc_api_keys")
         .select([
-          sql<EncryptedCredentialType>`'ascApiKey'`.as("credential_type"),
+          sql.lit<EncryptedCredentialType>("ascApiKey").as("credential_type"),
           "id",
           "wrapped_dek",
           "vault_version",
@@ -128,7 +137,7 @@ export const credentialDekQueries = (
       db
         .selectFrom("google_service_account_keys")
         .select([
-          sql<EncryptedCredentialType>`'googleServiceAccountKey'`.as("credential_type"),
+          sql.lit<EncryptedCredentialType>("googleServiceAccountKey").as("credential_type"),
           "id",
           "wrapped_dek",
           "vault_version",
@@ -139,7 +148,7 @@ export const credentialDekQueries = (
       db
         .selectFrom("android_upload_keystores")
         .select([
-          sql<EncryptedCredentialType>`'androidUploadKeystore'`.as("credential_type"),
+          sql.lit<EncryptedCredentialType>("androidUploadKeystore").as("credential_type"),
           "id",
           "wrapped_dek",
           "vault_version",
@@ -149,7 +158,7 @@ export const credentialDekQueries = (
   const auxDeks = db
     .selectFrom("apple_push_certificates")
     .select([
-      sql<EncryptedCredentialType>`'applePushCertificate'`.as("credential_type"),
+      sql.lit<EncryptedCredentialType>("applePushCertificate").as("credential_type"),
       "id",
       "wrapped_dek",
       "vault_version",
@@ -159,7 +168,7 @@ export const credentialDekQueries = (
       db
         .selectFrom("apple_pay_certificates")
         .select([
-          sql<EncryptedCredentialType>`'applePayCertificate'`.as("credential_type"),
+          sql.lit<EncryptedCredentialType>("applePayCertificate").as("credential_type"),
           "id",
           "wrapped_dek",
           "vault_version",
@@ -170,7 +179,7 @@ export const credentialDekQueries = (
       db
         .selectFrom("apple_pass_type_certificates")
         .select([
-          sql<EncryptedCredentialType>`'applePassTypeCertificate'`.as("credential_type"),
+          sql.lit<EncryptedCredentialType>("applePassTypeCertificate").as("credential_type"),
           "id",
           "wrapped_dek",
           "vault_version",
@@ -185,7 +194,7 @@ export const credentialDekQueries = (
 export const envCredentialRefQuery = (db: Kysely<DB>, organizationId: string) =>
   db
     .selectFrom("env_var_revisions")
-    .select([sql<EncryptedCredentialType>`'envVarValue'`.as("credential_type"), "id"])
+    .select([sql.lit<EncryptedCredentialType>("envVarValue").as("credential_type"), "id"])
     .where("organization_id", "=", organizationId);
 
 /** The currently-wrapped DEK (+ version) for every env-var revision — the env rotation source set. */
@@ -193,7 +202,7 @@ export const envCredentialDekQuery = (db: Kysely<DB>, organizationId: string) =>
   db
     .selectFrom("env_var_revisions")
     .select([
-      sql<EncryptedCredentialType>`'envVarValue'`.as("credential_type"),
+      sql.lit<EncryptedCredentialType>("envVarValue").as("credential_type"),
       "id",
       "wrapped_dek",
       "vault_version",

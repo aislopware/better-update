@@ -5,7 +5,8 @@ import { HttpApiBuilder } from "effect/http-api";
 import { ManagementApi } from "../api";
 import { assertVaultVersionCurrent } from "../application/assert-vault-version";
 import { assertBindableProject, autoBindCredential } from "../application/auto-bind-credential";
-import { logAudit } from "../audit/logger";
+import { deleteCredential, storeCredentialRow } from "../application/credential-objects";
+import { logAudit, logSecretAccess } from "../audit/logger";
 import {
   assertAppleCredentialAccess,
   assertAppleCredentialCreate,
@@ -23,7 +24,6 @@ import {
   toApiWriteEffect,
 } from "../http/to-api-effect";
 import { toDbNull } from "../lib/nullable";
-import { withR2Compensation } from "../lib/r2-helpers";
 import { AppleDistributionCertificateRepo } from "../repositories/apple-distribution-certificates";
 import { AppleTeamRepo } from "../repositories/apple-teams";
 
@@ -55,7 +55,7 @@ const setProtectionEffect = (id: string, isProtected: boolean) =>
     Effect.gen(function* () {
       const repo = yield* AppleDistributionCertificateRepo;
       const existing = yield* repo.findById({ id });
-      yield* assertOrgOwnership(existing.organizationId);
+      yield* assertOrgOwnership(existing.organizationId, "Distribution certificate");
       yield* assertOrgAdmin;
       const ctx = yield* CurrentActor;
       yield* repo.setProtection({
@@ -120,7 +120,7 @@ export const AppleDistributionCertificatesGroupLive = HttpApiBuilder.group(
             const team = yield* teams.upsertByAppleTeamId({
               organizationId: ctx.organizationId,
               appleTeamId: payload.appleTeamIdentifier,
-              appleTeamType: payload.appleTeamType ?? "COMPANY_ORGANIZATION",
+              appleTeamType: payload.appleTeamType,
               name: toDbNull(payload.appleTeamName),
             });
 
@@ -136,9 +136,9 @@ export const AppleDistributionCertificatesGroupLive = HttpApiBuilder.group(
             const developerIdIdentifier = toDbNull(payload.developerIdIdentifier);
             const certificateType = resolveCertificateType(payload);
             const now = new Date().toISOString();
-            yield* withR2Compensation(
-              artifacts.delete(r2Key),
-              repo.insert({
+            yield* storeCredentialRow({
+              r2Key,
+              write: repo.insert({
                 id: payload.id,
                 organizationId: ctx.organizationId,
                 appleTeamId: team.id,
@@ -154,7 +154,8 @@ export const AppleDistributionCertificatesGroupLive = HttpApiBuilder.group(
                 createdAt: now,
                 updatedAt: now,
               }),
-            );
+              findStored: repo.findById({ id: payload.id }),
+            });
 
             yield* logAudit({
               action: "apple.distribution-certificate.upload",
@@ -189,19 +190,18 @@ export const AppleDistributionCertificatesGroupLive = HttpApiBuilder.group(
       .handle("delete", ({ params }) =>
         toApiCrudEffect(
           Effect.gen(function* () {
-            const artifacts = yield* CredentialArtifacts;
             const repo = yield* AppleDistributionCertificateRepo;
             const existing = yield* repo.findById({ id: params.id });
-            yield* assertOrgOwnership(existing.organizationId);
+            yield* assertOrgOwnership(existing.organizationId, "Distribution certificate");
             yield* assertAppleCredentialAccess({
               action: "delete",
               appleTeamRowId: existing.appleTeamId,
               credentialIsProtected: existing.isProtected,
             });
-            const { r2Key } = yield* repo.delete({ id: params.id });
-            if (r2Key !== null) {
-              yield* artifacts.delete(r2Key);
-            }
+            yield* deleteCredential({
+              r2Key: existing.r2Key,
+              deleteRow: repo.delete({ id: params.id }),
+            });
             yield* logAudit({
               action: "apple.distribution-certificate.delete",
               resourceType: "appleCredential",
@@ -220,7 +220,7 @@ export const AppleDistributionCertificatesGroupLive = HttpApiBuilder.group(
             const artifacts = yield* CredentialArtifacts;
 
             const existing = yield* repo.findById({ id: params.id });
-            yield* assertOrgOwnership(existing.organizationId);
+            yield* assertOrgOwnership(existing.organizationId, "Distribution certificate");
             const team = yield* teams.findById({ id: existing.appleTeamId });
             yield* assertAppleCredentialAccess({
               action: "download",
@@ -230,7 +230,7 @@ export const AppleDistributionCertificatesGroupLive = HttpApiBuilder.group(
 
             const blob = yield* artifacts.get(existing.r2Key, "Distribution certificate");
 
-            yield* logAudit({
+            yield* logSecretAccess({
               action: "apple.distribution-certificate.download",
               resourceType: "appleCredential",
               resourceId: params.id,

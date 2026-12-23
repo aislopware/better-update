@@ -1,6 +1,9 @@
 import { Context, Effect, Layer } from "effect";
 
-import { kyselyDb } from "../cloudflare/db";
+import { d1Batch, kyselyDb } from "../cloudflare/db";
+import { NotFound } from "../errors";
+import { d1WithConstraintCheck } from "./d1-helpers";
+import { environmentNameOrNull } from "./environments";
 
 // -- Port ------------------------------------------------------------------
 // Protected environments (docs/specs/authz/ROLES-CAPABILITIES-SPEC.md §2d).
@@ -12,18 +15,21 @@ export interface ProtectedEnvironmentRepository {
     readonly organizationId: string;
   }) => Effect.Effect<ReadonlySet<string>>;
 
-  /** Idempotent: protecting an already-protected environment is a no-op. */
+  /**
+   * Idempotent: protecting an already-protected environment is a no-op. Fails with
+   * NotFound when the environment is renamed or deleted meanwhile.
+   */
   readonly protect: (params: {
     readonly organizationId: string;
     readonly environment: string;
     readonly createdAt: string;
-  }) => Effect.Effect<void>;
+  }) => Effect.Effect<void, NotFound>;
 
-  /** Idempotent: unprotecting deletes the row if present. */
+  /** Idempotent: unprotecting deletes the row if present. NotFound as in `protect`. */
   readonly unprotect: (params: {
     readonly organizationId: string;
     readonly environment: string;
-  }) => Effect.Effect<void>;
+  }) => Effect.Effect<void, NotFound>;
 }
 
 export class ProtectedEnvironmentRepo extends Context.Service<
@@ -32,6 +38,8 @@ export class ProtectedEnvironmentRepo extends Context.Service<
 >()("api/ProtectedEnvironmentRepo") {}
 
 // -- D1 Adapter ------------------------------------------------------------
+
+const environmentNotFound = () => new NotFound({ message: "Environment not found" });
 
 export const ProtectedEnvironmentRepoLive = Layer.succeed(ProtectedEnvironmentRepo, {
   listByOrg: (params) =>
@@ -50,28 +58,46 @@ export const ProtectedEnvironmentRepoLive = Layer.succeed(ProtectedEnvironmentRe
   protect: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
-      yield* Effect.promise(async () =>
-        db
-          .insertInto("protected_environment")
-          .values({
-            organization_id: params.organizationId,
-            environment: params.environment,
-            created_at: params.createdAt,
-          })
-          .onConflict((oc) => oc.doNothing())
-          .execute(),
-      );
+      yield* d1WithConstraintCheck(
+        async () =>
+          db
+            .insertInto("protected_environment")
+            .values({
+              organization_id: params.organizationId,
+              environment: environmentNameOrNull(db, {
+                organizationId: params.organizationId,
+                name: params.environment,
+              }),
+              created_at: params.createdAt,
+            })
+            .onConflict((oc) => oc.doNothing())
+            .execute(),
+        (failure) =>
+          failure.includes("NOT NULL constraint failed: protected_environment.environment")
+            ? "Environment not found"
+            : undefined,
+      ).pipe(Effect.mapError(environmentNotFound));
     }),
 
   unprotect: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
-      yield* Effect.promise(async () =>
+      // A rename takes the protection along, so the delete alone would find nothing
+      // and leave the environment protected under its new name.
+      const [, [current]] = yield* d1Batch([
         db
           .deleteFrom("protected_environment")
           .where("organization_id", "=", params.organizationId)
-          .where("environment", "=", params.environment)
-          .execute(),
-      );
+          .where("environment", "=", params.environment),
+        db.selectNoFrom(
+          environmentNameOrNull(db, {
+            organizationId: params.organizationId,
+            name: params.environment,
+          }).as("name"),
+        ),
+      ]);
+      if (!current?.name) {
+        return yield* environmentNotFound();
+      }
     }),
 });

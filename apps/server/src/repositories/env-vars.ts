@@ -1,14 +1,11 @@
 import { Context, Effect, Layer } from "effect";
 
-import { d1Batch, kyselyDb } from "../cloudflare/db";
-import { Conflict, NotFound } from "../errors";
+import { kyselyDb } from "../cloudflare/db";
+import { NotFound } from "../errors";
 import {
-  advancePointerStmt,
-  conflictMessage,
   envVarListWhere,
-  insertEnvVarStmt,
-  insertRevisionStmt,
-  pruneStmt,
+  envVarWithId,
+  ownedBy,
   requireModelById,
   revisionColumns,
   selectEnvVarMeta,
@@ -16,15 +13,27 @@ import {
   toRevisionModel,
   upsertEnvVarDescription,
 } from "./env-vars-sql";
+import {
+  advancePointerStmt,
+  conflictMessage,
+  insertEnvVarStmt,
+  insertRevisionStmt,
+  pruneStmt,
+  upsertManyStmts,
+} from "./env-vars-write-sql";
+import { runEnvValueWrite } from "./org-vault-guard";
 
 import type { EnvVarModel, EnvVarRevisionModel } from "../env-var-models";
+import type { Conflict } from "../errors";
 import type { EnvVarEnvironment, EnvVarVisibility } from "../models";
 import type {
   EnvVarDescriptionResult,
   EnvVarExportRow,
   EnvVarListFilters,
+  EnvVarOwner,
   InsertParams,
   UpsertDescriptionParams,
+  UpsertManyParams,
 } from "./env-vars-sql";
 
 export type {
@@ -37,13 +46,16 @@ export type {
 export interface EnvVarRepository {
   /** Create a (scope,key,environment) env var with its first revision, atomically. */
   readonly insertWithRevision: (params: InsertParams) => Effect.Effect<EnvVarModel, Conflict>;
-  /** Append a revision, advance the active pointer, prune beyond the cap. */
+  /**
+   * Append a revision, advance the active pointer, prune beyond the cap. Like every
+   * value write here, fails `Conflict` when the vault no longer matches the seal.
+   */
   readonly addRevision: (params: {
     readonly id: string;
     readonly visibility?: EnvVarVisibility;
     readonly createdByUserId: string | null;
     readonly revision: InsertParams["revision"];
-  }) => Effect.Effect<EnvVarModel, NotFound>;
+  }) => Effect.Effect<EnvVarModel, NotFound | Conflict>;
   /** Change the redaction tier only (no new revision). */
   readonly updateVisibility: (params: {
     readonly id: string;
@@ -72,8 +84,12 @@ export interface EnvVarRepository {
   readonly deleteById: (params: { readonly id: string }) => Effect.Effect<void, NotFound>;
   readonly countByProject: (params: { readonly projectId: string }) => Effect.Effect<number>;
   readonly countByOrgGlobal: (params: { readonly organizationId: string }) => Effect.Effect<number>;
-  /** Upsert a single (scope,key,environment) row from its sealed revision (bulk import). */
-  readonly upsert: (params: InsertParams) => Effect.Effect<"created" | "updated">;
+  /** The (key, environment) of every variable of one owner, or of those named `key`. */
+  readonly listKeys: (
+    params: EnvVarOwner & { readonly key?: string },
+  ) => Effect.Effect<readonly Pick<EnvVarModel, "environment" | "key">[]>;
+  /** Create or update every entry in one atomic batch: all of them, or none (bulk import). */
+  readonly upsertMany: (params: UpsertManyParams) => Effect.Effect<void, Conflict>;
   /** The active value envelope for one env var (browser reveal), or NotFound. */
   readonly findCurrentValue: (params: { readonly id: string }) => Effect.Effect<
     {
@@ -94,6 +110,11 @@ export interface EnvVarRepository {
 
 export class EnvVarRepo extends Context.Service<EnvVarRepo, EnvVarRepository>()("api/EnvVarRepo") {}
 
+// The id comes from the client, bound into the ciphertext, so sending the same
+// sealed value twice collides here.
+const REVISION_STORED_MESSAGE =
+  "This encrypted value was already stored. Check the variable, then encrypt the value again to store a new revision.";
+
 // -- D1 Adapter -------------------------------------------------------------
 
 export const EnvVarRepoLive = Layer.succeed(EnvVarRepo, {
@@ -105,25 +126,21 @@ export const EnvVarRepoLive = Layer.succeed(EnvVarRepo, {
 
       // Insert the env var row + its first revision as one atomic D1 batch (D1
       // has no interactive transactions). A duplicate (scope,key,environment) is
-      // a clean Conflict, not a defect: map the UNIQUE rejection (a defect from
-      // the failed batch) to a typed 409.
-      yield* d1Batch([
-        insertEnvVarStmt(db, { ...params, envVarId, now }),
-        insertRevisionStmt(db, {
-          envVarId,
-          organizationId: params.organizationId,
-          revisionNumber: 1,
-          createdByUserId: params.createdByUserId,
-          revision: params.revision,
-          now,
-        }),
-      ]).pipe(
-        Effect.catchDefect((cause) =>
-          String(cause).includes("UNIQUE constraint failed")
-            ? Effect.fail(new Conflict({ message: conflictMessage(params.scope, params.key) }))
-            : Effect.die(cause),
-        ),
-      );
+      // a clean Conflict, not a defect.
+      yield* runEnvValueWrite({
+        organizationId: params.organizationId,
+        seal: params.revision,
+        duplicateMessage: conflictMessage(params.scope, params.key),
+        statements: [
+          insertEnvVarStmt(db, { ...params, envVarId, now }),
+          insertRevisionStmt(db, {
+            target: envVarWithId(envVarId),
+            createdByUserId: params.createdByUserId,
+            revision: params.revision,
+            now,
+          }),
+        ],
+      });
 
       return {
         id: envVarId,
@@ -149,41 +166,37 @@ export const EnvVarRepoLive = Layer.succeed(EnvVarRepo, {
     Effect.gen(function* () {
       const db = yield* kyselyDb;
       const now = new Date().toISOString();
-      const head = yield* Effect.promise(async () =>
+      const variable = yield* Effect.promise(async () =>
         db
-          .selectFrom("env_vars as e")
-          .leftJoin("env_var_revisions as r", "r.env_var_id", "e.id")
-          .where("e.id", "=", params.id)
-          .groupBy("e.id")
-          .select((eb) => [
-            "e.organization_id",
-            eb.fn
-              .coalesce(eb.fn.max<number | null>("r.revision_number"), eb.lit(0))
-              .as("max_number"),
-          ])
+          .selectFrom("env_vars")
+          .select("organization_id")
+          .where("id", "=", params.id)
           .executeTakeFirst(),
       );
-      if (head === undefined) {
+      if (variable === undefined) {
         return yield* new NotFound({ message: "Environment variable not found" });
       }
-      const nextNumber = head.max_number + 1;
-      yield* d1Batch([
-        insertRevisionStmt(db, {
-          envVarId: params.id,
-          organizationId: head.organization_id,
-          revisionNumber: nextNumber,
-          createdByUserId: params.createdByUserId,
-          revision: params.revision,
-          now,
-        }),
-        advancePointerStmt(db, {
-          id: params.id,
-          revisionId: params.revision.id,
-          visibility: params.visibility,
-          now,
-        }),
-        pruneStmt(db, params.id, nextNumber),
-      ]);
+      const target = envVarWithId(params.id);
+      yield* runEnvValueWrite({
+        organizationId: variable.organization_id,
+        seal: params.revision,
+        duplicateMessage: REVISION_STORED_MESSAGE,
+        statements: [
+          insertRevisionStmt(db, {
+            target,
+            createdByUserId: params.createdByUserId,
+            revision: params.revision,
+            now,
+          }),
+          advancePointerStmt(db, {
+            id: params.id,
+            revisionId: params.revision.id,
+            visibility: params.visibility,
+            now,
+          }),
+          pruneStmt(db, target),
+        ],
+      });
       return yield* requireModelById(db, params.id);
     }),
 
@@ -311,70 +324,36 @@ export const EnvVarRepoLive = Layer.succeed(EnvVarRepo, {
       return result.count;
     }),
 
-  upsert: (params) =>
+  listKeys: (params) =>
     Effect.gen(function* () {
       const db = yield* kyselyDb;
-      const now = new Date().toISOString();
-      const existing = yield* Effect.promise(async () => {
-        const base = db
-          .selectFrom("env_vars")
-          .select("id")
-          .where("key", "=", params.key)
-          .where("environment", "=", params.environment);
-        if (params.scope === "project") {
-          return base.where("project_id", "=", params.projectId).executeTakeFirst();
-        }
-        return base
-          .where("project_id", "is", null)
-          .where("organization_id", "=", params.organizationId)
-          .executeTakeFirst();
-      });
-
-      if (existing === undefined) {
-        const envVarId = crypto.randomUUID();
-        yield* d1Batch([
-          insertEnvVarStmt(db, { ...params, envVarId, now }),
-          insertRevisionStmt(db, {
-            envVarId,
-            organizationId: params.organizationId,
-            revisionNumber: 1,
-            createdByUserId: params.createdByUserId,
-            revision: params.revision,
-            now,
-          }),
-        ]);
-        return "created" as const;
-      }
-
-      const existingId = existing.id;
-      const head = yield* Effect.promise(async () =>
+      const { key } = params;
+      return yield* Effect.promise(async () =>
         db
-          .selectFrom("env_var_revisions")
-          .where("env_var_id", "=", existingId)
-          .select((eb) =>
-            eb.fn.coalesce(eb.fn.max<number | null>("revision_number"), eb.lit(0)).as("max_number"),
+          .selectFrom("env_vars")
+          .select(["key", "environment"])
+          .where((eb) =>
+            key === undefined
+              ? ownedBy(params)(eb)
+              : eb.and([ownedBy(params)(eb), eb("env_vars.key", "=", key)]),
           )
-          .executeTakeFirst(),
+          .execute(),
       );
-      const nextNumber = (head?.max_number ?? 0) + 1;
-      yield* d1Batch([
-        insertRevisionStmt(db, {
-          envVarId: existingId,
-          organizationId: params.organizationId,
-          revisionNumber: nextNumber,
-          createdByUserId: params.createdByUserId,
-          revision: params.revision,
-          now,
-        }),
-        advancePointerStmt(db, {
-          id: existingId,
-          revisionId: params.revision.id,
-          visibility: params.visibility,
-          now,
-        }),
-        pruneStmt(db, existingId, nextNumber),
-      ]);
-      return "updated" as const;
+    }),
+
+  upsertMany: (params) =>
+    Effect.gen(function* () {
+      const [first] = params.entries;
+      if (first === undefined) {
+        return;
+      }
+      const db = yield* kyselyDb;
+      yield* runEnvValueWrite({
+        organizationId: params.organizationId,
+        seal: first.revision,
+        duplicateMessage: REVISION_STORED_MESSAGE,
+        statements: upsertManyStmts(db, { ...params, now: new Date().toISOString() }),
+      });
     }),
 
   findCurrentValue: (params) =>
