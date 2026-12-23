@@ -249,6 +249,6 @@ describe(resolveProvider, () => {
   );
 });
 
-// Prompt-branch tests live in tests/interactive where a real pty drives the
-// keystrokes; the Effect Prompt reads raw terminal input, so it is not scripted
-// from inside a unit test.
+// Prompt-branch tests live in tests/interactive by choice: a real pty covers raw
+// terminal input end to end. Prompts can also be scripted in a unit test, as
+// prompts.test.ts does with `TestTerminal`.

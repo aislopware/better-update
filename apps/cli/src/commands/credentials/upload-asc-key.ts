@@ -22,7 +22,9 @@ export const uploadAscKeyCommand = Command.make(
       optionalFlag,
     ),
     "apple-team-identifier": Flag.String("apple-team-identifier").pipe(
-      Flag.withDescription("Apple Team identifier (optional, derived from token at first use)"),
+      Flag.withDescription(
+        "10-character Apple Team ID of the key. Optional, but a key stored without it cannot issue certificates or profiles",
+      ),
       optionalFlag,
     ),
     name: Flag.String("name").pipe(

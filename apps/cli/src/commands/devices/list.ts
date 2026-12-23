@@ -1,3 +1,4 @@
+import { DeviceClass } from "@better-update/api";
 import { compact } from "@better-update/type-guards";
 import { Effect } from "effect";
 import { Command, Flag } from "effect/cli";
@@ -7,10 +8,12 @@ import { optionalFlag, positiveIntFlag } from "../../lib/params";
 import { runCommand } from "../../lib/run-command";
 import { apiClient } from "../../services/api-client";
 
+const enabledParam = (enabled: boolean): "true" | "false" => (enabled ? "true" : "false");
+
 export const listDevicesCommand = Command.make(
   "list",
   {
-    "device-class": Flag.Literals("device-class", ["IPHONE", "IPAD", "MAC", "UNKNOWN"]).pipe(
+    "device-class": Flag.Literals("device-class", DeviceClass.literals).pipe(
       Flag.withDescription("Filter by device class"),
       optionalFlag,
     ),
@@ -27,12 +30,15 @@ export const listDevicesCommand = Command.make(
       optionalFlag,
     ),
     page: positiveIntFlag("page", { description: "Page number", defaultValue: 1 }),
-    limit: positiveIntFlag("limit", { description: "Items per page", defaultValue: 20 }),
+    limit: positiveIntFlag("limit", {
+      description: "Items per page, at most 100",
+      defaultValue: 20,
+    }),
   },
   Effect.fn(
     function* (args) {
       const api = yield* apiClient;
-      const { page, limit } = args;
+      const { page, limit, enabled } = args;
       const result = yield* api.devices.list({
         query: {
           page,
@@ -41,14 +47,15 @@ export const listDevicesCommand = Command.make(
             deviceClass: args["device-class"] ? [args["device-class"]] : undefined,
             appleTeamId: args["apple-team-id"] ? [args["apple-team-id"]] : undefined,
             query: args.query,
+            enabled: enabled === undefined ? undefined : enabledParam(enabled),
           }),
         },
       });
-      const enabledFilter = args.enabled;
+      // A server older than the `enabled` parameter ignores it and sends both kinds.
       const items =
-        enabledFilter === undefined
+        enabled === undefined
           ? result.items
-          : result.items.filter((device) => device.enabled === enabledFilter);
+          : result.items.filter((device) => device.enabled === enabled);
       yield* printHumanTable(
         ["ID", "Name", "Class", "UDID", "Team", "Synced", "Enabled"],
         items.map((device) => [

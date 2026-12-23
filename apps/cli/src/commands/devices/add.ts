@@ -1,3 +1,4 @@
+import { DeviceClass } from "@better-update/api";
 import { compact } from "@better-update/type-guards";
 import { Effect } from "effect";
 import { Command, Flag } from "effect/cli";
@@ -11,23 +12,26 @@ import { apiClient } from "../../services/api-client";
 
 import type { ApiClient } from "../../services/api-client";
 
-const DEVICE_CLASS_VALUES = ["IPHONE", "IPAD", "MAC", "UNKNOWN"] as const;
-type DeviceClassArg = (typeof DEVICE_CLASS_VALUES)[number];
+const MAX_TTL_HOURS = 168;
 
-const isDeviceClass = (value: string): value is DeviceClassArg =>
-  (DEVICE_CLASS_VALUES as readonly string[]).includes(value);
-
-const ttlHours = (value: string | undefined): number | undefined => {
-  if (value === undefined) {
-    return undefined;
-  }
-  const match = /^(?<value>[0-9]+)(?<unit>[hd])?$/u.exec(value);
-  if (!match?.[1]) {
-    return undefined;
-  }
-  const num = Number.parseInt(match[1], 10);
-  return match[2] === "d" ? num * 24 : num;
+/** `24h`, `7d` or a bare number of hours. */
+const parseTtlHours = (value: string) => {
+  const match = /^(?<amount>[0-9]+)(?<unit>[hd])?$/u.exec(value);
+  const hours = Number(match?.[1]) * (match?.[2] === "d" ? 24 : 1);
+  return hours >= 1 && hours <= MAX_TTL_HOURS
+    ? Effect.succeed(hours)
+    : Effect.fail(
+        new InvalidArgumentError({
+          message: `--expires-in must look like 24h or 7d (1h to ${String(MAX_TTL_HOURS)}h), got "${value}"`,
+        }),
+      );
 };
+
+/** Only a Mac has an identifier of this form; an iPhone and an iPad share theirs. */
+const MAC_IDENTIFIER = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
+
+const inferDeviceClass = (identifier: string): typeof DeviceClass.Type =>
+  MAC_IDENTIFIER.test(identifier.trim()) ? "MAC" : "IPHONE";
 
 const renderQrcode = (url: string): Effect.Effect<string> =>
   Effect.callback<string>((resume) => {
@@ -38,9 +42,9 @@ const renderQrcode = (url: string): Effect.Effect<string> =>
 
 interface InviteArgs {
   readonly name?: string;
-  readonly deviceClass?: DeviceClassArg;
+  readonly deviceClass: typeof DeviceClass.Type;
   readonly appleTeamId?: string;
-  readonly ttl?: number;
+  readonly ttl: number;
   readonly renderQr: boolean;
 }
 
@@ -79,9 +83,11 @@ export const addDeviceCommand = Command.make(
       Flag.withDescription("Friendly name for the device"),
       optionalFlag,
     ),
-    "device-class": Flag.String("device-class").pipe(
-      Flag.withDescription("Device class (IPHONE, IPAD, MAC, UNKNOWN)"),
-      Flag.withDefault("IPHONE"),
+    "device-class": Flag.Literals("device-class", DeviceClass.literals).pipe(
+      Flag.withDescription(
+        "Device class (default: MAC for a --udid in UUID format, else IPHONE; pass IPAD for an iPad)",
+      ),
+      optionalFlag,
     ),
     "apple-team-id": Flag.String("apple-team-id").pipe(
       Flag.withDescription(
@@ -111,16 +117,12 @@ export const addDeviceCommand = Command.make(
       const api = yield* apiClient;
 
       if (args.invite) {
-        const deviceClass = isDeviceClass(args["device-class"]) ? args["device-class"] : undefined;
-        const ttl = ttlHours(args["expires-in"]);
+        const ttl = yield* parseTtlHours(args["expires-in"]);
         return yield* handleInvite(api, {
           renderQr: args.qr,
-          ...compact({
-            name: args.name,
-            deviceClass,
-            appleTeamId: args["apple-team-id"],
-            ttl,
-          }),
+          deviceClass: args["device-class"] ?? "IPHONE",
+          ttl,
+          ...compact({ name: args.name, appleTeamId: args["apple-team-id"] }),
         });
       }
 
@@ -131,12 +133,11 @@ export const addDeviceCommand = Command.make(
         });
       }
       const name = args.name ?? args.udid;
-      const deviceClass = isDeviceClass(args["device-class"]) ? args["device-class"] : "IPHONE";
       const device = yield* api.devices.register({
         payload: {
           identifier: args.udid,
           name,
-          deviceClass,
+          deviceClass: args["device-class"] ?? inferDeviceClass(args.udid),
           ...compact({ appleTeamId: args["apple-team-id"] }),
         },
       });

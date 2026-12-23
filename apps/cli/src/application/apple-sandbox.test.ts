@@ -2,7 +2,7 @@ import { generateKeyPairSync } from "node:crypto";
 
 import { Effect } from "effect";
 
-import { decodeSandboxTestersV2Page, listSandboxTestersV2 } from "./apple-sandbox";
+import { listSandboxTestersV2 } from "./apple-sandbox";
 
 import type { FetchFn } from "../lib/asc-build-upload";
 
@@ -21,55 +21,6 @@ const v2Tester = (id: string, email: string) => ({
   },
 });
 
-describe(decodeSandboxTestersV2Page, () => {
-  it("maps v2 attributes onto the cookie-path view shape, ignoring v2-only extras", () => {
-    const page = Effect.runSync(
-      decodeSandboxTestersV2Page({
-        data: [v2Tester("t1", "one@example.com")],
-        links: { self: "https://api/self", next: "https://api/next" },
-        meta: { paging: { total: 1, limit: 200 } },
-      }),
-    );
-    expect(page.testers).toStrictEqual([
-      {
-        id: "t1",
-        email: "one@example.com",
-        firstName: "Test",
-        lastName: "T1",
-        territory: "USA",
-        applePayCompatible: true,
-      },
-    ]);
-    expect(page.nextUrl).toBe("https://api/next");
-  });
-
-  it("renders empty values for absent attributes and treats a null next link as exhausted", () => {
-    const page = Effect.runSync(
-      decodeSandboxTestersV2Page({
-        data: [{ type: "sandboxTesters", id: "bare" }],
-        links: { next: null },
-      }),
-    );
-    expect(page.testers).toStrictEqual([
-      {
-        id: "bare",
-        email: "",
-        firstName: "",
-        lastName: "",
-        territory: null,
-        applePayCompatible: false,
-      },
-    ]);
-    expect(page.nextUrl).toBeUndefined();
-  });
-
-  it("fails on an unexpected response shape", () => {
-    expect(() => Effect.runSync(decodeSandboxTestersV2Page("not json:api"))).toThrow(
-      /unexpected response shape/,
-    );
-  });
-});
-
 // ── Pagination against a scripted fetch (real ES256 key, real JWT) ───────────
 
 const P8_PEM = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({
@@ -82,6 +33,48 @@ const credentials = { keyId: "KEY123", issuerId: "ISSUER-UUID", p8Pem: P8_PEM };
 const json = (status: number, body: unknown): Response => Response.json(body, { status });
 
 describe(listSandboxTestersV2, () => {
+  const listFrom = async (body: unknown) =>
+    Effect.runPromise(listSandboxTestersV2({ credentials, fetchFn: async () => json(200, body) }));
+
+  it("maps v2 attributes onto the cookie-path view shape, ignoring v2-only extras", async () => {
+    const testers = await listFrom({
+      data: [v2Tester("t1", "one@example.com")],
+      links: { self: "https://api/self" },
+      meta: { paging: { total: 1, limit: 200 } },
+    });
+    expect(testers).toStrictEqual([
+      {
+        id: "t1",
+        email: "one@example.com",
+        firstName: "Test",
+        lastName: "T1",
+        territory: "USA",
+        applePayCompatible: true,
+      },
+    ]);
+  });
+
+  it("renders empty values for absent attributes and treats a null next link as exhausted", async () => {
+    const testers = await listFrom({
+      data: [{ type: "sandboxTesters", id: "bare" }],
+      links: { next: null },
+    });
+    expect(testers).toStrictEqual([
+      {
+        id: "bare",
+        email: "",
+        firstName: "",
+        lastName: "",
+        territory: null,
+        applePayCompatible: false,
+      },
+    ]);
+  });
+
+  it("fails on an unexpected response shape", async () => {
+    await expect(listFrom("not json:api")).rejects.toThrow(/unexpected response shape/u);
+  });
+
   it("requests limit=200 with a Bearer JWT and drains every page via links.next", async () => {
     const calls: { url: string; authorization: string | undefined }[] = [];
     const page2Url = "https://api.appstoreconnect.apple.com/v2/sandboxTesters?cursor=abc&limit=200";

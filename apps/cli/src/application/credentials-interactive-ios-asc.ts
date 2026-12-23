@@ -1,23 +1,25 @@
-import { Console, Effect, Ref } from "effect";
+import { Effect, Ref } from "effect";
 
-import {
-  distributionCertChoice,
-  iosCertificatesOnly,
-  makeAppleTeamLabeler,
-} from "../lib/credential-choices";
+import { iosCertificateNoun, iosCertificateTypeFor } from "../lib/apple-certificate-type";
+import { distributionCertChoice, makeAppleTeamLabeler } from "../lib/credential-choices";
 import { IOS_DISTRIBUTION_TO_TYPE } from "../lib/credentials-downloader";
 import {
   ascKeyRequestContext,
-  generateAndUploadDistributionCertificate,
   generateAndUploadProvisioningProfile,
-  listDistributionCerts,
-  revokeDistributionCert,
 } from "../lib/credentials-generator-apple";
 import { MissingCredentialsError } from "../lib/exit-codes";
 import { upsertIosBundleConfiguration } from "../lib/ios-bundle-config-upsert";
-import { promptConfirm, promptMultiSelect, promptSelect } from "../lib/prompts";
+import {
+  iosCertificatesOfKind,
+  printHiddenDevelopmentCertificateHint,
+} from "../lib/ios-certificates-of-kind";
+import { printHuman } from "../lib/output";
+import { promptConfirm, promptSelect } from "../lib/prompts";
+import { isProfileUsable } from "../lib/provisioning-profile-expiry";
 import { createAscKeyViaLogin } from "./asc-key-resolve";
+import { issueCertificate } from "./certificate-issue";
 
+import type { IosCertificateType } from "../lib/apple-certificate-type";
 import type { IosDistribution } from "../lib/build-profile";
 import type { ApiClient } from "../services/api-client";
 
@@ -25,6 +27,8 @@ export interface IosSetupInput {
   readonly projectId: string;
   readonly bundleIdentifier: string;
   readonly distribution: IosDistribution;
+  /** The bundle is an App Clip, whose App ID has to exist already. */
+  readonly appClip?: boolean | undefined;
 }
 
 export type DistributionTypeValue =
@@ -37,103 +41,100 @@ export interface IosSetupContext {
   readonly distributionType: DistributionTypeValue;
 }
 
-const interactiveCertLimitRecover = (api: ApiClient, ascApiKeyId: string) =>
-  Effect.gen(function* () {
-    yield* Console.log("");
-    yield* Console.log(
-      "Apple reports the certificate limit was hit (max 3 distribution certs per team).",
-    );
-    const context = yield* ascKeyRequestContext(api, ascApiKeyId);
-    const certs = yield* listDistributionCerts(context, "IOS_DISTRIBUTION");
-    if (certs.length === 0) {
-      return yield* new MissingCredentialsError({
-        message:
-          "Apple says the certificate limit is hit but no existing certificates were returned.",
-        hint: "Try again later or check the Apple Developer portal.",
-      });
-    }
-    const toRevoke = yield* promptMultiSelect<string>(
-      "Select one or more certificates to revoke before retrying",
-      certs.map((entry) => ({
-        value: entry.developerPortalIdentifier,
-        label: `${entry.serialNumber.slice(0, 12)}… (${entry.displayName || entry.certificateType}, exp ${entry.expirationDate.slice(0, 10)})`,
-      })),
-      { required: true },
-    );
-    yield* Effect.forEach(toRevoke, (id) => revokeDistributionCert(context, id), {
-      concurrency: "unbounded",
-    });
-    yield* Console.log(`Revoked ${toRevoke.length} certificate(s); retrying generation...`);
-    return undefined;
-  });
+export interface IosCertificateRequest {
+  /** What the profile about to use the certificate needs (`iosCertificateTypeFor`). */
+  readonly certificateType: IosCertificateType;
+  /**
+   * Internal id of the only Apple team that will do: that of the bundle
+   * configuration being changed. Omit when any team is fine.
+   */
+  readonly appleTeamId?: string;
+}
 
-const generateDistributionCertInteractive = (api: ApiClient) =>
+const generateIosCertInteractive = (api: ApiClient, request: IosCertificateRequest) =>
   Effect.gen(function* () {
     const ascKeys = yield* api.ascApiKeys.list();
-    const teamAscKeys = ascKeys.items.filter((key) => key.appleTeamId !== null);
+    const teamAscKeys = ascKeys.items.filter(
+      (key) =>
+        key.appleTeamId !== null &&
+        (request.appleTeamId === undefined || key.appleTeamId === request.appleTeamId),
+    );
     if (teamAscKeys.length === 0) {
       return yield* new MissingCredentialsError({
-        message: "No ASC API key linked to an Apple team in this organization.",
-        hint: "Upload an ASC API key with a team assignment via the dashboard, then retry.",
+        message:
+          request.appleTeamId === undefined
+            ? "No ASC API key linked to an Apple team in this organization."
+            : "No ASC API key linked to the Apple team of this bundle configuration.",
+        hint: "Create one with `credentials generate asc-key`, or import a .p8 with `credentials upload-asc-key --apple-team-identifier <team id>`, then retry. A key stored without its Team ID cannot issue certificates.",
       });
     }
     const ascKeyId = yield* promptSelect<string>(
       "Select an ASC API key to issue the certificate against",
       teamAscKeys.map((key) => ({ value: key.id, label: `${key.name} (${key.keyId})` })),
     );
-    yield* Console.log("Requesting a distribution certificate from Apple...");
+    yield* printHuman(`Requesting a ${iosCertificateNoun(request.certificateType)} from Apple...`);
     const context = yield* ascKeyRequestContext(api, ascKeyId);
-    const generate = generateAndUploadDistributionCertificate(api, { context });
-    return yield* generate.pipe(
-      Effect.catchTag("CertificateLimitError", () =>
-        interactiveCertLimitRecover(api, ascKeyId).pipe(Effect.flatMap(() => generate)),
-      ),
-    );
+    return yield* issueCertificate(api, context, request.certificateType);
   });
 
-const chooseIosCertificateId = (api: ApiClient) =>
+const GENERATE_NEW = "__generate__";
+
+const chooseIosCertificateId = (api: ApiClient, request: IosCertificateRequest) =>
   Effect.gen(function* () {
-    const listing = yield* api.appleDistributionCertificates.list();
-    const certs = { items: iosCertificatesOnly(listing.items) };
-    if (certs.items.length === 0) {
-      yield* Console.log("No distribution certificate found in this organization.");
+    const noun = iosCertificateNoun(request.certificateType);
+    const { items } = yield* api.appleDistributionCertificates.list();
+    const { matching: certs, mayHideDevelopment } = yield* iosCertificatesOfKind(
+      api,
+      items.filter(
+        (cert) => request.appleTeamId === undefined || cert.appleTeamId === request.appleTeamId,
+      ),
+      request.certificateType,
+    );
+    if (certs.length === 0) {
+      yield* printHuman(
+        `No ${noun} found in this organization${request.appleTeamId === undefined ? "" : " for this bundle's Apple team"}.`,
+      );
+      if (mayHideDevelopment) {
+        yield* printHiddenDevelopmentCertificateHint;
+      }
       const choice = yield* promptSelect<"generate" | "abort">("How would you like to proceed?", [
-        { value: "generate", label: "Generate a new distribution certificate" },
+        { value: "generate", label: `Generate a new ${noun}` },
         { value: "abort", label: "Abort — I'll upload one manually" },
       ]);
       if (choice === "abort") {
         return yield* new MissingCredentialsError({
-          message: "Build aborted — no distribution certificate available.",
-          hint: "Run `better-update credentials generate distribution-certificate --asc-key-id <id>` or upload via the dashboard.",
+          message: `Aborted — no ${noun} available.`,
+          hint: `Run \`better-update credentials generate distribution-certificate --type ${request.certificateType === "IOS_DEVELOPMENT" ? "development" : "distribution"} --asc-key-id <id>\` or upload via the dashboard.`,
         });
       }
-      const created = yield* generateDistributionCertInteractive(api);
-      return created.id;
+      return (yield* generateIosCertInteractive(api, request)).id;
     }
     const teamLabel = makeAppleTeamLabeler((yield* api.appleTeams.list()).items);
-    const choice = yield* promptSelect<string>(
-      "Select a distribution certificate (or 'generate' for a fresh one)",
-      [
-        { value: "__generate__", label: "Generate a new distribution certificate" },
-        ...certs.items.map((cert) => distributionCertChoice(cert, teamLabel(cert.appleTeamId))),
-      ],
-    );
-    if (choice === "__generate__") {
-      const created = yield* generateDistributionCertInteractive(api);
-      return created.id;
-    }
-    return choice;
+    const choice = yield* promptSelect<string>(`Select a ${noun} (or 'generate' for a fresh one)`, [
+      { value: GENERATE_NEW, label: `Generate a new ${noun}` },
+      ...certs.map((cert) => distributionCertChoice(cert, teamLabel(cert.appleTeamId))),
+    ]);
+    return choice === GENERATE_NEW ? (yield* generateIosCertInteractive(api, request)).id : choice;
   });
 
-export const pickIosCertificate = (api: ApiClient) =>
+export const pickIosCertificate = (api: ApiClient, request: IosCertificateRequest) =>
   Effect.gen(function* () {
-    const chosenId = yield* chooseIosCertificateId(api);
+    const chosenId = yield* chooseIosCertificateId(api, request);
     const refreshed = yield* api.appleDistributionCertificates.list();
-    const cert = iosCertificatesOnly(refreshed.items).find((entry) => entry.id === chosenId);
+    const cert = refreshed.items.find((entry) => entry.id === chosenId);
     if (cert === undefined) {
       return yield* new MissingCredentialsError({
         message: "Selected certificate not found after generation.",
         hint: "Retry.",
+      });
+    }
+    // The server accepts a certificate of another team on update, and then every
+    // build with this configuration fails.
+    if (request.appleTeamId !== undefined && cert.appleTeamId !== request.appleTeamId) {
+      return yield* new MissingCredentialsError({
+        message:
+          "The certificate belongs to a different Apple team than this bundle configuration.",
+        hint: "Delete the existing bundle configuration via the dashboard before retrying with a different team.",
       });
     }
     return { certId: chosenId, cert };
@@ -162,13 +163,14 @@ export const pickIosAscKey = (api: ApiClient, appleTeamId: string) =>
         if (onTeam) {
           return created.id;
         }
-        yield* Console.log(
+        yield* printHuman(
           `The created key ${created.keyId} belongs to a different Apple team than this certificate.`,
         );
       }
+      const teamLabel = makeAppleTeamLabeler((yield* api.appleTeams.list()).items);
       return yield* new MissingCredentialsError({
-        message: `No ASC API key linked to Apple team ${appleTeamId}.`,
-        hint: "Create one with `credentials generate asc-key`, or import an existing .p8 with `credentials upload-asc-key`, then retry.",
+        message: `No ASC API key linked to Apple team ${teamLabel(appleTeamId)}.`,
+        hint: "Create one with `credentials generate asc-key`, or import an existing .p8 with `credentials upload-asc-key --apple-team-identifier <team id>`, then retry.",
       });
     }
     return yield* promptSelect<string>(
@@ -183,42 +185,63 @@ const generateProvisioningProfileForBundle = (
   ctx: IosSetupContext,
 ) =>
   Effect.gen(function* () {
-    yield* Console.log("Generating provisioning profile via App Store Connect API...");
+    yield* printHuman("Generating provisioning profile via App Store Connect API...");
     const context = yield* ascKeyRequestContext(api, ctx.ascKeyId);
     const generated = yield* generateAndUploadProvisioningProfile(api, {
       context,
       distributionCertificateId: ctx.certId,
       bundleIdentifier: input.bundleIdentifier,
       distributionType: ctx.distributionType,
+      appClip: input.appClip,
     });
     return generated.id;
   });
 
+/**
+ * A provisioning profile for the certificate in `ctx`: a stored one, or a new
+ * one from Apple. Stored profiles issued for another certificate, or about to
+ * expire, are left out: the server would bind them, and the build would only
+ * fail at signing. An uploaded profile records no certificate, so it is offered
+ * but not suggested.
+ */
 export const resolveIosProfileId = (api: ApiClient, input: IosSetupInput, ctx: IosSetupContext) =>
   Effect.gen(function* () {
-    const profiles = yield* api.appleProvisioningProfiles.list({ query: {} });
-    const matching = profiles.items.filter(
+    const { items } = yield* api.appleProvisioningProfiles.list({
+      query: {
+        bundleIdentifier: input.bundleIdentifier,
+        distributionType: ctx.distributionType,
+      },
+    });
+    const usable = items.filter(
       (profile) =>
-        profile.bundleIdentifier === input.bundleIdentifier &&
-        profile.distributionType === ctx.distributionType &&
-        profile.appleTeamId === ctx.cert.appleTeamId,
+        profile.appleTeamId === ctx.cert.appleTeamId && isProfileUsable(profile.validUntil),
     );
-    if (matching.length === 0) {
+    const matching = usable.filter(
+      (profile) => profile.appleDistributionCertificateId === ctx.certId,
+    );
+    const unknown = usable.filter((profile) => profile.appleDistributionCertificateId === null);
+    if (matching.length === 0 && unknown.length === 0) {
       return yield* generateProvisioningProfileForBundle(api, input, ctx);
     }
     const useExisting = yield* promptConfirm(
       `Reuse an existing ${input.distribution} profile for ${input.bundleIdentifier}?`,
-      { initialValue: true },
+      { initialValue: matching.length > 0 },
     );
     if (!useExisting) {
       return yield* generateProvisioningProfileForBundle(api, input, ctx);
     }
     return yield* promptSelect<string>(
       "Select a provisioning profile",
-      matching.map((profile) => ({
-        value: profile.id,
-        label: profile.profileName ?? profile.developerPortalIdentifier ?? profile.id,
-      })),
+      [...matching, ...unknown].map((profile) => {
+        const name = profile.profileName ?? profile.developerPortalIdentifier ?? profile.id;
+        return {
+          value: profile.id,
+          label:
+            profile.appleDistributionCertificateId === null
+              ? `${name} (uploaded, certificate unknown)`
+              : name,
+        };
+      }),
     );
   });
 
@@ -239,23 +262,23 @@ export const setupIosViaAscKey = (
   reuse?: Ref.Ref<AscSetupReuse | null>,
 ) =>
   Effect.gen(function* () {
+    const distributionType = IOS_DISTRIBUTION_TO_TYPE[input.distribution];
     const cached = reuse === undefined ? null : yield* Ref.get(reuse);
     if (cached !== null) {
-      yield* Console.log(
-        "Reusing the distribution certificate and ASC API key picked for the previous target.",
-      );
+      yield* printHuman("Reusing the certificate and ASC API key picked for the previous target.");
     }
     const picked =
       cached ??
       (yield* Effect.gen(function* () {
-        const { certId, cert } = yield* pickIosCertificate(api);
+        const { certId, cert } = yield* pickIosCertificate(api, {
+          certificateType: iosCertificateTypeFor(distributionType),
+        });
         const ascKeyId = yield* pickIosAscKey(api, cert.appleTeamId);
         return { certId, appleTeamId: cert.appleTeamId, ascKeyId } satisfies AscSetupReuse;
       }));
     if (reuse !== undefined) {
       yield* Ref.set(reuse, picked);
     }
-    const distributionType = IOS_DISTRIBUTION_TO_TYPE[input.distribution];
     const ctx: IosSetupContext = {
       certId: picked.certId,
       cert: { appleTeamId: picked.appleTeamId },

@@ -1,13 +1,13 @@
 import { Console, Effect } from "effect";
 
 import { readAppMetaOptional, readProjectId } from "../lib/project-link";
-import { promptSelect } from "../lib/prompts";
+import { promptSelect, requireInteractive } from "../lib/prompts";
 import { apiClient } from "../services/api-client";
 import { CliRuntime } from "../services/cli-runtime";
 import { androidMenu } from "./credentials-manager-android";
 import { iosMenu } from "./credentials-manager-ios";
 import { macosMenu } from "./credentials-manager-macos";
-import { announce, EXIT, safePrompt } from "./credentials-manager-shared";
+import { announce, BACK, EXIT, safePrompt } from "./credentials-manager-shared";
 
 import type { MenuEffect, WizardContext } from "./credentials-manager-shared";
 
@@ -22,7 +22,7 @@ const mainMenu = (ctx: WizardContext): MenuEffect =>
         { value: EXIT, label: "Exit" },
       ]),
     );
-    if (choice === EXIT) {
+    if (choice === EXIT || choice === BACK) {
       return;
     }
     if (choice === "ios") {
@@ -36,6 +36,10 @@ const mainMenu = (ctx: WizardContext): MenuEffect =>
   });
 
 export const runCredentialsManager = Effect.gen(function* () {
+  yield* requireInteractive(
+    "The credentials manager",
+    "Use the `better-update credentials` subcommands instead, such as `list`, `upload`, `generate` or `configure`, or run it from a terminal.",
+  );
   const api = yield* apiClient;
   const runtime = yield* CliRuntime;
   const cwd = yield* runtime.cwd;

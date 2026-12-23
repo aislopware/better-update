@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 
 import { asRecord } from "@better-update/type-guards";
-import { Console, Effect, Ref } from "effect";
+import { Effect, Ref } from "effect";
 
 import { keystoreChoice } from "../lib/credential-choices";
 import { IOS_DISTRIBUTION_TO_TYPE } from "../lib/credentials-downloader";
@@ -15,7 +15,12 @@ import { setupIosViaAscKey } from "./credentials-interactive-ios-asc";
 import { regenerateProvisioningProfile } from "./credentials-interactive-profile";
 
 import type { ApiClient } from "../services/api-client";
-import type { AppleIdSetupReuse, IosSetupPath } from "./credentials-interactive-apple-id";
+import type {
+  AppleIdSetupMemo,
+  AppleIdSetupReuse,
+  AppleLogin,
+  IosSetupPath,
+} from "./credentials-interactive-apple-id";
 import type { AscSetupReuse, IosSetupInput } from "./credentials-interactive-ios-asc";
 import type { AscBindingMemo } from "./credentials-interactive-profile";
 
@@ -74,7 +79,7 @@ const randomKeystoreSecret = () => randomBytes(24).toString("base64url");
 
 const generateKeystoreAuto = (api: ApiClient, applicationIdentifier: string) =>
   Effect.gen(function* () {
-    yield* Console.log("Generating a new Android Keystore...");
+    yield* printHuman("Generating a new Android Keystore...");
     const created = yield* generateAndUploadKeystore(api, {
       keyAlias: "upload",
       storePassword: randomKeystoreSecret(),
@@ -92,7 +97,7 @@ const generateKeystoreInteractive = (api: ApiClient) =>
     const keyPassword = yield* promptPassword("Key password");
     const commonName = yield* promptText("Common name (CN)", { placeholder: "Your App" });
     const organization = yield* promptText("Organization (O)", { placeholder: "Your Company" });
-    yield* Console.log("Generating keystore with keytool...");
+    yield* printHuman("Generating keystore with keytool...");
     const created = yield* generateAndUploadKeystore(api, {
       keyAlias: alias,
       storePassword,
@@ -159,8 +164,8 @@ const bindAndroidKeystore = (api: ApiClient, appId: string, keystoreId: string) 
 
 const setupAndroidInteractive = (api: ApiClient, input: AndroidSetupInput) =>
   Effect.gen(function* () {
-    yield* Console.log("");
-    yield* Console.log(
+    yield* printHuman("");
+    yield* printHuman(
       `No Android build credentials configured for ${input.applicationIdentifier}.`,
     );
 
@@ -187,7 +192,7 @@ const setupAndroidInteractive = (api: ApiClient, input: AndroidSetupInput) =>
       : pickExistingKeystore(api);
 
     yield* bindAndroidKeystore(api, appId, keystoreId);
-    yield* Console.log("Android build credentials configured.");
+    yield* printHuman("Android build credentials configured.");
     return undefined;
   });
 
@@ -208,10 +213,9 @@ const ensureAndroidCredentialsAvailable = (api: ApiClient, input: AndroidSetupIn
  * the same for every bundle, so ask once and reuse — only the per-bundle
  * provisioning-profile questions repeat.
  */
-export interface IosSetupSession extends AscBindingMemo {
+export interface IosSetupSession extends AscBindingMemo, AppleIdSetupMemo {
   readonly path: Ref.Ref<IosSetupPath | null>;
   readonly asc: Ref.Ref<AscSetupReuse | null>;
-  readonly appleId: Ref.Ref<AppleIdSetupReuse | null>;
 }
 
 export const makeIosSetupSession: Effect.Effect<IosSetupSession> = Effect.all({
@@ -220,7 +224,40 @@ export const makeIosSetupSession: Effect.Effect<IosSetupSession> = Effect.all({
   appleId: Ref.make<AppleIdSetupReuse | null>(null),
   bindChoiceByTeam: Ref.make<ReadonlyMap<string, string | null>>(new Map()),
   ascKeyOfferSettled: Ref.make(false),
+  appleLogin: Ref.make<AppleLogin | null>(null),
 });
+
+/**
+ * Take the shared answers from a bundle that already has credentials, unless
+ * the user has given them this run. A build signs every target with the main
+ * app's certificate, so an extension bound to another one cannot be signed.
+ */
+const seedSetupSession = (
+  session: IosSetupSession,
+  context: {
+    readonly distributionCertificateId: string;
+    readonly appleTeamId: string;
+    readonly ascApiKeyId: string | null;
+  },
+) =>
+  Effect.gen(function* () {
+    if ((yield* Ref.get(session.path)) !== null) {
+      return;
+    }
+    const { distributionCertificateId: certId, appleTeamId, ascApiKeyId } = context;
+    if (ascApiKeyId === null) {
+      // The organization has no key of this Apple team, which leaves the Apple ID.
+      yield* Ref.set(session.path, "apple-id");
+      yield* Ref.set(session.appleId, {
+        certId,
+        certAppleTeamId: appleTeamId,
+        ascApiKeyId: null,
+      });
+      return;
+    }
+    yield* Ref.set(session.path, "asc-key");
+    yield* Ref.set(session.asc, { certId, appleTeamId, ascKeyId: ascApiKeyId });
+  });
 
 export interface EnsureCredentialsOptions {
   readonly freezeCredentials: boolean;
@@ -255,8 +292,8 @@ export const ensureAndroidCredentials = (
 
 const setupIosInteractive = (api: ApiClient, input: IosSetupInput, session?: IosSetupSession) =>
   Effect.gen(function* () {
-    yield* Console.log("");
-    yield* Console.log(
+    yield* printHuman("");
+    yield* printHuman(
       `No iOS bundle configuration for ${input.bundleIdentifier} (${input.distribution}).`,
     );
     const remembered = session === undefined ? null : yield* Ref.get(session.path);
@@ -265,7 +302,7 @@ const setupIosInteractive = (api: ApiClient, input: IosSetupInput, session?: Ios
       yield* Ref.set(session.path, path);
     }
     if (path === "apple-id") {
-      return yield* setupIosViaAppleId(api, input, session?.appleId);
+      return yield* setupIosViaAppleId(api, input, session);
     }
     return yield* setupIosViaAscKey(api, input, session?.asc);
   });
@@ -303,7 +340,13 @@ export const ensureIosCredentials = (
     ),
     Effect.flatMap((resolved) =>
       Effect.gen(function* () {
-        if (resolved.platform !== "ios" || !resolved.profileStale) {
+        if (resolved.platform !== "ios") {
+          return undefined;
+        }
+        if (options.setupSession !== undefined) {
+          yield* seedSetupSession(options.setupSession, resolved.context);
+        }
+        if (!resolved.profileStale) {
           return undefined;
         }
         const mode = yield* InteractiveMode;
@@ -322,8 +365,6 @@ export const ensureIosCredentials = (
             hint: "Store one with `better-update credentials upload-asc-key`, or run `better-update credentials regenerate-profile --bundle <id> --distribution <type>` from an interactive terminal.",
           });
         }
-        // printHuman, not Console.log: this line now also runs on the headless
-        // path, where a raw stdout write would land inside a --json envelope.
         yield* printHuman(
           `Stale provisioning profile for ${input.bundleIdentifier} (device roster changed). Regenerating...`,
         );

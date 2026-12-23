@@ -2,6 +2,8 @@ import { it } from "@effect/vitest";
 import { Effect } from "effect";
 import forge from "node-forge";
 
+import { subjectText } from "./apple-cert-subject";
+import { extractMetadataFromP12 } from "./apple-cert-to-p12";
 import { inspectP12 } from "./pkcs12";
 
 // A real .p12 rather than a mocked parser: the fields this module reads
@@ -22,7 +24,16 @@ const makeP12 = (params: {
   cert.validity.notBefore = new Date("2026-01-01T00:00:00Z");
   cert.validity.notAfter = new Date("2027-01-01T00:00:00Z");
   cert.setSubject([
-    { name: "commonName", value: params.commonName },
+    {
+      name: "commonName",
+      value: params.commonName,
+      valueTagClass: forge.asn1.Type.UTF8 as unknown as forge.asn1.Class,
+    },
+    {
+      name: "organizationName",
+      value: "Société Exemple",
+      valueTagClass: forge.asn1.Type.UTF8 as unknown as forge.asn1.Class,
+    },
     { shortName: "OU", value: params.organizationalUnit },
     ...(params.uid === undefined ? [] : [{ type: "0.9.2342.19200300.100.1.1", value: params.uid }]),
   ]);
@@ -83,7 +94,33 @@ describe(inspectP12, () => {
     }),
   );
 
-  it.effect("fails with a validation error on the wrong password", () =>
+  it.effect("decodes names that are not ASCII", () =>
+    Effect.gen(function* () {
+      const commonName = "Apple Distribution: Société Exemple (ABCDE12345)";
+      const data = makeP12({ password: "pw", commonName, organizationalUnit: "ABCDE12345" });
+
+      const info = yield* inspectP12({ data, password: "pw" });
+      expect(info.signingIdentity).toBe(commonName);
+      expect(info.subject).toContain("O=Société Exemple");
+
+      const metadata = yield* extractMetadataFromP12({
+        p12Base64: data.toString("base64"),
+        password: "pw",
+      });
+      expect(metadata.commonName).toBe(commonName);
+      expect(metadata.appleTeamName).toBe("Société Exemple");
+    }),
+  );
+
+  it("keeps an unreadable name instead of failing on it", () => {
+    expect(subjectText({ value: "\u00FFx", valueTagClass: forge.asn1.Type.UTF8 })).toBe("\uFFFDx");
+    expect(subjectText({ value: "plain", valueTagClass: forge.asn1.Type.PRINTABLESTRING })).toBe(
+      "plain",
+    );
+    expect(subjectText(null)).toBeUndefined();
+  });
+
+  it.effect("fails on the wrong password without repeating it", () =>
     Effect.gen(function* () {
       const data = makeP12({
         password: "pw",
@@ -91,9 +128,22 @@ describe(inspectP12, () => {
         organizationalUnit: "ABCDE12345",
       });
 
-      const result = yield* Effect.result(inspectP12({ data, password: "not-the-password" }));
+      const password = "not-the-password";
+      const errors = [
+        yield* Effect.flip(inspectP12({ data, password })),
+        yield* Effect.flip(
+          extractMetadataFromP12({ p12Base64: data.toString("base64"), password }),
+        ),
+      ];
 
-      expect(result._tag).toBe("Failure");
+      expect(errors.map((error) => error._tag)).toStrictEqual([
+        "CredentialValidationError",
+        "CertParseError",
+      ]);
+      for (const { message } of errors) {
+        expect(message).toMatch(/^Failed to parse (?:P12|PKCS#12)/u);
+        expect(message).not.toContain(password);
+      }
     }),
   );
 });

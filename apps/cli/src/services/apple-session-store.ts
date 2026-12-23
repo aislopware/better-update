@@ -313,7 +313,9 @@ export const AppleSessionStoreLive = Layer.effect(
           return;
         }
         const normalized = index.active;
-        yield* deleteKeyring(keychainAccount(normalized));
+        // The account leaves the index below, so an entry that a plain delete
+        // cannot remove would keep a live session that nothing finds again.
+        yield* evictStaleKeyring(keychainAccount(normalized));
         yield* dropFromSessionsFile(normalized);
         yield* writeIndex({
           active: null,
@@ -325,13 +327,10 @@ export const AppleSessionStoreLive = Layer.effect(
         yield* ensureMigrated;
         const index = yield* readIndex;
         yield* Effect.forEach(
-          index.accounts,
-          (account) => deleteKeyring(keychainAccount(account)),
-          {
-            discard: true,
-          },
+          [...index.accounts.map(keychainAccount), LEGACY_KEYCHAIN_ACCOUNT],
+          evictStaleKeyring,
+          { discard: true },
         );
-        yield* deleteKeyring(LEGACY_KEYCHAIN_ACCOUNT);
         yield* removeFile(sessionsFile);
         yield* removeFile(legacySessionFile);
         yield* removeFile(indexFile);

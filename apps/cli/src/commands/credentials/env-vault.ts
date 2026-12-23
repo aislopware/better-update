@@ -2,7 +2,7 @@ import { Effect } from "effect";
 import { Command } from "effect/cli";
 
 import { rotateEnvVault } from "../../application/env-vault-rotation";
-import { printHuman, printKeyValue } from "../../lib/output";
+import { printHuman, printHumanKeyValue } from "../../lib/output";
 import { runCommand } from "../../lib/run-command";
 import { apiClient } from "../../services/api-client";
 
@@ -35,7 +35,7 @@ const statusHandler = Effect.fn(
       return { vaultExists: false };
     }
     const cutOver = vault.envVaultCutoverAt !== null;
-    yield* printKeyValue([
+    yield* printHumanKeyValue([
       ["Env vault", cutOver ? "separate (migrated)" : "shared with credentials vault"],
       ["Env vault version", cutOver ? String(vault.envVaultVersion) : "—"],
       ["Env rotation pending", vault.envRotationPending ? "yes" : "no"],

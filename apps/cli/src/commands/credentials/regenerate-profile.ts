@@ -1,15 +1,23 @@
-import { Effect } from "effect";
+import { Effect, Result } from "effect";
 import { Command, Flag } from "effect/cli";
 
 import {
   makeAscBindingMemo,
   regenerateProvisioningProfile,
 } from "../../application/credentials-interactive-profile";
-import { CredentialValidationError, MissingCredentialsError } from "../../lib/exit-codes";
+import { isAuthError } from "../../lib/auth-errors";
+import { describeFailure } from "../../lib/describe-failure";
+import {
+  AppleAuthError,
+  CredentialValidationError,
+  MissingCredentialsError,
+  PartialCompletionError,
+} from "../../lib/exit-codes";
 import { printHuman, printHumanKeyValue } from "../../lib/output";
 import { optionalFlag } from "../../lib/params";
 import { readAppMetaOptional, readProjectId } from "../../lib/project-link";
 import { runCommand } from "../../lib/run-command";
+import { printWarn } from "../../lib/warning-style";
 import { apiClient } from "../../services/api-client";
 import { CliRuntime } from "../../services/cli-runtime";
 
@@ -61,6 +69,44 @@ const regenerateOne = (
     return { bundleIdentifier, distribution, profile: created };
   });
 
+type Regenerated = Effect.Success<ReturnType<typeof regenerateOne>>;
+
+interface FailedBundle {
+  readonly bundleIdentifier: string;
+  readonly distribution: IosDistribution;
+  readonly error: unknown;
+}
+
+/** A refused login fails every other bundle too, after asking for it again each time. */
+const isRefusedLogin = (error: unknown) => isAuthError(error) || error instanceof AppleAuthError;
+
+const regenerationFailure = (
+  total: number,
+  regenerated: readonly Regenerated[],
+  failed: readonly FailedBundle[],
+) => {
+  const error = (failed.find((entry) => isRefusedLogin(entry.error)) ?? failed[0])?.error;
+  // Left as it is, `runCommand` logs in and runs the command again.
+  if (regenerated.length === 0 && isAuthError(error)) {
+    return error;
+  }
+  const summary = `Regenerated ${String(regenerated.length)} of ${String(total)} provisioning profile(s).`;
+  const names = failed.map((entry) => `${entry.bundleIdentifier} (${entry.distribution})`);
+  return new PartialCompletionError({
+    message: summary,
+    failure: error,
+    data: {
+      regenerated,
+      failed: failed.map((entry) => ({
+        bundleIdentifier: entry.bundleIdentifier,
+        distribution: entry.distribution,
+        message: describeFailure(entry.error),
+      })),
+    },
+    detail: `${summary} Failed: ${names.join(", ")}.`,
+  });
+};
+
 const regenerateAllForProject = (api: ApiClient, projectId: string) =>
   Effect.gen(function* () {
     const configs = yield* api.iosBundleConfigurations.list({ params: { projectId } });
@@ -77,13 +123,28 @@ const regenerateAllForProject = (api: ApiClient, projectId: string) =>
     // ask once and apply to every configuration on that team instead of
     // re-prompting per bundle.
     const memo = yield* makeAscBindingMemo;
-    type RegenerationResult = Effect.Success<ReturnType<typeof regenerateOne>>;
-    const regenerated: RegenerationResult[] = [];
+    const regenerated: Regenerated[] = [];
+    const failed: FailedBundle[] = [];
     for (const config of configs.items) {
       const distribution = distributionTypeToDistribution(config.distributionType);
       yield* printHuman("");
-      const one = yield* regenerateOne(api, projectId, config.bundleIdentifier, distribution, memo);
-      regenerated.push(one);
+      const { bundleIdentifier } = config;
+      const outcome = yield* Effect.result(
+        regenerateOne(api, projectId, bundleIdentifier, distribution, memo),
+      );
+      if (Result.isSuccess(outcome)) {
+        regenerated.push(outcome.success);
+      } else {
+        const error = outcome.failure;
+        failed.push({ bundleIdentifier, distribution, error });
+        yield* printWarn(`${bundleIdentifier} (${distribution}): ${describeFailure(error)}`);
+        if (isRefusedLogin(error)) {
+          break;
+        }
+      }
+    }
+    if (failed.length > 0) {
+      return yield* Effect.fail(regenerationFailure(configs.items.length, regenerated, failed));
     }
     return { regenerated };
   });

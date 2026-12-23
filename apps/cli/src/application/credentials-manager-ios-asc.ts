@@ -1,6 +1,7 @@
 import { compact } from "@better-update/type-guards";
 import { Console, Effect } from "effect";
 
+import { applePortalTeamId, promptOptionalAppleTeamId } from "../lib/apple-team-identifier";
 import {
   defaultAscApiKeyNickname,
   generateAndUploadAscApiKeyViaAppleId,
@@ -22,27 +23,37 @@ import {
 import type { AscApiKeyRole } from "../lib/credentials-generator-asc-key";
 import type { MenuEffect, WizardContext } from "./credentials-manager-shared";
 
-const uploadIosAscKey = (ctx: WizardContext) =>
+/** Store a downloaded `.p8`, linked to its Apple team: a key without one cannot issue anything. */
+const uploadAscKey = (ctx: WizardContext, defaultTeamRowId: string | null) =>
   Effect.gen(function* () {
     const keyId = (yield* promptText("ASC key ID (10 uppercase alphanumeric)"))
       .trim()
       .toUpperCase();
     const issuerId = yield* promptIssuerId();
+    const appleTeamIdentifier = yield* promptOptionalAppleTeamId(
+      "Apple Team ID (10 uppercase alphanumeric) — leave empty if unknown, but then the key cannot issue certificates or profiles",
+      yield* applePortalTeamId(ctx.api, defaultTeamRowId),
+    );
     const p8Path = yield* promptText("Path to the ASC AuthKey_XXXXXXXXXX.p8 file");
     const rawName = yield* promptText("Display name", { defaultValue: keyId });
-    const name = rawName.length === 0 ? keyId : rawName;
     const created = yield* uploadCredential(ctx.api, {
       platform: "ios",
       type: "asc-api-key",
-      name,
+      name: rawName.length === 0 ? keyId : rawName,
       filePath: p8Path,
       keyId,
-      ...compact({ issuerId }),
+      ...compact({ issuerId, appleTeamIdentifier }),
     });
-    yield* Console.log("ASC API key uploaded.");
+    yield* Console.log(`ASC API key ${keyId} uploaded.`);
+    return { id: created.id, keyId };
+  });
+
+const uploadIosAscKey = (ctx: WizardContext) =>
+  Effect.gen(function* () {
+    const created = yield* uploadAscKey(ctx, null);
     yield* printKeyValue([
       ["ID", created.id],
-      ["Key ID", keyId],
+      ["Key ID", created.keyId],
     ]);
   });
 
@@ -98,27 +109,6 @@ const bindIosAscKey = (ctx: WizardContext) =>
     return undefined;
   });
 
-const uploadNewAscKey = (ctx: WizardContext) =>
-  Effect.gen(function* () {
-    const keyId = (yield* promptText("ASC key ID (10 uppercase alphanumeric)"))
-      .trim()
-      .toUpperCase();
-    const issuerId = yield* promptIssuerId();
-    const p8Path = yield* promptText("Path to the ASC AuthKey_XXXXXXXXXX.p8 file");
-    const rawName = yield* promptText("Display name", { defaultValue: keyId });
-    const name = rawName.length === 0 ? keyId : rawName;
-    const created = yield* uploadCredential(ctx.api, {
-      platform: "ios",
-      type: "asc-api-key",
-      name,
-      filePath: p8Path,
-      keyId,
-      ...compact({ issuerId }),
-    });
-    yield* Console.log(`ASC API key ${keyId} uploaded.`);
-    return created.id;
-  });
-
 const setupProjectAscApiKey = (ctx: WizardContext) =>
   Effect.gen(function* () {
     const keys = yield* ctx.api.ascApiKeys.list();
@@ -151,7 +141,7 @@ const setupProjectAscApiKey = (ctx: WizardContext) =>
         return (yield* generateAscKeyViaAppleId(ctx)).id;
       }
       if (choice === "upload") {
-        return yield* uploadNewAscKey(ctx);
+        return (yield* uploadAscKey(ctx, config.appleTeamId)).id;
       }
       return yield* promptSelect<string>(
         "Select an ASC API key to bind",

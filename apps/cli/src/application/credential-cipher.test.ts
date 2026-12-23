@@ -189,4 +189,49 @@ describe("credential cipher", () => {
       }
     }),
   );
+
+  it.effect("refuses a credential whose server metadata was swapped", () =>
+    Effect.gen(function* () {
+      const vault = yield* makeVault;
+      const session = yield* openSession(buildApi(vault), vault.identity.privateKey);
+      const env = yield* sealForUpload({
+        session,
+        credentialType: "distribution-certificate",
+        metadata: { serialNumber: "ABC123" },
+        secret: { p12Base64: "AAAA" },
+      });
+
+      const error = yield* Effect.flip(
+        openFromDownload({
+          session,
+          credentialType: "distribution-certificate",
+          downloaded: { ...env, serialNumber: "OTHER" },
+        }),
+      );
+
+      expect(error.message).toBe("Server returned inconsistent metadata for this credential.");
+    }),
+  );
+
+  it.effect("ignores metadata the server leaves out or adds", () =>
+    Effect.gen(function* () {
+      const vault = yield* makeVault;
+      const session = yield* openSession(buildApi(vault), vault.identity.privateKey);
+      const secret = { p12Base64: "AAAA" };
+      const env = yield* sealForUpload({
+        session,
+        credentialType: "distribution-certificate",
+        metadata: { serialNumber: "ABC123", label: "release" },
+        secret,
+      });
+
+      const opened = yield* openFromDownload({
+        session,
+        credentialType: "distribution-certificate",
+        downloaded: { ...env, serialNumber: "ABC123", label: null, addedLater: "value" },
+      });
+
+      expect(opened).toStrictEqual(secret);
+    }),
+  );
 });

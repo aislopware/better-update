@@ -6,14 +6,14 @@ import { getActiveOrgId } from "./credential-cipher";
 import {
   grantEnvRecipientIdempotent,
   orgHasCutOver,
+  toEnvRecipient,
   unlockEnvVaultKeyInteractive,
 } from "./env-vault-access";
 import { activeRecipient } from "./identity";
 import {
   VAULT_NOT_RECIPIENT_GUIDANCE,
   VAULT_NOT_SET_UP_GUIDANCE,
-  forgetCachedVaultKey,
-  grantRecipient,
+  grantRecipientIdempotent,
   orgVaultExists,
   unlockVaultKeyInteractive,
 } from "./vault-access";
@@ -124,23 +124,15 @@ const findKey = (api: ApiClient, keyId: string | null) =>
 
 /**
  * Wrap the credentials-vault key to the robot's machine key. The key comes
- * from the cache {@link prepareRobotGrant} just filled. A `Conflict` means the
- * vault rotated since that key was cached (on another device): forget it,
- * unlock the current version, and try once more.
+ * from the unlock {@link prepareRobotGrant} just did.
  */
 export const grantRobotVault = (api: ApiClient, session: RobotGrantSession, keyId: string | null) =>
-  Effect.gen(function* () {
-    const target = yield* findKey(api, keyId);
-    const grantOnce = unlockVaultKeyInteractive(api, { orgId: session.orgId }).pipe(
-      Effect.flatMap((vault) => grantRecipient({ api, vault, target })),
-    );
-    yield* grantOnce.pipe(
-      Effect.catchTag("Conflict", () =>
-        forgetCachedVaultKey(session.orgId).pipe(Effect.andThen(grantOnce)),
-      ),
-    );
-  });
+  findKey(api, keyId).pipe(
+    Effect.flatMap((target) => grantRecipientIdempotent({ api, orgId: session.orgId, target })),
+  );
 
 /** Wrap the env-vault key to the robot's machine key (post-cutover orgs only). */
 export const grantRobotEnvVault = (api: ApiClient, keyId: string | null) =>
-  findKey(api, keyId).pipe(Effect.flatMap((target) => grantEnvRecipientIdempotent(api, target)));
+  findKey(api, keyId).pipe(
+    Effect.flatMap((target) => grantEnvRecipientIdempotent(api, toEnvRecipient(target))),
+  );

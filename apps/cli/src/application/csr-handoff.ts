@@ -27,6 +27,7 @@ import {
 } from "../lib/apple-csr";
 import { uploadAppleCertificate } from "../lib/credentials-apple-certificate";
 import { CredentialValidationError } from "../lib/exit-codes";
+import { formatCause } from "../lib/format-error";
 import { CliRuntime } from "../services/cli-runtime";
 
 import type { ApiClient } from "../services/api-client";
@@ -87,14 +88,27 @@ export const createPendingRequest = (params: {
       createdAt: new Date().toISOString(),
       csrPath: params.csrPath,
     };
-    yield* Effect.promise(async () => {
-      await mkdir(dir, { recursive: true, mode: 0o700 });
-      await chmod(dir, 0o700);
-      await writeFile(keyFile(dir, request.publicKeyFingerprint), request.privateKeyPem, {
-        mode: 0o600,
-      });
-      await writeFile(metaFile(dir, request.publicKeyFingerprint), `${JSON.stringify(meta)}\n`);
-      await writeFile(params.csrPath, request.csrPem);
+    // First, so a bad --output leaves no key or pending entry behind.
+    yield* Effect.tryPromise({
+      try: async () => writeFile(params.csrPath, request.csrPem),
+      catch: (cause) =>
+        new CredentialValidationError({
+          message: `Could not write the signing request to ${params.csrPath}: ${formatCause(cause)}`,
+        }),
+    });
+    yield* Effect.tryPromise({
+      try: async () => {
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        await chmod(dir, 0o700);
+        await writeFile(keyFile(dir, request.publicKeyFingerprint), request.privateKeyPem, {
+          mode: 0o600,
+        });
+        await writeFile(metaFile(dir, request.publicKeyFingerprint), `${JSON.stringify(meta)}\n`);
+      },
+      catch: (cause) =>
+        new CredentialValidationError({
+          message: `Could not store the private key in ${dir}, so the request at ${params.csrPath} cannot be used: ${formatCause(cause)}`,
+        }),
     });
     return {
       fingerprint: request.publicKeyFingerprint,
@@ -131,7 +145,13 @@ export const importIssuedCertificate = (
 ) =>
   Effect.gen(function* () {
     const certificate = yield* readCertificate(
-      yield* Effect.promise(async () => readFile(params.cerPath)),
+      yield* Effect.tryPromise({
+        try: async () => readFile(params.cerPath),
+        catch: (cause) =>
+          new CredentialValidationError({
+            message: `Could not read the certificate at ${params.cerPath}: ${formatCause(cause)}`,
+          }),
+      }),
     );
     const fingerprint = publicKeyFingerprint(certificate.publicKey);
     const dir = yield* pendingDir;

@@ -1,9 +1,9 @@
-/* eslint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-member-access, typescript/no-unsafe-type-assertion -- @expo/pkcs12 exports declare node-forge cert shapes as `any`; this file is the narrowing boundary that produces the typed P12Info for the rest of the CLI */
+/* eslint-disable typescript/no-unsafe-argument, typescript/no-unsafe-type-assertion -- @expo/pkcs12 exports declare node-forge cert shapes as `any`; this file is the narrowing boundary that produces the typed P12Info for the rest of the CLI */
 
 import { getFormattedSerialNumber, getX509Certificate, parsePKCS12 } from "@expo/pkcs12";
 import { Effect } from "effect";
 
-import { readDeveloperIdIdentifier } from "./apple-cert-subject";
+import { readDeveloperIdIdentifier, subjectText } from "./apple-cert-subject";
 import { certificateTypeFromCommonName } from "./apple-certificate-type";
 import { CredentialValidationError } from "./exit-codes";
 
@@ -65,27 +65,21 @@ export const inspectP12 = (params: {
         name?: string | undefined;
         type?: string | undefined;
         value: unknown;
+        valueTagClass?: unknown;
       }[];
       const subjectParts: string[] = attrs.map((attr) => {
-        const label = attr.shortName ?? attr.name;
-        if (label === undefined) {
-          return `(unknown)=${String(attr.value)}`;
-        }
-        return `${label}=${String(attr.value)}`;
+        const label = attr.shortName ?? attr.name ?? "(unknown)";
+        return `${label}=${subjectText(attr) ?? String(attr.value)}`;
       });
       const subject = subjectParts.join(", ");
 
-      const issuerCNValue = cert.issuer.getField("CN")?.value;
-      const issuerCN = typeof issuerCNValue === "string" ? issuerCNValue : undefined;
-      const issuerOUValue = cert.issuer.getField("OU")?.value;
-      const issuerOrgUnit = typeof issuerOUValue === "string" ? issuerOUValue : undefined;
+      const issuerCN = subjectText(cert.issuer.getField("CN"));
+      const issuerOrgUnit = subjectText(cert.issuer.getField("OU"));
 
       // Signing identity = Common Name from subject, e.g. "Apple Distribution: Name (TEAMID)"
-      const cnValue = cert.subject.getField("CN")?.value;
-      const cn = typeof cnValue === "string" ? cnValue : undefined;
+      const cn = subjectText(cert.subject.getField("CN"));
       const signingIdentity = cn ?? subject;
-      const orgUnitValue = cert.subject.getField("OU")?.value;
-      const orgUnit = typeof orgUnitValue === "string" ? orgUnitValue : undefined;
+      const orgUnit = subjectText(cert.subject.getField("OU"));
 
       const teamId = extractTeamId({ signingIdentity, orgUnit });
 

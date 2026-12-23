@@ -3,14 +3,19 @@ import { compact } from "@better-update/type-guards";
 // `ApiKeyType`/`UserRole` enums are read off the default import (see
 // credentials-generator-apple-id.ts for the rationale).
 import AppleUtils from "@expo/apple-utils";
-import { FileSystem, Effect, Schedule } from "effect";
+import { Effect, Schedule } from "effect";
 
 import {
   openVaultSessionInteractive,
   sealForUpload,
   toUploadEnvelope,
 } from "../application/credential-cipher";
+import { rescueUnstoredKey } from "./credential-rescue";
 import { AppleIdGenerateFailedError, messageOf, wrap } from "./credentials-generator-apple";
+import {
+  requireDeletableStoredCopy,
+  requireSessionOnTeam,
+} from "./credentials-generator-apple-revoke";
 import { autoBindProjectId } from "./project-link";
 
 import type { ApiClient } from "../services/api-client";
@@ -93,18 +98,6 @@ const downloadAscKeyWithRetry = (key: AppleUtils.ApiKey) =>
     ),
   );
 
-// Best-effort rescue: persist the one-shot `.p8` next to the user so a created-but-
-// unstored key is recoverable. Apple only lets a key be downloaded once, so once the
-// in-memory copy is gone the key is dead weight occupying a team slot. Mirrors the
-// APNs generator's orphan guard.
-const writeRescueP8 = (keyId: string, p8Pem: string) =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const filePath = `AuthKey_${keyId}.p8`;
-    yield* fs.writeFileString(filePath, p8Pem, { mode: 0o600 });
-    return filePath;
-  });
-
 export interface GenerateAscApiKeyViaAppleIdInput {
   readonly context: AppleUtils.RequestContext;
   /** 10-char Apple Developer Team ID, stored as the key's team identifier. */
@@ -136,6 +129,8 @@ export const generateAndUploadAscApiKeyViaAppleId = (
 ) =>
   Effect.gen(function* () {
     const ctx = input.context;
+    // Before the key exists, so a wrong passphrase costs nothing on Apple's side.
+    const session = yield* openVaultSessionInteractive(api);
 
     const key = yield* wrap("apple-create-asc-key", async () =>
       AppleUtils.ApiKey.createAsync(ctx, {
@@ -153,10 +148,9 @@ export const generateAndUploadAscApiKeyViaAppleId = (
     // dashboard Identifier column reads like the key's name in App Store Connect.
     const displayName = input.name ?? clampAscApiKeyNickname(input.nickname);
 
-    // Everything past the one-shot download (issuer lookup, vault unlock, seal,
-    // upload) failing leaves an orphaned key on Apple that can never be re-downloaded.
-    // Rescue the `.p8` to disk and tell the user how to re-import it.
-    const persist = Effect.gen(function* () {
+    // Everything past the one-shot download (issuer lookup, seal, upload) failing
+    // would leave an orphaned key on Apple that can never be re-downloaded.
+    const store = Effect.gen(function* () {
       // Re-fetch with DEFAULT_INCLUDES (which carries `provider`) — the create
       // response does not reliably include the relationship the issuer id lives on.
       const full = yield* wrap("apple-fetch-asc-key", async () =>
@@ -166,8 +160,7 @@ export const generateAndUploadAscApiKeyViaAppleId = (
       if (issuerId === undefined || issuerId.length === 0) {
         return yield* new AppleIdGenerateFailedError({
           step: "resolve-issuer-id",
-          message:
-            "App Store Connect did not return an issuer ID for the new key. Find it under Users and Access → Integrations and import the .p8 with `credentials upload-asc-key`.",
+          message: "App Store Connect did not return an issuer ID for the new key",
         });
       }
       const metadata = compact({
@@ -176,7 +169,6 @@ export const generateAndUploadAscApiKeyViaAppleId = (
         issuerId,
         appleTeamIdentifier: input.appleTeamIdentifier,
       });
-      const session = yield* openVaultSessionInteractive(api);
       const envelope = yield* sealForUpload({
         session,
         credentialType: "asc-api-key",
@@ -196,23 +188,17 @@ export const generateAndUploadAscApiKeyViaAppleId = (
       return { id: created.id, issuerId };
     });
 
-    const stored = yield* persist.pipe(
-      Effect.catch((error) =>
-        Effect.gen(function* () {
-          const rescuePath = yield* writeRescueP8(key.id, p8Pem).pipe(
-            Effect.catch(() => Effect.succeed(null)),
-          );
-          const where =
-            rescuePath === null
-              ? "could not be saved locally and is now unrecoverable"
-              : `was saved to ${rescuePath} — re-import with \`credentials upload-asc-key --p8 ${rescuePath} --key-id ${key.id}\` (find the issuer ID under App Store Connect → Users and Access → Integrations)`;
-          return yield* new AppleIdGenerateFailedError({
-            step: "store-asc-key",
-            message: `Created App Store Connect API key ${key.id} on Apple but failed to store it (${messageOf(error)}). The downloaded .p8 ${where}.`,
-          });
+    const rescuePath = `AuthKey_${key.id}.p8`;
+    const stored = yield* rescueUnstoredKey(store, {
+      created: `App Store Connect API key ${key.id}`,
+      files: [{ path: rescuePath, content: p8Pem }],
+      reimport: `better-update credentials upload-asc-key --p8 ${rescuePath} --key-id ${key.id} --issuer-id <issuer id> --apple-team-identifier ${input.appleTeamIdentifier}`,
+      toError: (message) =>
+        new AppleIdGenerateFailedError({
+          step: "store-asc-key",
+          message: `${message} The issuer ID is under App Store Connect → Users and Access → Integrations.`,
         }),
-      ),
-    );
+    });
 
     return {
       id: stored.id,
@@ -277,7 +263,8 @@ export interface RevokeLocalAscApiKeyResult {
 /**
  * Revoke the App Store Connect API key behind a stored row: revoke it on Apple when
  * still present (Iris, cookie session) and reconcile the local vault by deleting the
- * row (unless `keepLocal`). Mirrors {@link revokeLocalApnsKey}. Irreversible on Apple.
+ * row (unless `keepLocal`). Mirrors `revokeLocalApnsKey`: a key Apple does not list
+ * is deleted only when the session is on its own team. Irreversible on Apple.
  */
 export const revokeLocalAscApiKey = (api: ApiClient, input: RevokeLocalAscApiKeyInput) =>
   Effect.gen(function* () {
@@ -289,11 +276,21 @@ export const revokeLocalAscApiKey = (api: ApiClient, input: RevokeLocalAscApiKey
         message: `App Store Connect API key ${input.ascApiKeyId} not found on this account`,
       });
     }
+    yield* requireDeletableStoredCopy(api, {
+      credential: `App Store Connect API key ${local.keyId}`,
+      boundToAllProjects: local.boundToAllProjects,
+      teamRowId: local.appleTeamId,
+      keepLocal: input.keepLocal,
+    });
     const remoteKeys = yield* listAscApiKeysViaAppleId(input.context);
     const present = remoteKeys.some((entry) => entry.keyId === local.keyId);
-    if (present) {
-      yield* revokeAscApiKeyViaAppleId(input.context, local.keyId);
-    }
+    yield* present
+      ? revokeAscApiKeyViaAppleId(input.context, local.keyId)
+      : requireSessionOnTeam(api, {
+          context: input.context,
+          credential: `App Store Connect API key ${local.keyId}`,
+          teamRowId: local.appleTeamId,
+        });
     let deletedLocally = false;
     if (input.keepLocal !== true) {
       yield* api.ascApiKeys.delete({ params: { id: input.ascApiKeyId } });

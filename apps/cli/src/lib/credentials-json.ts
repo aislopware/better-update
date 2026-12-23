@@ -4,6 +4,7 @@ import { asRecord, compact } from "@better-update/type-guards";
 import { FileSystem, Effect } from "effect";
 
 import { CredentialsJsonError } from "./exit-codes";
+import { writePrivateFile } from "./private-file";
 
 export interface IosDistributionCertificateEntry {
   readonly path: string;
@@ -250,20 +251,25 @@ const parseAndroid = (raw: unknown): Effect.Effect<AndroidCredentialsEntry, Cred
     } satisfies AndroidCredentialsEntry;
   });
 
-export const parseCredentialsJson = (
-  raw: string,
-): Effect.Effect<CredentialsJson, CredentialsJsonError> =>
+const parseRoot = (raw: string): Effect.Effect<Record<string, unknown>, CredentialsJsonError> =>
   Effect.gen(function* () {
     const parsed = yield* Effect.try({
       try: (): unknown => JSON.parse(raw),
       catch: () => new CredentialsJsonError({ message: "credentials.json is not valid JSON." }),
     });
-    const root = asRecord(parsed);
-    if (!root) {
-      return yield* new CredentialsJsonError({
+    return (
+      asRecord(parsed) ??
+      (yield* new CredentialsJsonError({
         message: "credentials.json must be a JSON object at the top level.",
-      });
-    }
+      }))
+    );
+  });
+
+export const parseCredentialsJson = (
+  raw: string,
+): Effect.Effect<CredentialsJson, CredentialsJsonError> =>
+  Effect.gen(function* () {
+    const root = yield* parseRoot(raw);
     const ios = root["ios"] === undefined ? undefined : yield* parseIos(root["ios"]);
     const android =
       root["android"] === undefined ? undefined : yield* parseAndroid(root["android"]);
@@ -278,47 +284,80 @@ export const parseCredentialsJson = (
 export const credentialsJsonPath = (projectRoot: string): string =>
   path.join(projectRoot, CREDENTIALS_JSON_FILENAME);
 
+/** The file's text, `undefined` when there is no file. */
+const readRaw = (
+  filePath: string,
+): Effect.Effect<string | undefined, CredentialsJsonError, FileSystem.FileSystem> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    return (yield* fs.exists(filePath)) ? yield* fs.readFileString(filePath) : undefined;
+  }).pipe(
+    Effect.mapError(
+      (cause) =>
+        new CredentialsJsonError({ message: `Failed to read credentials.json: ${String(cause)}` }),
+    ),
+  );
+
 export const readCredentialsJson = (
   projectRoot: string,
 ): Effect.Effect<CredentialsJson, CredentialsJsonError, FileSystem.FileSystem> =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
     const filePath = credentialsJsonPath(projectRoot);
-    const exists = yield* fs.exists(filePath).pipe(Effect.orElseSucceed(() => false));
-    if (!exists) {
+    const raw = yield* readRaw(filePath);
+    if (raw === undefined) {
       return yield* new CredentialsJsonError({
         message: `credentials.json not found at ${filePath}.`,
       });
     }
-    const raw = yield* fs.readFileString(filePath).pipe(
-      Effect.mapError(
-        (cause) =>
-          new CredentialsJsonError({
-            message: `Failed to read credentials.json: ${String(cause)}`,
-          }),
-      ),
-    );
     return yield* parseCredentialsJson(raw);
   });
 
+/**
+ * The file as it is, for a command that updates part of it: unknown keys are kept,
+ * and an incomplete file (`{}`) is accepted. `undefined` when there is no file.
+ */
+export const readCredentialsJsonRecord = (
+  projectRoot: string,
+): Effect.Effect<
+  Record<string, unknown> | undefined,
+  CredentialsJsonError,
+  FileSystem.FileSystem
+> =>
+  Effect.gen(function* () {
+    const raw = yield* readRaw(credentialsJsonPath(projectRoot));
+    return raw === undefined ? undefined : yield* parseRoot(raw);
+  });
+
+/**
+ * Lay the pulled entries over the existing file. Only what was pulled is replaced: the
+ * other platform, `additionalProvisioningProfiles` and unknown keys may be hand-written,
+ * and the file is git-ignored, so what a pull drops cannot be recovered.
+ */
+export const mergeCredentialsJson = (
+  existing: Record<string, unknown>,
+  pulled: CredentialsJson,
+): Record<string, unknown> => ({
+  ...existing,
+  ...(pulled.ios === undefined ? {} : { ios: { ...asRecord(existing["ios"]), ...pulled.ios } }),
+  ...(pulled.android === undefined
+    ? {}
+    : { android: { ...asRecord(existing["android"]), ...pulled.android } }),
+});
+
+/** Write credentials.json, readable by the current user only: it holds plaintext passwords. */
 export const writeCredentialsJson = (
   projectRoot: string,
-  data: CredentialsJson,
-): Effect.Effect<string, CredentialsJsonError, FileSystem.FileSystem> =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const filePath = credentialsJsonPath(projectRoot);
-    const body = `${JSON.stringify(data, null, 2)}\n`;
-    yield* fs.writeFileString(filePath, body).pipe(
-      Effect.mapError(
-        (cause) =>
-          new CredentialsJsonError({
-            message: `Failed to write credentials.json: ${String(cause)}`,
-          }),
-      ),
-    );
-    return filePath;
-  });
+  data: Record<string, unknown>,
+): Effect.Effect<string, CredentialsJsonError, FileSystem.FileSystem> => {
+  const filePath = credentialsJsonPath(projectRoot);
+  return writePrivateFile(filePath, `${JSON.stringify(data, null, 2)}\n`).pipe(
+    Effect.as(filePath),
+    Effect.mapError(
+      (cause) =>
+        new CredentialsJsonError({ message: `Failed to write credentials.json: ${String(cause)}` }),
+    ),
+  );
+};
 
 /**
  * Resolve a path that may be either absolute or relative to the project root.

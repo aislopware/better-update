@@ -1,7 +1,10 @@
 import {
+  generateDek,
   generateIdentity,
   generateVaultKey,
+  unwrapDek,
   unwrapVaultKey,
+  wrapDek,
   wrapVaultKey,
 } from "@better-update/credentials-crypto";
 import { fromBase64, toBase64 } from "@better-update/encoding";
@@ -18,6 +21,29 @@ import { IdentityStore } from "../services/identity-store";
 import { rotateEnvVault } from "./env-vault-rotation";
 
 import type { ApiClient } from "../services/api-client";
+import type { VaultCacheKey } from "../services/vault-cache";
+
+/** The cached vault keys the rotation forgot, in place of the machine's own keychain. */
+const forgotten = vi.hoisted((): VaultCacheKey[] => []);
+
+vi.mock(import("../services/vault-cache"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    VaultCacheLive: Layer.succeed(actual.VaultCache, {
+      get: () => Effect.succeed(undefined),
+      set: () => Effect.void,
+      clear: (key) =>
+        Effect.sync(() => {
+          forgotten.push(key);
+        }),
+    }),
+  };
+});
+
+beforeEach(() => {
+  forgotten.length = 0;
+});
 
 interface EnvWrapRow {
   readonly recipientKind: string;
@@ -28,7 +54,7 @@ interface EnvWrapRow {
 interface RotatePayload {
   readonly fromVersion: number;
   readonly wraps: readonly EnvWrapRow[];
-  readonly envDeks: readonly unknown[];
+  readonly envDeks: readonly { readonly credentialId: string; readonly wrappedDek: string }[];
 }
 
 interface StubKey {
@@ -67,6 +93,15 @@ describe("rotating the env vault with an excluded recipient", () => {
       const revokedRobot = yield* Effect.promise(async () => generateIdentity());
       const recovery = yield* Effect.promise(async () => generateIdentity());
       const envKey = generateVaultKey();
+      const account = yield* Effect.promise(async () => generateIdentity());
+      const dek = generateDek();
+      const wrappedDek = toBase64(
+        wrapDek({
+          dek,
+          vaultKey: envKey,
+          binding: { orgId: "org-1", credentialId: "env-1", vaultVersion: 3, vaultKind: "env" },
+        }),
+      );
       const callerWrap = yield* Effect.promise(async () =>
         wrapVaultKey({ vaultKey: envKey, recipient: caller.publicKey }),
       );
@@ -107,7 +142,8 @@ describe("rotating the env vault with an excluded recipient", () => {
           list: () => Effect.succeed({ items: keys }),
         },
         accountKeys: {
-          list: () => Effect.succeed({ items: [] }),
+          list: () =>
+            Effect.succeed({ items: [{ id: "account-1", agePublicKey: account.publicKey }] }),
         },
         envVault: {
           getWrap: () => Effect.succeed({ envVaultVersion: 3, wrappedKey: toBase64(callerWrap) }),
@@ -118,9 +154,14 @@ describe("rotating the env vault with an excluded recipient", () => {
                 { recipientKind: "machine", recipientId: "key-caller", createdAt: "" },
                 { recipientKind: "machine", recipientId: "key-robot", createdAt: "" },
                 { recipientKind: "recovery", recipientId: "key-recovery", createdAt: "" },
+                { recipientKind: "account", recipientId: "account-1", createdAt: "" },
               ],
             }),
-          listCredentialDeks: () => Effect.succeed({ envVaultVersion: 3, deks: [] }),
+          listCredentialDeks: () =>
+            Effect.succeed({
+              envVaultVersion: 3,
+              deks: [{ credentialId: "env-1", wrappedDek, vaultVersion: 3 }],
+            }),
           rotate: ({ payload }: { readonly payload: RotatePayload }) => {
             captured.push(payload);
             return Effect.succeed({ envVaultVersion: payload.fromVersion + 1 });
@@ -147,19 +188,33 @@ describe("rotating the env vault with an excluded recipient", () => {
       const [payload] = captured;
       expect(payload?.fromVersion).toBe(3);
 
-      // The robot never receives the new key; caller + recovery survive.
+      // The robot never receives the new key; every other recipient does.
       const wrappedIds = payload?.wraps.map((wrap) => wrap.recipientId).toSorted();
-      expect(wrappedIds).toStrictEqual(["key-caller", "key-recovery"]);
+      expect(wrappedIds).toStrictEqual(["account-1", "key-caller", "key-recovery"]);
 
-      // Survivors can actually open the rotated key with their private halves.
-      const callerRow = payload?.wraps.find((wrap) => wrap.recipientId === "key-caller");
-      const newKey = yield* Effect.promise(async () =>
-        unwrapVaultKey({
-          wrapped: fromBase64(callerRow?.wrappedKey ?? ""),
-          privateKey: caller.privateKey,
-        }),
-      );
-      expect(newKey).toHaveLength(envKey.length);
+      // The survivors open one and the same key, and it is a NEW one: the robot
+      // still holds the old key.
+      const open = (recipientId: string, privateKey: string) =>
+        Effect.promise(async () => {
+          const row = payload?.wraps.find((wrap) => wrap.recipientId === recipientId);
+          return unwrapVaultKey({ wrapped: fromBase64(row?.wrappedKey ?? ""), privateKey });
+        });
+      const newKey = yield* open("key-caller", caller.privateKey);
+      expect(toBase64(newKey)).not.toBe(toBase64(envKey));
+      expect(toBase64(yield* open("account-1", account.privateKey))).toBe(toBase64(newKey));
+
+      // The env values stay readable under it, bound to the new version.
+      expect(payload?.envDeks.map((entry) => entry.credentialId)).toStrictEqual(["env-1"]);
+      const rekeyed = unwrapDek({
+        wrappedDek: fromBase64(payload?.envDeks[0]?.wrappedDek ?? ""),
+        vaultKey: newKey,
+        binding: { orgId: "org-1", credentialId: "env-1", vaultVersion: 4, vaultKind: "env" },
+      });
+      expect(toBase64(rekeyed)).toBe(toBase64(dek));
+      // The old key is dead, so it does not stay in the keychain.
+      expect(forgotten).toStrictEqual([
+        { orgId: "org-1", publicKey: caller.publicKey, vaultKind: "env" },
+      ]);
     }),
   );
 

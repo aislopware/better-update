@@ -1,12 +1,16 @@
+import { compact } from "@better-update/type-guards";
 import { Effect } from "effect";
 
 import {
   ensureIosCredentials,
   makeIosSetupSession,
 } from "../../application/credentials-interactive";
-import { downloadIosCredentials } from "../../lib/credentials-downloader";
+import { downloadIosCredentials, IOS_DISTRIBUTION_TO_TYPE } from "../../lib/credentials-downloader";
+import { InteractiveMode } from "../../lib/interactive-mode";
 import { loadLocalIosCredentials } from "../../lib/local-credentials";
+import { APP_CLIP_PRODUCT_TYPE } from "../../lib/xcode-targets";
 
+import type { IosSetupSession } from "../../application/credentials-interactive";
 import type { CredentialsSource, IosProfile } from "../../lib/build-profile";
 import type { IosBuildStrategy } from "../../lib/build-strategy";
 import type { CustomCommandSpec } from "../../lib/eas-config";
@@ -24,6 +28,8 @@ export interface RunIosBuildInput {
   readonly envVars: Record<string, string>;
   readonly projectId: string;
   readonly credentialsSource: CredentialsSource;
+  /** Hand a custom command no signing credentials: it builds something that needs none. */
+  readonly skipCredentials: boolean;
   /** How to produce the artifact (prebuild+xcodebuild / xcodebuild / custom). */
   readonly strategy: IosBuildStrategy;
   /** Custom build command, required when `strategy === "custom"`. */
@@ -32,6 +38,8 @@ export interface RunIosBuildInput {
   readonly packageManager: PackageManager;
   readonly rawOutput?: boolean | undefined;
   readonly freezeCredentials?: boolean | undefined;
+  /** The answers given while the credentials of `bundleId` were ensured. */
+  readonly setupSession?: IosSetupSession | undefined;
   /** OTA channel baked into Expo.plist before the archive; undefined skips injection. */
   readonly updateChannel?: string | undefined;
   /**
@@ -44,33 +52,85 @@ export interface RunIosBuildInput {
 }
 
 /**
- * Ensure every signed target has credentials, one target at a time: all bundles
- * (main + extensions) need setup in the same session; one setup session so the
- * shared answers (setup path, cert, ASC key) are asked once, not per target.
+ * Whether a target can be left to the credentials download as it is: it is
+ * ready, or the server does not know it at all and the download provisions it
+ * with the main app's certificate and App Store Connect key (or names what is
+ * missing when there is no key). Anything else, a half-configured bundle
+ * included, is for `ensureIosCredentials` to handle or refuse.
+ */
+const isReadyOrProvisionable = (
+  api: ApiClient,
+  input: { readonly projectId: string; readonly bundleIdentifier: string },
+  distribution: IosProfile["distribution"],
+) =>
+  api.buildCredentials
+    .resolve({
+      params: { projectId: input.projectId },
+      payload: {
+        platform: "ios",
+        bundleIdentifier: input.bundleIdentifier,
+        distributionType: IOS_DISTRIBUTION_TO_TYPE[distribution],
+      },
+    })
+    .pipe(
+      Effect.match({
+        onSuccess: (resolved) => resolved.platform === "ios" && !resolved.profileStale,
+        onFailure: (cause) => cause._tag === "NotFound",
+      }),
+    );
+
+/**
+ * Ensure every signed target has credentials, the main app first and one target
+ * at a time: all bundles (main + extensions) need setup in the same session; one
+ * setup session so the shared answers (setup path, cert, ASC key) are asked
+ * once, not per target.
+ *
+ * A run that cannot prompt lets an extension the server does not know pass, for
+ * the download to provision. `--freeze-credentials` promises to create nothing.
  */
 export const ensurePerTargetCredentials = (params: {
   readonly api: ApiClient;
   readonly projectId: string;
   readonly distribution: IosProfile["distribution"];
   readonly signedTargets: readonly DiscoveredTarget[];
+  readonly mainBundleIdentifier: string;
+  /** Bundle id the platform build has already ensured. */
+  readonly ensuredBundleIdentifier: string;
+  /** The answers of that bundle, reused when it is the main app of this build. */
+  readonly setupSession?: IosSetupSession | undefined;
   readonly freezeCredentials: boolean;
 }) =>
   Effect.gen(function* () {
-    const setupSession = yield* makeIosSetupSession;
-    yield* Effect.forEach(
-      params.signedTargets,
-      (target) =>
-        ensureIosCredentials(
-          params.api,
-          {
-            projectId: params.projectId,
-            bundleIdentifier: target.bundleId,
-            distribution: params.distribution,
-          },
-          { freezeCredentials: params.freezeCredentials, setupSession },
-        ),
-      { concurrency: 1 },
-    );
+    const setupSession =
+      params.setupSession !== undefined &&
+      params.ensuredBundleIdentifier === params.mainBundleIdentifier
+        ? params.setupSession
+        : yield* makeIosSetupSession;
+    const mode = yield* InteractiveMode;
+    const provisions = !mode.allow && !params.freezeCredentials;
+    const isMain = (target: DiscoveredTarget) => target.bundleId === params.mainBundleIdentifier;
+    const targets = [
+      ...params.signedTargets.filter(isMain),
+      ...params.signedTargets.filter((target) => !isMain(target)),
+    ].filter((target) => target.bundleId !== params.ensuredBundleIdentifier);
+    for (const target of targets) {
+      const input = {
+        projectId: params.projectId,
+        bundleIdentifier: target.bundleId,
+        distribution: params.distribution,
+        appClip: target.productType === APP_CLIP_PRODUCT_TYPE,
+      };
+      const settled =
+        provisions &&
+        !isMain(target) &&
+        (yield* isReadyOrProvisionable(params.api, input, params.distribution));
+      if (!settled) {
+        yield* ensureIosCredentials(params.api, input, {
+          freezeCredentials: params.freezeCredentials,
+          setupSession,
+        });
+      }
+    }
   });
 
 /** Resolve the p12 + provisioning profiles, from the local tree or the server. */
@@ -79,6 +139,7 @@ export const fetchAllCredentials = (params: {
   readonly input: RunIosBuildInput;
   readonly mainBundleIdentifier: string;
   readonly allBundleIdentifiers: readonly string[];
+  readonly appClipBundleIdentifiers?: readonly string[];
 }) =>
   params.input.credentialsSource === "local"
     ? loadLocalIosCredentials({
@@ -89,6 +150,7 @@ export const fetchAllCredentials = (params: {
         projectId: params.input.projectId,
         mainBundleIdentifier: params.mainBundleIdentifier,
         bundleIdentifiers: params.allBundleIdentifiers,
+        ...compact({ appClipBundleIdentifiers: params.appClipBundleIdentifiers }),
         distribution: params.input.iosProfile.distribution,
         tempDir: params.input.tempDir,
       });

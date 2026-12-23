@@ -20,6 +20,7 @@ import { collectNestedCode, readBundleInfo } from "../lib/macos-code-discovery";
 import { entitlementsNeedingProfile, readEntitlements } from "../lib/macos-code-inspect";
 import { printHuman } from "../lib/output";
 import { parsePlistXml } from "../lib/plist";
+import { isProfileUsable } from "../lib/provisioning-profile-expiry";
 import { profilePlistXml } from "../lib/provisioning-profile-plist";
 
 import type { EmbeddedProfile } from "../lib/macos-signing";
@@ -38,10 +39,10 @@ export interface ResolvedProfile extends EmbeddedProfile {
   readonly uuid: string;
 }
 
-const hasEmbeddedProfile = (bundlePath: string) =>
+const fileExists = (filePath: string) =>
   Effect.promise(async () => {
     try {
-      await access(path.join(bundlePath, "Contents", "embedded.provisionprofile"));
+      await access(filePath);
       return true;
     } catch {
       return false;
@@ -65,7 +66,7 @@ export const appProfileNeeds = (appPath: string, outerEntitlements?: PlistObject
     // eslint-disable-next-line unicorn/no-array-method-this-argument -- false positive: Effect.forEach(iterable, f) is not Array.prototype.forEach
     const needs = yield* Effect.forEach(bundles, (bundlePath) =>
       Effect.gen(function* () {
-        const { bundleId } = yield* readBundleInfo(bundlePath);
+        const { bundleId, profilePath } = yield* readBundleInfo(bundlePath);
         const claimed =
           bundlePath === appPath && outerEntitlements !== undefined
             ? outerEntitlements
@@ -73,7 +74,7 @@ export const appProfileNeeds = (appPath: string, outerEntitlements?: PlistObject
         const entitlements = entitlementsNeedingProfile(claimed);
         return bundleId === undefined ||
           entitlements.length === 0 ||
-          (yield* hasEmbeddedProfile(bundlePath))
+          (yield* fileExists(profilePath))
           ? []
           : [{ bundleId, entitlements } satisfies ProfileNeed];
       }),
@@ -136,19 +137,14 @@ const materializeProfile = (workDir: string, bundleId: string, profileBase64: st
     return { ...decoded, path: profilePath } satisfies ResolvedProfile;
   });
 
-/** Days a stored profile must still be valid for a build to rely on it. */
-const MIN_VALID_DAYS = 7;
-
 const storedProfile = (api: ApiClient, need: ProfileNeed, certificateId: string) =>
   Effect.gen(function* () {
     const { items } = yield* api.appleProvisioningProfiles.list({
       query: { bundleIdentifier: need.bundleId, distributionType: "DEVELOPER_ID" },
     });
-    const cutoff = Date.now() + MIN_VALID_DAYS * 86_400_000;
     const usable = items.find(
       (item) =>
-        item.appleDistributionCertificateId === certificateId &&
-        (item.validUntil === null || Date.parse(item.validUntil) > cutoff),
+        item.appleDistributionCertificateId === certificateId && isProfileUsable(item.validUntil),
     );
     if (usable === undefined) {
       return undefined;

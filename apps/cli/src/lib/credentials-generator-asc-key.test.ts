@@ -21,6 +21,7 @@ import {
   defaultAscApiKeyNickname,
   generateAndUploadAscApiKeyViaAppleId,
   listAscApiKeysViaAppleId,
+  revokeLocalAscApiKey,
 } from "./credentials-generator-asc-key";
 import { makeInteractiveModeLayer } from "./interactive-mode";
 import { failureError } from "./test-utils";
@@ -33,6 +34,7 @@ const mocks = vi.hoisted(() => ({
   apiKeyCreateAsync: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
   apiKeyInfoAsync: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
   apiKeyGetAsync: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
+  ascApiKeysDelete: vi.fn<(...args: unknown[]) => unknown>(),
   apiKeyDownloadAsync: vi.fn<() => Promise<string | null>>(),
   ascApiKeysUpload: vi.fn<(...args: unknown[]) => unknown>(),
 }));
@@ -48,7 +50,7 @@ vi.mock(import("@expo/apple-utils"), () => {
     UserRole: { ADMIN: "ADMIN", APP_MANAGER: "APP_MANAGER" },
     // The SUT imports helpers from credentials-generator-apple-id, whose module-level
     // enum maps read these off the default import at load time.
-    CertificateType: { IOS_DISTRIBUTION: "IOS_DISTRIBUTION", IOS_DEVELOPMENT: "IOS_DEVELOPMENT" },
+    CertificateType: {},
     ProfileType: {
       IOS_APP_STORE: "IOS_APP_STORE",
       IOS_APP_ADHOC: "IOS_APP_ADHOC",
@@ -99,16 +101,47 @@ const buildApi = (vault: TestVault) =>
     orgVault: {
       getWrap: () => Effect.succeed({ vaultVersion: 1, wrappedKey: vault.wrappedVaultKey }),
     },
-    ascApiKeys: { upload: mocks.ascApiKeysUpload },
+    ascApiKeys: {
+      upload: mocks.ascApiKeysUpload,
+      delete: mocks.ascApiKeysDelete,
+      list: () =>
+        Effect.succeed({
+          items: [
+            { id: "asc-local-1", keyId: "ASCKEY1234", appleTeamId: "team-uuid-1" },
+            { id: "asc-local-2", keyId: "ASCKEY5678", appleTeamId: null },
+            {
+              id: "asc-shared",
+              keyId: "ASCKEY9012",
+              appleTeamId: "team-uuid-1",
+              boundToAllProjects: true,
+            },
+          ],
+        }),
+    },
+    appleTeams: {
+      list: () =>
+        Effect.succeed({ items: [{ id: "team-uuid-1", appleTeamId: "TEAM123456", name: null }] }),
+    },
   }) as unknown as ApiClient;
 
-const recordedWrites: { path: string; content: string }[] = [];
+const pendingWrites = new Map<string, { content: string; mode: number | undefined }>();
+const recordedWrites: { path: string; content: string; mode: number | undefined }[] = [];
 // `readFileString` fails so the auto-bind lookup (spec §1a) resolves to "not linked".
 const fsStubLayer = Layer.succeed(FileSystem.FileSystem, {
   readFileString: () => Effect.fail(new Error("no filesystem in tests")),
-  writeFileString: (path: string, content: string) =>
+  // A private file is written under a temporary name, then renamed into place.
+  readLink: () => Effect.fail(new Error("not a link")),
+  stat: () => Effect.fail(new Error("no such file")),
+  writeFile: (path: string, content: Uint8Array, options?: { readonly mode?: number }) =>
     Effect.sync(() => {
-      recordedWrites.push({ path, content });
+      pendingWrites.set(path, { content: new TextDecoder().decode(content), mode: options?.mode });
+    }),
+  rename: (from: string, to: string) =>
+    Effect.sync(() => {
+      const written = pendingWrites.get(from);
+      if (written !== undefined) {
+        recordedWrites.push({ path: to, ...written });
+      }
     }),
 } as unknown as Context.Service.Shape<typeof FileSystem.FileSystem>);
 
@@ -152,6 +185,7 @@ const failureTag = (exit: Exit.Exit<unknown, { readonly _tag: string }>): string
   failureError(exit)?._tag;
 
 beforeEach(() => {
+  pendingWrites.clear();
   recordedWrites.length = 0;
 });
 
@@ -344,6 +378,72 @@ describe(generateAndUploadAscApiKeyViaAppleId, () => {
       expect(recordedWrites[0]?.path).toBe("AuthKey_ASCKEY123.p8");
       expect(recordedWrites[0]?.content).toContain("BEGIN PRIVATE KEY");
       expect(mocks.ascApiKeysUpload).not.toHaveBeenCalled();
+    }),
+  );
+});
+
+describe("a wrong passphrase or identity", () => {
+  it.effect("creates no key on Apple", () =>
+    Effect.gen(function* () {
+      const exit = yield* Effect.exit(
+        generateAndUploadAscApiKeyViaAppleId(buildApi(yield* makeTestVault), {
+          context,
+          appleTeamIdentifier: "TEAM123456",
+          nickname: "n",
+          role: "ADMIN",
+        }),
+      );
+
+      expect(exit._tag).toBe("Failure");
+      expect(mocks.apiKeyCreateAsync).not.toHaveBeenCalled();
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, ascLayer("wrong-identity")))),
+  );
+});
+
+describe(revokeLocalAscApiKey, () => {
+  const revoke = (teamId: string, ascApiKeyId: string) =>
+    Effect.gen(function* () {
+      mocks.apiKeyGetAsync.mockResolvedValue([]);
+      mocks.ascApiKeysDelete.mockReturnValue(Effect.succeed({ deleted: true }));
+      return yield* revokeLocalAscApiKey(buildApi(yield* makeTestVault), {
+        context: { teamId, providerId: 100 },
+        ascApiKeyId,
+      });
+    });
+
+  it.effect("deletes a key its own team no longer lists", () =>
+    Effect.gen(function* () {
+      const result = yield* revoke("TEAM123456", "asc-local-1");
+
+      expect(result).toMatchObject({ revokedOnApple: false, deletedLocally: true });
+    }),
+  );
+
+  it.effect("keeps the stored .p8 when the session is on another team", () =>
+    Effect.gen(function* () {
+      const error = yield* revoke("OTHER12345", "asc-local-1").pipe(Effect.flip);
+
+      expect(error.message).toContain("belongs to Apple team TEAM123456");
+      expect(mocks.ascApiKeysDelete).not.toHaveBeenCalled();
+    }),
+  );
+
+  it.effect("keeps the stored .p8 when the key's team is unknown", () =>
+    Effect.gen(function* () {
+      const error = yield* revoke("TEAM123456", "asc-local-2").pipe(Effect.flip);
+
+      expect(error.message).toContain("no known Apple team");
+      expect(mocks.ascApiKeysDelete).not.toHaveBeenCalled();
+    }),
+  );
+
+  it.effect("asks nothing of Apple when only an org admin may delete the stored key", () =>
+    Effect.gen(function* () {
+      mocks.apiKeyGetAsync.mockClear();
+      const error = yield* revoke("TEAM123456", "asc-shared").pipe(Effect.flip);
+
+      expect(error.message).toContain("only an org admin can delete the stored copy");
+      expect(mocks.apiKeyGetAsync).not.toHaveBeenCalled();
     }),
   );
 });

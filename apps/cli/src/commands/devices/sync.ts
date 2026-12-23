@@ -4,7 +4,12 @@ import { Command, Flag } from "effect/cli";
 
 import { createAscKeyViaLogin } from "../../application/asc-key-resolve";
 import { buildTokenRequestContext, wrapConnect } from "../../lib/apple-asc-connect";
-import { reconcilePortalSnapshot, toAppleDevice } from "../../lib/apple-device-roster";
+import {
+  isDisabledOnApple,
+  reconcilePortalSnapshot,
+  registerAppleDevice,
+  toAppleDevice,
+} from "../../lib/apple-device-roster";
 import { fetchAscCredentials } from "../../lib/asc-credentials";
 import { InvalidArgumentError } from "../../lib/exit-codes";
 import { printHuman, printHumanKeyValue } from "../../lib/output";
@@ -12,7 +17,7 @@ import { optionalFlag } from "../../lib/params";
 import { runCommand } from "../../lib/run-command";
 import { apiClient } from "../../services/api-client";
 
-import type { AppleDevice } from "../../lib/apple-device-roster";
+import type { AppleDevice, LocalDeviceClass } from "../../lib/apple-device-roster";
 import type { ApiClient } from "../../services/api-client";
 
 const LIST_LIMIT = 100;
@@ -20,6 +25,8 @@ const LIST_LIMIT = 100;
 interface LocalDevice {
   readonly identifier: string;
   readonly name: string;
+  readonly deviceClass: LocalDeviceClass;
+  readonly enabled: boolean;
 }
 
 interface SyncTarget {
@@ -112,12 +119,109 @@ const listAllLocalDevices = (api: ApiClient, appleTeamId: string) =>
       fetched += result.items.length;
       for (const device of result.items) {
         if (device.appleTeamId === appleTeamId || device.appleTeamId === null) {
-          items.push({ identifier: device.identifier, name: device.name });
+          items.push({
+            identifier: device.identifier,
+            name: device.name,
+            deviceClass: device.deviceClass,
+            enabled: device.enabled,
+          });
         }
       }
       page += 1;
     }
     return items;
+  });
+
+/**
+ * Register devices on Apple. Each create is isolated so one rejection (e.g. a
+ * stale/invalid UDID) does not abort the rest of the sync.
+ */
+const pushDevices = (ctx: AppleUtils.RequestContext, devices: readonly LocalDevice[]) =>
+  Effect.gen(function* () {
+    const pushed: AppleDevice[] = [];
+    const pushFailures: { readonly identifier: string; readonly message: string }[] = [];
+    for (const device of devices) {
+      const result = yield* Effect.result(registerAppleDevice(ctx, device));
+      if (Result.isSuccess(result)) {
+        pushed.push(result.success);
+      } else {
+        pushFailures.push({ identifier: device.identifier, message: result.failure.message });
+      }
+    }
+    return { pushed, pushFailures };
+  });
+
+/** Enabled local devices that Apple knows only through disabled records. */
+const blockedByApple = (local: readonly LocalDevice[], appleDevices: readonly AppleDevice[]) => {
+  const byUdid = Map.groupBy(appleDevices, (device) => device.udid.toLowerCase());
+  return local.flatMap(({ enabled, identifier }) =>
+    enabled && byUdid.get(identifier.toLowerCase())?.every(isDisabledOnApple) === true
+      ? [identifier]
+      : [],
+  );
+};
+
+/** Reconcile one team's devices with Apple in both directions, as far as asked. */
+export const syncTeamDevices = (
+  api: ApiClient,
+  ctx: AppleUtils.RequestContext,
+  params: { readonly appleTeamId: string; readonly push: boolean; readonly pull: boolean },
+) =>
+  Effect.gen(function* () {
+    const appleDevices = (yield* wrapConnect("apple-list-devices", async () =>
+      AppleUtils.Device.getAsync(ctx),
+    )).map(toAppleDevice);
+    const local = yield* listAllLocalDevices(api, params.appleTeamId);
+    const localUdids = new Set(local.map((device) => device.identifier.toLowerCase()));
+
+    const appleUdids = new Set(appleDevices.map((device) => device.udid.toLowerCase()));
+    const missingOnApple = local.filter(
+      (device) => !appleUdids.has(device.identifier.toLowerCase()),
+    );
+    // A disabled device stays local: a registration uses up one of the team's
+    // yearly slots on Apple.
+    const { pushed, pushFailures } = yield* pushDevices(
+      ctx,
+      params.push ? missingOnApple.filter((device) => device.enabled) : [],
+    );
+
+    // Reconcile the Apple snapshot into our DB. When --no-pull, restrict to
+    // UDIDs we already track so existing devices still get their portal id
+    // linked, but Apple-only devices are not imported.
+    const summary = yield* reconcilePortalSnapshot(
+      api,
+      params.appleTeamId,
+      [...appleDevices, ...pushed].filter(
+        (device) => params.pull || localUdids.has(device.udid.toLowerCase()),
+      ),
+    );
+
+    yield* printHumanKeyValue([
+      ["Apple devices", String(appleDevices.length + pushed.length)],
+      ["Pushed to Apple", String(pushed.length)],
+      ["Imported locally", String(summary.created)],
+      ["Linked (portal id set)", String(summary.linked)],
+      ["Already synced", String(summary.unchanged)],
+    ]);
+    const skipped = missingOnApple.filter((device) => !device.enabled).length;
+    if (params.push && skipped > 0) {
+      yield* printHuman(`Not pushed because disabled in better-update: ${String(skipped)}`);
+    }
+    for (const identifier of blockedByApple(local, appleDevices)) {
+      yield* printHuman(
+        `⚠ ${identifier} is disabled on the Apple portal, so profiles leave it out until it is enabled there.`,
+      );
+    }
+    for (const failure of pushFailures) {
+      yield* printHuman(`⚠ Could not push ${failure.identifier} to Apple: ${failure.message}`);
+    }
+
+    return {
+      appleTeamId: params.appleTeamId,
+      pushed: pushed.length,
+      ...summary,
+      pushFailures,
+    };
   });
 
 export const syncDeviceCommand = Command.make(
@@ -137,7 +241,7 @@ export const syncDeviceCommand = Command.make(
     ),
     push: Flag.Boolean("push").pipe(
       Flag.withDescription(
-        "Register local-only devices on Apple (--no-push: Skip registering local devices on Apple (--no-push))",
+        "Register enabled local-only devices on Apple (--no-push: Skip registering local devices on Apple (--no-push))",
       ),
       Flag.withDefault(true),
     ),
@@ -154,68 +258,11 @@ export const syncDeviceCommand = Command.make(
       const target = yield* resolveTarget(api, args);
 
       const creds = yield* fetchAscCredentials(api, target.ascApiKeyId);
-      const ctx = buildTokenRequestContext(creds);
-
-      const appleDevices = (yield* wrapConnect("apple-list-devices", async () =>
-        AppleUtils.Device.getAsync(ctx),
-      )).map(toAppleDevice);
-      const local = yield* listAllLocalDevices(api, target.appleTeamId);
-      const localUdids = new Set(local.map((device) => device.identifier.toLowerCase()));
-
-      // PUSH: register devices that exist locally but not yet on Apple. Each
-      // create is isolated so one rejection (e.g. a stale/invalid UDID) does
-      // not abort the rest of the sync.
-      const pushed: AppleDevice[] = [];
-      const pushFailures: { readonly identifier: string; readonly message: string }[] = [];
-      if (args.push) {
-        const appleUdids = new Set(appleDevices.map((device) => device.udid.toLowerCase()));
-        const toPush = local.filter((device) => !appleUdids.has(device.identifier.toLowerCase()));
-        for (const device of toPush) {
-          const result = yield* Effect.result(
-            wrapConnect("apple-create-device", async () =>
-              AppleUtils.Device.createAsync(ctx, {
-                name: device.name,
-                udid: device.identifier,
-                platform: AppleUtils.BundleIdPlatform.IOS,
-              }),
-            ),
-          );
-          if (Result.isSuccess(result)) {
-            pushed.push(toAppleDevice(result.success));
-          } else {
-            pushFailures.push({ identifier: device.identifier, message: result.failure.message });
-          }
-        }
-      }
-
-      // Reconcile the Apple snapshot into our DB. When --no-pull, restrict to
-      // UDIDs we already track so existing devices still get their portal id
-      // linked, but Apple-only devices are not imported.
-      const summary = yield* reconcilePortalSnapshot(
-        api,
-        target.appleTeamId,
-        [...appleDevices, ...pushed].filter(
-          (device) => args.pull || localUdids.has(device.udid.toLowerCase()),
-        ),
-      );
-
-      yield* printHumanKeyValue([
-        ["Apple devices", String(appleDevices.length + pushed.length)],
-        ["Pushed to Apple", String(pushed.length)],
-        ["Imported locally", String(summary.created)],
-        ["Linked (portal id set)", String(summary.linked)],
-        ["Already synced", String(summary.unchanged)],
-      ]);
-      for (const failure of pushFailures) {
-        yield* printHuman(`⚠ Could not push ${failure.identifier} to Apple: ${failure.message}`);
-      }
-
-      return {
+      return yield* syncTeamDevices(api, buildTokenRequestContext(creds), {
         appleTeamId: target.appleTeamId,
-        pushed: pushed.length,
-        ...summary,
-        pushFailures,
-      };
+        push: args.push,
+        pull: args.pull,
+      });
     },
     runCommand({ json: "value" }),
   ),

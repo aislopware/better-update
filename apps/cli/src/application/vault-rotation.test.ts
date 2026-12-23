@@ -21,6 +21,29 @@ import { IdentityStore } from "../services/identity-store";
 import { rotateVaultTo } from "./vault-rotation";
 
 import type { ApiClient } from "../services/api-client";
+import type { VaultCacheKey } from "../services/vault-cache";
+
+/** The cached vault keys the rotation forgot, in place of the machine's own keychain. */
+const forgotten = vi.hoisted((): VaultCacheKey[] => []);
+
+vi.mock(import("../services/vault-cache"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    VaultCacheLive: Layer.succeed(actual.VaultCache, {
+      get: () => Effect.succeed(undefined),
+      set: () => Effect.void,
+      clear: (key) =>
+        Effect.sync(() => {
+          forgotten.push(key);
+        }),
+    }),
+  };
+});
+
+beforeEach(() => {
+  forgotten.length = 0;
+});
 
 const ORG_ID = "org-1";
 const CRED_ID = "cred-1";
@@ -143,6 +166,7 @@ describe(rotateVaultTo, () => {
           privateKey: identity.privateKey,
         }),
       );
+      expect(toBase64(newVaultKey)).not.toBe(toBase64(oldVaultKey));
       const recovered = unwrapDek({
         wrappedDek: fromBase64(dek?.wrappedDek ?? ""),
         vaultKey: newVaultKey,
@@ -154,6 +178,8 @@ describe(rotateVaultTo, () => {
         },
       });
       expect(toBase64(recovered)).toBe(toBase64(originalDek));
+      // The old key is dead, so it does not stay in the keychain.
+      expect(forgotten).toStrictEqual([{ orgId: ORG_ID, publicKey: identity.publicKey }]);
     }),
   );
 });

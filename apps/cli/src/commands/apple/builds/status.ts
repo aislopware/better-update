@@ -7,7 +7,7 @@ import {
   openAscSession,
 } from "../../../application/app-store-connect";
 import { resolveBuild } from "../../../application/app-store-versions";
-import { buildStatus } from "../../../application/apple-builds";
+import { buildStatus, encryptionLabel } from "../../../application/apple-builds";
 import { printHumanKeyValue } from "../../../lib/output";
 import { runCommand } from "../../../lib/run-command";
 
@@ -28,7 +28,7 @@ export const buildsStatusCommand = Command.make(
       yield* printHumanKeyValue([
         ["Build", status.version],
         ["Processing", status.processingState],
-        ["Encryption", status.usesNonExemptEncryption ? "non-exempt" : "exempt"],
+        ["Encryption", encryptionLabel(status.usesNonExemptEncryption)],
         ["Missing compliance", String(status.missingExportCompliance)],
         ["Internal state", status.internalState ?? "—"],
         ["External state", status.externalState ?? "—"],

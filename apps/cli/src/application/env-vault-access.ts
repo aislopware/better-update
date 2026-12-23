@@ -8,10 +8,11 @@ import { IdentityError } from "../lib/exit-codes";
 import { VaultCache, VaultCacheLive } from "../services/vault-cache";
 import { getActiveOrgId, openVaultSessionInteractive } from "./credential-cipher";
 import { activeRecipient, recipientKind } from "./identity";
-import { unlockActivePrivateKey, unlockDeviceIdentityInteractive } from "./vault-access";
+import { unlockActivePrivateKey, unlockThroughCache } from "./vault-access";
 
 import type { ApiClient } from "../services/api-client";
 import type { VaultSession } from "./credential-cipher";
+import type { EnvRecipient } from "./env-vault-rekey";
 import type { UnlockedVault } from "./vault-access";
 
 /**
@@ -31,28 +32,34 @@ export const orgHasCutOver = (api: ApiClient) =>
     Effect.catchTag("NotFound", () => Effect.succeed(false)),
   );
 
+/** A device, machine or recovery key as an env-vault recipient. */
+export const toEnvRecipient = (key: UserEncryptionKey): EnvRecipient => ({
+  recipientKind: key.kind,
+  recipientId: key.id,
+  recipient: key.publicKey,
+});
+
 /**
- * Wrap the (already-unlocked) env-vault key to another org recipient — a robot's
- * machine key — and push the wrap row at the version it was unlocked from (the
- * server CAS-rejects it if the env vault rotated underneath). Mirrors
- * `grantRecipient` on the credentials vault; the per-user account-key self-link
- * lives in `commands/credentials/account.ts`.
+ * Wrap the (already-unlocked) env-vault key to another recipient — a member's
+ * device, a robot's machine key, the caller's own account key — and push the wrap
+ * row at the version it was unlocked from (the server CAS-rejects it if the env
+ * vault rotated underneath). Mirrors `grantRecipient` on the credentials vault.
  */
 export const grantEnvRecipient = (args: {
   readonly api: ApiClient;
   readonly vault: UnlockedVault;
-  readonly target: UserEncryptionKey;
+  readonly target: EnvRecipient;
 }) =>
   Effect.gen(function* () {
     const wrapped = yield* Effect.promise(async () =>
-      wrapVaultKey({ vaultKey: args.vault.vaultKey, recipient: args.target.publicKey }),
+      wrapVaultKey({ vaultKey: args.vault.vaultKey, recipient: args.target.recipient }),
     );
     return yield* args.api.envVault.addWrap({
       payload: {
         envVaultVersion: args.vault.vaultVersion,
         wrap: {
-          recipientKind: args.target.kind,
-          recipientId: args.target.id,
+          recipientKind: args.target.recipientKind,
+          recipientId: args.target.recipientId,
           wrappedKey: toBase64(wrapped),
         },
       },
@@ -114,29 +121,37 @@ export const unlockEnvVaultKey = (api: ApiClient, passphrase: string | undefined
  * unlocking both vaults in one command asks for the passphrase once.
  *
  * `cacheTtlMs` overrides how long the key stays cached (default 15 min); only
- * `credentials unlock --duration` sets it.
+ * `credentials unlock --duration` sets it. A caller that has just read the vault
+ * passes its `envVaultVersion` as `currentVersion`, which saves the request that
+ * checks a cached key against the server.
  */
 export const unlockEnvVaultKeyInteractive = (
   api: ApiClient,
   orgId: string,
-  options?: { readonly cacheTtlMs?: number | undefined },
+  options?: {
+    readonly cacheTtlMs?: number | undefined;
+    readonly currentVersion?: number | undefined;
+  },
 ) =>
   Effect.gen(function* () {
     const recipient = yield* activeRecipient;
     if (recipient.source !== "file") {
       return yield* unlockEnvVaultKey(api, undefined);
     }
-    const cache = yield* VaultCache;
-    const key = { orgId, publicKey: recipient.publicKey, vaultKind: "env" } as const;
-    const cached = yield* cache.get(key);
-    if (cached !== undefined) {
-      return cached.vault;
-    }
-    const { privateKey } = yield* unlockDeviceIdentityInteractive();
-    const vault = yield* unlockEnvVaultKeyWith(api, privateKey);
-    yield* cache.set(key, vault, { ttlMs: options?.cacheTtlMs });
-    return vault;
-  }).pipe(Effect.provide(VaultCacheLive));
+    const knownVersion = options?.currentVersion;
+    return yield* unlockThroughCache({
+      key: { orgId, publicKey: recipient.publicKey, vaultKind: "env" },
+      cacheTtlMs: options?.cacheTtlMs,
+      currentVersion:
+        knownVersion === undefined
+          ? Effect.suspend(() => api.orgVault.get()).pipe(
+              Effect.map((vault): number | undefined => vault.envVaultVersion),
+              Effect.catchTag("NotFound", () => Effect.succeed(undefined)),
+            )
+          : Effect.succeed(knownVersion),
+      unlock: (privateKey) => unlockEnvVaultKeyWith(api, privateKey),
+    });
+  });
 
 /**
  * Forget this device's cached env-vault key for `orgId` — called after an env
@@ -156,42 +171,31 @@ export const forgetCachedEnvVaultKey = (
     yield* cache.clear({ orgId, publicKey: recipient.publicKey, vaultKind: "env" });
   }).pipe(Effect.provide(VaultCacheLive));
 
-/** `true` while a key recipient (device/machine/recovery) holds a wrap on the CURRENT env vault. */
-export const keyHoldsEnvWrap = (api: ApiClient, keyId: string) =>
-  api.envVault.listWraps().pipe(
-    Effect.map(({ recipients }) =>
-      recipients.some((wrap) => wrap.recipientKind !== "account" && wrap.recipientId === keyId),
-    ),
-    Effect.catchTag("NotFound", () => Effect.succeed(false)),
-  );
-
 /**
- * Unlock the env vault from this device and wrap it to `target`, idempotently.
- * `addWrap` answers Conflict for BOTH a duplicate wrap and a stale
- * `envVaultVersion` (a cached env key outlives rotations made from other
- * devices), so only report "already" when the wrap really exists — otherwise
- * drop the stale cache and grant once more against the freshly-fetched version.
+ * Unlock the env vault from this device and wrap it to `target`, idempotently:
+ * `grantRecipientIdempotent` for the env vault. A device key and an account key
+ * live in different tables, so "already" compares the kind as well as the id.
  */
-export const grantEnvRecipientIdempotent = (api: ApiClient, target: UserEncryptionKey) =>
+export const grantEnvRecipientIdempotent = (api: ApiClient, target: EnvRecipient) =>
   Effect.gen(function* () {
-    // Resolved once and closed over: both the unlock and the stale-cache retry
-    // must name the SAME org, and re-asking per attempt would be an extra
-    // round-trip for an answer that cannot change mid-command.
+    // Resolved once and closed over: both attempts must name the SAME org.
     const orgId = yield* getActiveOrgId(api);
     const grantOnce = Effect.gen(function* () {
       const vault = yield* unlockEnvVaultKeyInteractive(api, orgId);
       yield* grantEnvRecipient({ api, vault, target });
+      return "granted" as const;
     });
     return yield* grantOnce.pipe(
-      Effect.as("granted" as const),
       Effect.catchTag("Conflict", () =>
         Effect.gen(function* () {
-          if (yield* keyHoldsEnvWrap(api, target.id)) {
-            return "already" as const;
-          }
-          yield* forgetCachedEnvVaultKey(orgId);
-          yield* grantOnce;
-          return "granted" as const;
+          const { recipients } = yield* api.envVault.listWraps();
+          return recipients.some(
+            (wrap) =>
+              wrap.recipientKind === target.recipientKind &&
+              wrap.recipientId === target.recipientId,
+          )
+            ? ("already" as const)
+            : yield* grantOnce;
         }),
       ),
     );
@@ -218,6 +222,8 @@ export const openEnvVaultSessionInteractive = (api: ApiClient) =>
       return yield* openVaultSessionInteractive(api);
     }
     const orgId = yield* getActiveOrgId(api);
-    const ev = yield* unlockEnvVaultKeyInteractive(api, orgId);
+    const ev = yield* unlockEnvVaultKeyInteractive(api, orgId, {
+      currentVersion: vault?.envVaultVersion,
+    });
     return { orgId, vault: ev, vaultKind: "env" } satisfies VaultSession;
   });

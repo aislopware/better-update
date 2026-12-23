@@ -15,6 +15,26 @@ export type { AppleCertificateType };
 
 export { APPLE_CERTIFICATE_TYPE_LABELS, isMacosCertificateType } from "@better-update/api";
 
+/** The two stored kinds an iOS build signs with. */
+export type IosCertificateType = Extract<
+  AppleCertificateType,
+  "IOS_DISTRIBUTION" | "IOS_DEVELOPMENT"
+>;
+
+/**
+ * The certificate kind a provisioning profile needs: Apple accepts only a
+ * development certificate in a development profile, and only a distribution one
+ * in every other.
+ */
+export const iosCertificateTypeFor = (
+  distributionType: "APP_STORE" | "AD_HOC" | "DEVELOPMENT" | "ENTERPRISE",
+): IosCertificateType =>
+  distributionType === "DEVELOPMENT" ? "IOS_DEVELOPMENT" : "IOS_DISTRIBUTION";
+
+/** The kind in running text: "a development certificate". */
+export const iosCertificateNoun = (certificateType: IosCertificateType): string =>
+  certificateType === "IOS_DEVELOPMENT" ? "development certificate" : "distribution certificate";
+
 /** Common-name prefixes, including the pre-2021 spellings Apple still honours. */
 const COMMON_NAME_PREFIXES: readonly (readonly [string, AppleCertificateType])[] = [
   ["developer id application:", "DEVELOPER_ID_APPLICATION"],
@@ -34,8 +54,10 @@ const COMMON_NAME_PREFIXES: readonly (readonly [string, AppleCertificateType])[]
  * Classify a certificate from its common name.
  *
  * "Apple Distribution" / "Apple Development" are the universal certificates
- * Apple issues today: one certificate signs both iOS and Mac App Store builds,
- * and ASC reports them as the `IOS_*` types — so that is what they map to here.
+ * Apple issues today: one certificate signs both iOS and Mac App Store builds.
+ * The stored set has no value of its own for them, so they are kept as `IOS_*`;
+ * App Store Connect lists them as `DISTRIBUTION` / `DEVELOPMENT` (see
+ * ./apple-asc-certificate-types).
  * Only the macOS-exclusive kinds (Developer ID, and the older 3rd-party Mac
  * certificates) become macOS types.
  *

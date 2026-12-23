@@ -3,20 +3,18 @@ import { Effect } from "effect";
 import { Command, Flag } from "effect/cli";
 
 import { pickOrCreateAscApiKey } from "../../application/asc-key-resolve";
+import { issueCertificate } from "../../application/certificate-issue";
 import { APPLE_CERTIFICATE_TYPE_LABELS } from "../../lib/apple-certificate-type";
-import { CertificateLimitError, generateAndUploadKeystore } from "../../lib/credentials-generator";
+import { generateAndUploadKeystore } from "../../lib/credentials-generator";
 import {
   ascKeyRequestContext,
-  generateAndUploadDistributionCertificate,
   generateAndUploadProvisioningProfile,
-  listDistributionCerts,
-  revokeDistributionCert,
 } from "../../lib/credentials-generator-apple";
 import { uploadCredential } from "../../lib/credentials-manager";
 import { CredentialValidationError } from "../../lib/exit-codes";
 import { printHuman, printHumanKeyValue } from "../../lib/output";
 import { optionalFlag } from "../../lib/params";
-import { promptMultiSelect, promptPassword, promptText } from "../../lib/prompts";
+import { promptPassword, promptText } from "../../lib/prompts";
 import { runCommand } from "../../lib/run-command";
 import { apiClient } from "../../services/api-client";
 import { ascKeyCommand } from "./generate-asc-key";
@@ -43,7 +41,8 @@ interface KeystoreCliArgs {
 
 const parseValidityDays = (raw: string | undefined) => {
   if (raw === undefined || raw.length === 0) {
-    // @effect-diagnostics-next-line effect/effectSucceedWithVoid:off -- undefined is a load-bearing success value (number | undefined); Effect.void breaks downstream compact()/validityDays?: number typing
+    // undefined is a load-bearing success value (number | undefined); Effect.void breaks downstream
+    // compact()/validityDays?: number typing
     return Effect.succeed(undefined);
   }
   const parsed = Number(raw);
@@ -218,13 +217,7 @@ const distributionCertificateCommand = Command.make(
       );
 
       const context = yield* ascKeyRequestContext(api, ascKeyId);
-      const attempt = generateAndUploadDistributionCertificate(api, { context, certificateType });
-
-      const created = yield* attempt.pipe(
-        Effect.catchTag("CertificateLimitError", () =>
-          handleCertLimitInteractive(context, certificateType).pipe(Effect.flatMap(() => attempt)),
-        ),
-      );
+      const created = yield* issueCertificate(api, context, certificateType);
 
       yield* printHuman(
         `${APPLE_CERTIFICATE_TYPE_LABELS[created.certificateType]} certificate generated and stored.`,
@@ -245,35 +238,6 @@ const distributionCertificateCommand = Command.make(
     "Generate an Apple signing certificate via the App Store Connect API and store the resulting .p12 (iOS distribution/development, Mac App Store, or Developer ID for macOS apps distributed outside the Mac App Store)",
   ),
 );
-
-const handleCertLimitInteractive = (
-  context: Parameters<typeof listDistributionCerts>[0],
-  certificateType: GeneratableCertificateType,
-) =>
-  Effect.gen(function* () {
-    yield* printHuman("");
-    yield* printHuman("Apple reports the certificate limit for this certificate type was hit.");
-    const certs = yield* listDistributionCerts(context, certificateType);
-    if (certs.length === 0) {
-      return yield* new CertificateLimitError({
-        message:
-          "Apple says the certificate limit is hit but no existing certificates were returned — try again later.",
-      });
-    }
-    const toRevoke = yield* promptMultiSelect<string>(
-      "Select one or more certificates to revoke before retrying",
-      certs.map((entry) => ({
-        value: entry.developerPortalIdentifier,
-        label: `${entry.serialNumber.slice(0, 12)}… (${entry.displayName || entry.certificateType}, exp ${entry.expirationDate.slice(0, 10)})`,
-      })),
-      { required: true },
-    );
-    yield* Effect.forEach(toRevoke, (id) => revokeDistributionCert(context, id), {
-      concurrency: "unbounded",
-    });
-    yield* printHuman(`Revoked ${toRevoke.length} certificate(s); retrying generation...`);
-    return undefined;
-  });
 
 const provisioningProfileCommand = Command.make(
   "provisioning-profile",

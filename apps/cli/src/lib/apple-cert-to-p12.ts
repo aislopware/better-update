@@ -1,9 +1,10 @@
 import { Data, Effect } from "effect";
 import forge from "node-forge";
 
-import { readDeveloperIdIdentifier } from "./apple-cert-subject";
+import { readDeveloperIdIdentifier, subjectText } from "./apple-cert-subject";
 import { certificateTypeFromCommonName } from "./apple-certificate-type";
 
+import type { SubjectAttributeLike } from "./apple-cert-subject";
 import type { AppleCertificateType } from "./apple-certificate-type";
 
 export class CertParseError extends Data.TaggedError("CertParseError")<{
@@ -31,9 +32,9 @@ export interface P12Bundle {
 const APPLE_TEAM_ID_RE = /^[A-Z0-9]{10}$/u;
 
 const stringField = (cert: forge.pki.Certificate, name: string): string | null => {
-  // eslint-disable-next-line typescript/no-unsafe-type-assertion -- forge.pki.CertificateField has `value: any` from @types/node-forge; narrow to unknown before the typeof guard
-  const value = (cert.subject.getField(name) as { value?: unknown } | null | undefined)?.value;
-  return typeof value === "string" ? value : null;
+  // eslint-disable-next-line typescript/no-unsafe-type-assertion -- @types/node-forge declares getField() as `any`; this names the shape subjectText then checks
+  const text = subjectText(cert.subject.getField(name) as SubjectAttributeLike | null);
+  return text === undefined ? null : text;
 };
 
 const matchTeamFromCommonName = (cn: string): string | null => {

@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -21,9 +21,10 @@ import type { Identity } from "@better-update/credentials-crypto";
 import { CliRuntime } from "../services/cli-runtime";
 import { DeviceUnlockMemoLive } from "../services/device-unlock-memo";
 import { IdentityStore } from "../services/identity-store";
-import { downloadIosCredentials } from "./credentials-downloader";
+import { downloadAndroidCredentials, downloadIosCredentials } from "./credentials-downloader";
 import { MissingCredentialsError } from "./exit-codes";
 import { makeInteractiveModeLayer } from "./interactive-mode";
+import { makeOutputModeLayer } from "./output-mode";
 import { failureError } from "./test-utils";
 
 import type { ApiClient } from "../services/api-client";
@@ -70,12 +71,25 @@ const fakeForbidden = () => ({
   message: "Permission denied",
 });
 
+/** The credential sealed in a {@link TestVault}. */
+interface SealedCredential {
+  readonly credentialId: string;
+  readonly credentialType: "distribution-certificate" | "keystore";
+  readonly secret: Record<string, string>;
+}
+
+const CERTIFICATE: SealedCredential = {
+  credentialId: CERT_ID,
+  credentialType: "distribution-certificate",
+  secret: { p12Base64: b64("FAKE-P12-CONTENT-LONG-ENOUGH"), p12Password: "pw" },
+};
+
 interface TestVault {
   readonly identity: Identity;
   readonly vaultKey: Uint8Array;
   readonly wrappedVaultKey: string;
-  /** A real sealed `.p12` envelope bound to (org, CERT_ID, "distribution-certificate"). */
-  readonly certEnvelope: {
+  /** A real sealed envelope, bound to the org and to the credential's id and type. */
+  readonly envelope: {
     readonly ciphertext: string;
     readonly wrappedDek: string;
     readonly vaultVersion: number;
@@ -84,8 +98,8 @@ interface TestVault {
 
 const VAULT_VERSION = 2;
 
-/** Build a real identity + vault + a sealed dist-cert envelope for the resolve stub. */
-const makeTestVault = Effect.gen(function* () {
+/** Build a real identity + vault + a sealed envelope for the resolve stub. */
+const makeVaultWith = Effect.fn(function* (credential: SealedCredential) {
   const identity = yield* Effect.promise(async () => generateIdentity());
   const vaultKey = generateVaultKey();
   const wrappedVaultKey = toBase64(
@@ -98,10 +112,10 @@ const makeTestVault = Effect.gen(function* () {
       payload: {
         schemaVersion: SCHEMA_VERSION,
         orgId: ORG_ID,
-        credentialId: CERT_ID,
-        credentialType: "distribution-certificate",
+        credentialId: credential.credentialId,
+        credentialType: credential.credentialType,
         metadata: {},
-        secret: { p12Base64: b64("FAKE-P12-CONTENT-LONG-ENOUGH"), p12Password: "pw" },
+        secret: credential.secret,
       },
     }),
   );
@@ -111,7 +125,7 @@ const makeTestVault = Effect.gen(function* () {
       vaultKey,
       binding: {
         orgId: ORG_ID,
-        credentialId: CERT_ID,
+        credentialId: credential.credentialId,
         vaultVersion: VAULT_VERSION,
         vaultKind: "credentials",
       },
@@ -121,8 +135,33 @@ const makeTestVault = Effect.gen(function* () {
     identity,
     vaultKey,
     wrappedVaultKey,
-    certEnvelope: { ciphertext, wrappedDek, vaultVersion: VAULT_VERSION },
+    envelope: { ciphertext, wrappedDek, vaultVersion: VAULT_VERSION },
   } satisfies TestVault;
+});
+
+const makeTestVault = makeVaultWith(CERTIFICATE);
+
+/** The requests that unlock the vault. */
+const vaultApi = (vault: TestVault) => ({
+  me: { get: () => Effect.succeed({ activeOrganization: { id: ORG_ID } }) },
+  userEncryptionKeys: {
+    list: () =>
+      Effect.succeed({
+        items: [
+          {
+            id: "key-1",
+            publicKey: vault.identity.publicKey,
+            fingerprint: vault.identity.fingerprint,
+            kind: "device",
+            label: "ci",
+          },
+        ],
+      }),
+  },
+  orgVault: {
+    getWrap: () =>
+      Effect.succeed({ vaultVersion: VAULT_VERSION, wrappedKey: vault.wrappedVaultKey }),
+  },
 });
 
 const buildApi = (stub: ResolveStub, vault: TestVault): ApiClient => {
@@ -130,25 +169,7 @@ const buildApi = (stub: ResolveStub, vault: TestVault): ApiClient => {
   const notFound = stub.notFound ?? new Set<string>();
   const forbidden = stub.forbidden ?? new Set<string>();
   return {
-    me: { get: () => Effect.succeed({ activeOrganization: { id: ORG_ID } }) },
-    userEncryptionKeys: {
-      list: () =>
-        Effect.succeed({
-          items: [
-            {
-              id: "key-1",
-              publicKey: vault.identity.publicKey,
-              fingerprint: vault.identity.fingerprint,
-              kind: "device",
-              label: "ci",
-            },
-          ],
-        }),
-    },
-    orgVault: {
-      getWrap: () =>
-        Effect.succeed({ vaultVersion: VAULT_VERSION, wrappedKey: vault.wrappedVaultKey }),
-    },
+    ...vaultApi(vault),
     buildCredentials: {
       resolve: ({
         payload,
@@ -168,7 +189,7 @@ const buildApi = (stub: ResolveStub, vault: TestVault): ApiClient => {
         }
         return Effect.succeed({
           platform: "ios",
-          distributionCertificate: vault.certEnvelope,
+          distributionCertificate: vault.envelope,
           provisioningProfile: {
             mobileprovisionBase64: entry.mobileprovisionBase64,
             uuid: entry.profileUuid,
@@ -205,6 +226,7 @@ const vaultLayer = (privateKey: string) =>
   Layer.mergeAll(
     NodeFileSystem.layer,
     makeInteractiveModeLayer(false),
+    makeOutputModeLayer(false),
     Layer.succeed(CliRuntime, {
       argv: [],
       platform: "linux",
@@ -236,6 +258,8 @@ const runWithTempDir = <Value, Err, R>(
     return result;
   });
 
+const contentOf = (file: string) => Effect.promise(async () => readFile(file, "utf8"));
+
 // ── tests ──────────────────────────────────────────────────────
 
 describe(downloadIosCredentials, () => {
@@ -257,11 +281,18 @@ describe(downloadIosCredentials, () => {
             ...baseOptions(tempDir),
             bundleIdentifiers: ["com.example.app", "com.example.app.ext"],
           });
-          expect(result.profiles).toHaveLength(2);
-          expect(
-            result.profiles.map((profile) => profile.bundleIdentifier).toSorted(),
-          ).toStrictEqual(["com.example.app", "com.example.app.ext"]);
           expect(result.p12Password).toBe("pw");
+          expect(yield* contentOf(result.p12Path)).toBe("FAKE-P12-CONTENT-LONG-ENOUGH");
+          const written = new Map<string, string>();
+          for (const { bundleIdentifier, profilePath } of result.profiles) {
+            written.set(bundleIdentifier, yield* contentOf(profilePath));
+          }
+          expect(written).toStrictEqual(
+            new Map([
+              ["com.example.app", "MAIN-PROFILE-BYTES"],
+              ["com.example.app.ext", "EXT-ext-BYTES"],
+            ]),
+          );
         }),
       ).pipe(
         Effect.provide(Layer.mergeAll(NodeServices.layer, vaultLayer(vault.identity.privateKey))),
@@ -369,6 +400,49 @@ describe(downloadIosCredentials, () => {
           const err = failureError(exit);
           expect(err).toBeInstanceOf(MissingCredentialsError);
           expect(err?.message).toContain("missing from bundleIdentifiers");
+        }),
+      ).pipe(
+        Effect.provide(Layer.mergeAll(NodeServices.layer, vaultLayer(vault.identity.privateKey))),
+      );
+    }),
+  );
+});
+
+describe(downloadAndroidCredentials, () => {
+  it.effect("writes the decoded keystore and keeps the two passwords apart", () =>
+    Effect.gen(function* () {
+      const vault = yield* makeVaultWith({
+        credentialId: "keystore-1",
+        credentialType: "keystore",
+        secret: {
+          keystoreBase64: b64("FAKE-KEYSTORE-CONTENT"),
+          keystorePassword: "store-pw",
+          keyPassword: "key-pw",
+        },
+      });
+      const api = {
+        ...vaultApi(vault),
+        buildCredentials: {
+          resolve: () =>
+            Effect.succeed({
+              platform: "android",
+              keystore: { id: "keystore-1", keyAlias: "upload", ...vault.envelope },
+            }),
+        },
+      } as unknown as ApiClient;
+      yield* runWithTempDir((tempDir) =>
+        Effect.gen(function* () {
+          const { keystorePath, ...rest } = yield* downloadAndroidCredentials(api, {
+            projectId: "project-1",
+            applicationIdentifier: "com.example.app",
+            tempDir,
+          });
+          expect(yield* contentOf(keystorePath)).toBe("FAKE-KEYSTORE-CONTENT");
+          expect(rest).toStrictEqual({
+            keyAlias: "upload",
+            storePassword: "store-pw",
+            keyPassword: "key-pw",
+          });
         }),
       ).pipe(
         Effect.provide(Layer.mergeAll(NodeServices.layer, vaultLayer(vault.identity.privateKey))),

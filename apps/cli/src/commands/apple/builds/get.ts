@@ -7,7 +7,7 @@ import {
   openAscSession,
 } from "../../../application/app-store-connect";
 import { resolveBuild } from "../../../application/app-store-versions";
-import { summarizeBuild } from "../../../application/apple-builds";
+import { encryptionLabel, summarizeBuild } from "../../../application/apple-builds";
 import { printHumanKeyValue } from "../../../lib/output";
 import { runCommand } from "../../../lib/run-command";
 
@@ -30,7 +30,7 @@ export const buildsGetCommand = Command.make(
         ["Version", view.appVersion ?? "—"],
         ["Platform", view.platform ?? "—"],
         ["Processing", view.processingState],
-        ["Encryption", view.usesNonExemptEncryption ? "non-exempt" : "exempt"],
+        ["Encryption", encryptionLabel(view.usesNonExemptEncryption)],
         ["Expired", String(view.expired)],
         ["Uploaded", view.uploadedDate],
         ["ID", view.id],

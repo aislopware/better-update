@@ -1,6 +1,7 @@
 import { Effect } from "effect";
 
 import { openEnvelope, openVaultSessionInteractive } from "../application/credential-cipher";
+import { isAuthError } from "./auth-errors";
 import { requireSecretString } from "./credential-secret";
 import { MissingCredentialsError } from "./exit-codes";
 
@@ -25,12 +26,13 @@ export const openVaultSessionForBuild = (
   hint: string,
 ) =>
   openVaultSessionInteractive(api).pipe(
-    Effect.mapError(
-      (cause) =>
-        new MissingCredentialsError({
-          message: `Could not unlock the credential vault: ${cause.message}`,
-          hint,
-        }),
+    Effect.mapError((cause) =>
+      isAuthError(cause)
+        ? cause
+        : new MissingCredentialsError({
+            message: `Could not unlock the credential vault: ${cause.message}`,
+            hint,
+          }),
     ),
   );
 

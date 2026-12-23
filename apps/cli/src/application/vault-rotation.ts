@@ -9,9 +9,9 @@ import { Effect } from "effect";
 
 import type { UserEncryptionKey } from "@better-update/api";
 
-import { IdentityError } from "../lib/exit-codes";
 import { getActiveOrgId } from "./credential-cipher";
 import { forgetCachedVaultKey, unlockVaultKeyInteractive } from "./vault-access";
+import { rewrapStoredDeks } from "./vault-dek-rewrap";
 
 import type { ApiClient } from "../services/api-client";
 
@@ -20,6 +20,11 @@ export interface RotationRecipient {
   readonly userEncryptionKeyId: string;
   readonly publicKey: string;
 }
+
+export const toRotationRecipient = (key: UserEncryptionKey): RotationRecipient => ({
+  userEncryptionKeyId: key.id,
+  publicKey: key.publicKey,
+});
 
 /**
  * Re-key the org vault to `recipients`: generate a new vault key (v+1), unwrap
@@ -43,45 +48,39 @@ export const rotateVaultTo = (args: {
     const newVersion = current.vaultVersion + 1;
 
     const { deks } = yield* args.api.orgVault.listCredentialDeks();
-    const credentialDeks = yield* Effect.forEach(
+    const credentialDeks = yield* rewrapStoredDeks({
+      api: args.api,
+      vault: { kind: "credentials", version: current.vaultVersion },
       deks,
-      (dek) =>
-        Effect.try({
-          try: () => {
-            const raw = unwrapDek({
-              wrappedDek: fromBase64(dek.wrappedDek),
-              vaultKey: current.vaultKey,
+      rewrap: (dek) => {
+        const raw = unwrapDek({
+          wrappedDek: fromBase64(dek.wrappedDek),
+          vaultKey: current.vaultKey,
+          binding: {
+            orgId,
+            credentialId: dek.credentialId,
+            vaultVersion: dek.vaultVersion,
+            vaultKind: "credentials",
+          },
+        });
+        return {
+          credentialType: dek.credentialType,
+          credentialId: dek.credentialId,
+          wrappedDek: toBase64(
+            wrapDek({
+              dek: raw,
+              vaultKey: newVaultKey,
               binding: {
                 orgId,
                 credentialId: dek.credentialId,
-                vaultVersion: dek.vaultVersion,
+                vaultVersion: newVersion,
                 vaultKind: "credentials",
               },
-            });
-            return {
-              credentialType: dek.credentialType,
-              credentialId: dek.credentialId,
-              wrappedDek: toBase64(
-                wrapDek({
-                  dek: raw,
-                  vaultKey: newVaultKey,
-                  binding: {
-                    orgId,
-                    credentialId: dek.credentialId,
-                    vaultVersion: newVersion,
-                    vaultKind: "credentials",
-                  },
-                }),
-              ),
-            };
-          },
-          catch: () =>
-            new IdentityError({
-              message: `Failed to re-wrap a ${dek.credentialType} DEK during rotation — re-unlock the vault and retry.`,
             }),
-        }),
-      { concurrency: "unbounded" },
-    );
+          ),
+        };
+      },
+    });
 
     const recipientWraps = yield* Effect.forEach(
       args.recipients,
@@ -102,15 +101,56 @@ export const rotateVaultTo = (args: {
     return rotated;
   });
 
+/** The registered keys behind recipient ids; an id that is not a registered key is dropped. */
+const resolveKeys = (keys: readonly UserEncryptionKey[], ids: readonly string[]) => {
+  const byId = new Map(keys.map((key) => [key.id, key]));
+  return ids.flatMap((id) => {
+    const key = byId.get(id);
+    return key === undefined ? [] : [key];
+  });
+};
+
 /** The encryption keys currently holding the vault key, joined with their public keys. */
 export const currentRecipients = (api: ApiClient) =>
   Effect.gen(function* () {
-    const [wraps, keys] = yield* Effect.all([
-      api.orgVault.listWraps(),
-      api.userEncryptionKeys.list(),
-    ]);
-    const byId = new Map(keys.items.map((key) => [key.id, key]));
-    return wraps.recipients
-      .map((recipient) => byId.get(recipient.userEncryptionKeyId))
-      .filter((key): key is UserEncryptionKey => key !== undefined);
+    const [{ recipients }, { items }] = yield* Effect.all(
+      [api.orgVault.listWraps(), api.userEncryptionKeys.list()],
+      { concurrency: "unbounded" },
+    );
+    return resolveKeys(
+      items,
+      recipients.map((recipient) => recipient.userEncryptionKeyId),
+    );
+  });
+
+/** The keys that can open each vault. */
+export interface VaultKeyHolders {
+  readonly credentials: readonly UserEncryptionKey[];
+  /** Empty while env values share the credentials vault. Account keys are not listed. */
+  readonly env: readonly UserEncryptionKey[];
+}
+
+/** {@link currentRecipients} for the credentials and the env vault together. */
+export const currentVaultHolders = (api: ApiClient) =>
+  Effect.gen(function* () {
+    const [credentials, env, { items }] = yield* Effect.all(
+      [
+        api.orgVault.listWraps(),
+        api.envVault
+          .listWraps()
+          .pipe(Effect.catchTag("NotFound", () => Effect.succeed({ recipients: [] }))),
+        api.userEncryptionKeys.list(),
+      ],
+      { concurrency: "unbounded" },
+    );
+    return {
+      credentials: resolveKeys(
+        items,
+        credentials.recipients.map((recipient) => recipient.userEncryptionKeyId),
+      ),
+      env: resolveKeys(
+        items,
+        env.recipients.map((recipient) => recipient.recipientId),
+      ),
+    } satisfies VaultKeyHolders;
   });

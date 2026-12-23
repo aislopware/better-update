@@ -11,7 +11,7 @@ import { wrapEnvKeyToRecipients } from "./env-vault-rekey";
 import type { ApiClient } from "../services/api-client";
 
 /** Label given to the org's one offline break-glass recovery recipient. */
-const RECOVERY_LABEL = "Offline recovery key";
+export const RECOVERY_LABEL = "Offline recovery key";
 
 /**
  * The result of bootstrapping an org vault. `vaultKey` + `vaultVersion` let the
@@ -54,11 +54,11 @@ export const bootstrapVault = (args: BootstrapVaultArgs) =>
     const recovery = yield* Effect.promise(async () => generateIdentity());
 
     // The recovery recipient must be registered before the bootstrap call (its id
-    // goes into the wrap rows below). If two members race the first-time init, the
-    // loser's `orgVault.bootstrap` fails `Conflict` and this recovery key is left
-    // registered but unused. That is harmless — it is wrapped into no vault, so it
-    // grants nothing — and there is no key-delete endpoint to undo it; we accept
-    // the orphan rather than add one solely for this cold path.
+    // goes into the wrap rows below). When the org already has a vault, or two
+    // members race the first-time init, `orgVault.bootstrap` fails `Conflict` and
+    // this key stays registered with no wrap: there is no key-delete endpoint. It
+    // opens nothing, and `access recover` finds its key by the private key it is
+    // given, so a newer orphan cannot hide the real one.
     const recoveryKey = yield* args.api.userEncryptionKeys.register({
       payload: {
         kind: "recovery",

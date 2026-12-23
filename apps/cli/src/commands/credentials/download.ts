@@ -9,8 +9,9 @@ import { openFromDownload, openVaultSessionInteractive } from "../../application
 import { APPLE_CERTIFICATE_TYPE_LABELS } from "../../lib/apple-certificate-type";
 import { requireSecretString } from "../../lib/credential-secret";
 import { CredentialValidationError, IdentityError } from "../../lib/exit-codes";
-import { printHumanKeyValue } from "../../lib/output";
+import { printHumanKeyValue, printingToStderr } from "../../lib/output";
 import { optionalFlag } from "../../lib/params";
+import { namesOpenDescriptor, writePrivateFile } from "../../lib/private-file";
 import { runCommand } from "../../lib/run-command";
 import { apiClient } from "../../services/api-client";
 import { CliRuntime } from "../../services/cli-runtime";
@@ -37,18 +38,6 @@ interface DownloadResult {
   readonly pairs: readonly (readonly [string, string])[];
   readonly metadata: Readonly<Record<string, string>>;
 }
-
-const writeBinary = (filePath: string, bytes: Uint8Array) =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    yield* fs.writeFile(filePath, bytes);
-  });
-
-const writeText = (filePath: string, contents: string) =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    yield* fs.writeFileString(filePath, contents);
-  });
 
 const resolveOutputPath = (cwd: string, output: string | undefined, defaultName: string) =>
   output === undefined || output.length === 0 ? path.join(cwd, defaultName) : output;
@@ -82,7 +71,7 @@ const downloadDistributionCertificate = ({ api, id, cwd, output }: DownloadCtx) 
     const p12Base64 = yield* secretString(secret, "p12Base64");
     const p12Password = yield* secretString(secret, "p12Password");
     const filePath = resolveOutputPath(cwd, output, `${data.id}.p12`);
-    yield* writeBinary(filePath, fromBase64(p12Base64));
+    yield* writePrivateFile(filePath, fromBase64(p12Base64));
     return {
       path: filePath,
       pairs: [
@@ -109,7 +98,9 @@ const downloadProvisioningProfile = ({ api, id, cwd, output }: DownloadCtx) =>
   Effect.gen(function* () {
     const data = yield* api.appleProvisioningProfiles.download({ params: { id } });
     const filePath = resolveOutputPath(cwd, output, `${data.id}.mobileprovision`);
-    yield* writeBinary(filePath, fromBase64(data.profileBase64));
+    // The one download without a secret in it: a profile holds no private key.
+    const fs = yield* FileSystem.FileSystem;
+    yield* fs.writeFile(filePath, fromBase64(data.profileBase64));
     return {
       path: filePath,
       pairs: [
@@ -142,7 +133,7 @@ const downloadPushKey = ({ api, id, cwd, output }: DownloadCtx) =>
     });
     const p8Pem = yield* secretString(secret, "p8Pem");
     const filePath = resolveOutputPath(cwd, output, `AuthKey_${data.keyId}.p8`);
-    yield* writeText(filePath, p8Pem);
+    yield* writePrivateFile(filePath, p8Pem);
     return {
       path: filePath,
       pairs: [
@@ -170,7 +161,7 @@ const downloadPushCertificate = ({ api, id, cwd, output }: DownloadCtx) =>
     const p12Base64 = yield* secretString(secret, "p12Base64");
     const p12Password = yield* secretString(secret, "p12Password");
     const filePath = resolveOutputPath(cwd, output, `${data.id}.p12`);
-    yield* writeBinary(filePath, fromBase64(p12Base64));
+    yield* writePrivateFile(filePath, fromBase64(p12Base64));
     return {
       path: filePath,
       pairs: [
@@ -206,7 +197,7 @@ const downloadPayCertificate = ({ api, id, cwd, output }: DownloadCtx) =>
     const p12Base64 = yield* secretString(secret, "p12Base64");
     const p12Password = yield* secretString(secret, "p12Password");
     const filePath = resolveOutputPath(cwd, output, `${data.id}.p12`);
-    yield* writeBinary(filePath, fromBase64(p12Base64));
+    yield* writePrivateFile(filePath, fromBase64(p12Base64));
     return {
       path: filePath,
       pairs: [
@@ -242,7 +233,7 @@ const downloadPassTypeCertificate = ({ api, id, cwd, output }: DownloadCtx) =>
     const p12Base64 = yield* secretString(secret, "p12Base64");
     const p12Password = yield* secretString(secret, "p12Password");
     const filePath = resolveOutputPath(cwd, output, `${data.id}.p12`);
-    yield* writeBinary(filePath, fromBase64(p12Base64));
+    yield* writePrivateFile(filePath, fromBase64(p12Base64));
     return {
       path: filePath,
       pairs: [
@@ -285,7 +276,7 @@ const downloadAscApiKey = ({ api, id, cwd, output }: DownloadCtx) =>
     });
     const p8Pem = yield* secretString(secret, "p8Pem");
     const filePath = resolveOutputPath(cwd, output, `AuthKey_${data.keyId}-asc.p8`);
-    yield* writeText(filePath, p8Pem);
+    yield* writePrivateFile(filePath, p8Pem);
     return {
       path: filePath,
       pairs: [
@@ -318,7 +309,7 @@ const downloadKeystore = ({ api, id, cwd, output }: DownloadCtx) =>
     const keystorePassword = yield* secretString(secret, "keystorePassword");
     const keyPassword = yield* secretString(secret, "keyPassword");
     const filePath = resolveOutputPath(cwd, output, `${data.id}.keystore`);
-    yield* writeBinary(filePath, fromBase64(keystoreBase64));
+    yield* writePrivateFile(filePath, fromBase64(keystoreBase64));
     return {
       path: filePath,
       pairs: [
@@ -347,7 +338,7 @@ const downloadGoogleServiceAccountKey = ({ api, id, cwd, output }: DownloadCtx) 
     });
     const json = yield* secretString(secret, "json");
     const filePath = resolveOutputPath(cwd, output, `${data.id}-gsa.json`);
-    yield* writeText(filePath, json);
+    yield* writePrivateFile(filePath, json);
     return {
       path: filePath,
       pairs: [
@@ -423,7 +414,9 @@ export const downloadCommand = Command.make(
         { api, id: args.id, cwd, output: args.output },
         args.type,
       );
-      yield* printHumanKeyValue(result.pairs.map((pair) => [pair[0], pair[1]] as const));
+      const details = printHumanKeyValue(result.pairs.map((pair) => [pair[0], pair[1]] as const));
+      // With `--output /dev/stdout` they would end up in the credential itself.
+      yield* namesOpenDescriptor(result.path) ? printingToStderr(details) : details;
       return { path: result.path, ...result.metadata };
     },
     runCommand({ json: "value" }),

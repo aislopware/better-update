@@ -4,6 +4,7 @@ import type {
   AndroidUploadKeystore,
   AppleCertificateType,
   AppleDistributionCertificate,
+  AppleProvisioningProfile,
   ApplePushKey,
   AppleTeam,
   AscApiKey,
@@ -87,6 +88,14 @@ export const ascApiKeyChoice = (
 export const iosCertificatesOnly = <T extends { readonly certificateType: AppleCertificateType }>(
   items: readonly T[],
 ): readonly T[] => items.filter((cert) => !isMacosCertificateType(cert.certificateType));
+
+/**
+ * Drop the macOS profiles (Developer ID). A macOS build stores its profile in the same
+ * list, and no iOS build can sign with one.
+ */
+export const iosProfilesOnly = <T extends Pick<AppleProvisioningProfile, "distributionType">>(
+  items: readonly T[],
+): readonly T[] => items.filter((profile) => profile.distributionType !== "DEVELOPER_ID");
 
 /**
  * Surface the expiry so an expired certificate is obvious before it's picked.

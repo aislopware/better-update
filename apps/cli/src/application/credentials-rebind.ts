@@ -1,8 +1,10 @@
-import { Console, Effect } from "effect";
+import { Effect } from "effect";
 
+import { iosCertificateTypeFor } from "../lib/apple-certificate-type";
+import { makeAppleTeamLabeler } from "../lib/credential-choices";
 import { IOS_DISTRIBUTION_TO_TYPE } from "../lib/credentials-downloader";
 import { MissingCredentialsError } from "../lib/exit-codes";
-import { printKeyValue } from "../lib/output";
+import { printHuman, printHumanKeyValue } from "../lib/output";
 import { promptSelect } from "../lib/prompts";
 import {
   pickIosAscKey,
@@ -46,13 +48,13 @@ export const showAndroidBinding = (api: ApiClient, input: AndroidSetupInput) =>
   Effect.gen(function* () {
     const { group } = yield* findAndroidGroup(api, input);
     if (group === undefined) {
-      yield* Console.log(
+      yield* printHuman(
         `No Android build credentials registered for ${input.applicationIdentifier}.`,
       );
       return;
     }
     const keystoreLabel = yield* resolveKeystoreLabel(api, group.androidUploadKeystoreId);
-    yield* printKeyValue([
+    yield* printHumanKeyValue([
       ["Application", input.applicationIdentifier],
       ["Group", group.name],
       ["Group ID", group.id],
@@ -67,11 +69,11 @@ export const rebindAndroidKeystore = (api: ApiClient, input: AndroidSetupInput) 
     if (group === undefined) {
       return yield* new MissingCredentialsError({
         message: `No Android build credentials group to rebind for ${input.applicationIdentifier}.`,
-        hint: "Run `better-update credentials configure --platform android` (without --rebind) first.",
+        hint: `Run \`better-update credentials configure --platform android --android-package ${input.applicationIdentifier}\` (without --rebind) first.`,
       });
     }
 
-    yield* Console.log(
+    yield* printHuman(
       `Rebinding default Android build credentials for ${input.applicationIdentifier}.`,
     );
 
@@ -85,7 +87,7 @@ export const rebindAndroidKeystore = (api: ApiClient, input: AndroidSetupInput) 
       params: { id: group.id },
       payload: { androidUploadKeystoreId: keystoreId },
     });
-    yield* Console.log("Default Android keystore rebind complete.");
+    yield* printHuman("Default Android keystore rebind complete.");
     return undefined;
   });
 
@@ -104,7 +106,11 @@ const fetchIosBinding = (api: ApiClient, input: IosSetupInput) =>
     );
   });
 
-const labelDistributionCertificate = (api: ApiClient, id: string | null) =>
+const labelDistributionCertificate = (
+  api: ApiClient,
+  id: string | null,
+  teamLabel: (teamRowId: string) => string,
+) =>
   Effect.gen(function* () {
     if (id === null) {
       return "-";
@@ -113,7 +119,7 @@ const labelDistributionCertificate = (api: ApiClient, id: string | null) =>
     const match = certs.items.find((entry) => entry.id === id);
     return match === undefined
       ? id
-      : `${match.serialNumber.slice(0, 12)}… (team ${match.appleTeamId})`;
+      : `${match.serialNumber.slice(0, 12)}… (team ${teamLabel(match.appleTeamId)})`;
   });
 
 const labelProvisioningProfile = (api: ApiClient, id: string | null) =>
@@ -153,24 +159,25 @@ export const showIosBinding = (api: ApiClient, input: IosSetupInput) =>
   Effect.gen(function* () {
     const config = yield* fetchIosBinding(api, input);
     if (config === undefined) {
-      yield* Console.log(
+      yield* printHuman(
         `No iOS bundle configuration for ${input.bundleIdentifier} (${input.distribution}).`,
       );
       return;
     }
+    const teamLabel = makeAppleTeamLabeler((yield* api.appleTeams.list()).items);
     const [certLabel, profileLabel, ascLabel, pushLabel] = yield* Effect.all(
       [
-        labelDistributionCertificate(api, config.appleDistributionCertificateId),
+        labelDistributionCertificate(api, config.appleDistributionCertificateId, teamLabel),
         labelProvisioningProfile(api, config.appleProvisioningProfileId),
         labelAscApiKey(api, config.ascApiKeyId),
         labelPushKey(api, config.applePushKeyId),
       ],
       { concurrency: "unbounded" },
     );
-    yield* printKeyValue([
+    yield* printHumanKeyValue([
       ["Bundle", config.bundleIdentifier],
       ["Distribution", config.distributionType],
-      ["Apple team", config.appleTeamId],
+      ["Apple team", teamLabel(config.appleTeamId)],
       ["Bundle config ID", config.id],
       ["Distribution cert", certLabel],
       ["Provisioning profile", profileLabel],
@@ -185,15 +192,18 @@ export const rebindIosBundle = (api: ApiClient, input: IosSetupInput) =>
     if (config === undefined) {
       return yield* new MissingCredentialsError({
         message: `No iOS bundle configuration to rebind for ${input.bundleIdentifier} (${input.distribution}).`,
-        hint: "Run `better-update credentials configure --platform ios` (without --rebind) first.",
+        hint: `Run \`better-update credentials configure --platform ios --bundle ${input.bundleIdentifier} --distribution ${input.distribution}\` (without --rebind) first.`,
       });
     }
 
-    yield* Console.log(`Rebinding iOS bundle ${input.bundleIdentifier} (${input.distribution}).`);
+    yield* printHuman(`Rebinding iOS bundle ${input.bundleIdentifier} (${input.distribution}).`);
 
-    const { certId, cert } = yield* pickIosCertificate(api);
-    const ascKeyId = yield* pickIosAscKey(api, cert.appleTeamId);
     const distributionType = IOS_DISTRIBUTION_TO_TYPE[input.distribution];
+    const { certId, cert } = yield* pickIosCertificate(api, {
+      certificateType: iosCertificateTypeFor(distributionType),
+      appleTeamId: config.appleTeamId,
+    });
+    const ascKeyId = yield* pickIosAscKey(api, cert.appleTeamId);
     const ctx: IosSetupContext = { certId, cert, ascKeyId, distributionType };
     const profileId = yield* resolveIosProfileId(api, input, ctx);
 
@@ -205,6 +215,6 @@ export const rebindIosBundle = (api: ApiClient, input: IosSetupInput) =>
         ascApiKeyId: ascKeyId,
       },
     });
-    yield* Console.log("iOS bundle configuration rebind complete.");
+    yield* printHuman("iOS bundle configuration rebind complete.");
     return undefined;
   });

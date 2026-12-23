@@ -61,7 +61,7 @@ describe("creating a robot account", () => {
 
       // The private key is the raw age secret and matches the registered public
       // half — it is what gets bundled into BETTER_UPDATE_ROBOT.
-      expect(robot.identityPrivateKey.startsWith("AGE-SECRET-KEY-1")).toBe(true);
+      expect(robot.identityPrivateKey.startsWith("AGE-SECRET-KEY-PQ-1")).toBe(true);
       const derived = yield* Effect.promise(async () => deriveRecipient(robot.identityPrivateKey));
       expect(derived).toBe(captured[0]?.publicKey);
     }),

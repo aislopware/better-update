@@ -1,5 +1,3 @@
-import path from "node:path";
-
 import { compact } from "@better-update/type-guards";
 import { Effect } from "effect";
 import { Command, Flag } from "effect/cli";
@@ -16,17 +14,24 @@ import {
   showIosBinding,
 } from "../../application/credentials-rebind";
 import { IOS_DISTRIBUTION_TO_TYPE } from "../../lib/credentials-downloader";
+import { readEasJson, resolveEasBuildProfile } from "../../lib/eas-config";
 import { MissingCredentialsError } from "../../lib/exit-codes";
+import { locateIosProject } from "../../lib/ios-project-dir";
 import { printHuman } from "../../lib/output";
 import { optionalFlag } from "../../lib/params";
 import { readAppMetaOptional, readProjectId } from "../../lib/project-link";
 import { promptSelect, promptText } from "../../lib/prompts";
 import { runCommand } from "../../lib/run-command";
-import { discoverSignedTargetsIfPresent, pickMainTarget } from "../../lib/xcode-targets";
+import {
+  APP_CLIP_PRODUCT_TYPE,
+  discoverSignedTargetsIfPresent,
+  pickMainTarget,
+} from "../../lib/xcode-targets";
 import { apiClient } from "../../services/api-client";
 import { CliRuntime } from "../../services/cli-runtime";
 
 import type { IosDistribution } from "../../lib/build-profile";
+import type { DiscoveredTarget } from "../../lib/xcode-targets";
 import type { ApiClient } from "../../services/api-client";
 
 /**
@@ -60,7 +65,7 @@ const bindAndroidFcmGsa = (
     if (app === undefined) {
       return yield* new MissingCredentialsError({
         message: `No Android build credentials for ${input.applicationIdentifier}.`,
-        hint: "Run `better-update credentials configure --platform android` (without --bind-fcm-gsa) first to create one.",
+        hint: `Run \`better-update credentials configure --platform android --android-package ${input.applicationIdentifier}\` (without --bind-fcm-gsa) first to create one.`,
       });
     }
     const groups = yield* api.androidBuildCredentials.list({
@@ -70,7 +75,7 @@ const bindAndroidFcmGsa = (
     if (group === undefined) {
       return yield* new MissingCredentialsError({
         message: `No default Android build credentials group for ${input.applicationIdentifier}.`,
-        hint: "Run `better-update credentials configure --platform android` (without --bind-fcm-gsa) first.",
+        hint: `Run \`better-update credentials configure --platform android --android-package ${input.applicationIdentifier}\` (without --bind-fcm-gsa) first.`,
       });
     }
     yield* api.androidBuildCredentials.update({
@@ -103,7 +108,7 @@ const bindBundleResource = (
     if (match === undefined) {
       return yield* new MissingCredentialsError({
         message: `No iOS bundle configuration for ${input.bundleIdentifier} (${input.distribution}).`,
-        hint: "Run credentials configure --platform ios (without --bind-*) once to create it.",
+        hint: `Run \`better-update credentials configure --platform ios --bundle ${input.bundleIdentifier} --distribution ${input.distribution}\` (without --bind-*) once to create it.`,
       });
     }
     yield* api.iosBundleConfigurations.update({
@@ -201,7 +206,7 @@ interface ConfigureIosTargetsArgs {
   readonly api: ApiClient;
   readonly projectId: string;
   readonly distribution: IosDistribution;
-  readonly targets: readonly { readonly targetName: string; readonly bundleId: string }[];
+  readonly targets: readonly DiscoveredTarget[];
 }
 
 // Configure every signed target (main app + app extensions, e.g. a Notification
@@ -225,6 +230,7 @@ const configureIosTargets = (args: ConfigureIosTargetsArgs) =>
             projectId: args.projectId,
             bundleIdentifier: target.bundleId,
             distribution: args.distribution,
+            appClip: target.productType === APP_CLIP_PRODUCT_TYPE,
           };
           yield* printHuman("");
           yield* printHuman(`${target.targetName} (${target.bundleId})`);
@@ -261,6 +267,34 @@ interface RunConfigureIosArgs {
   readonly bindAscKey: string | undefined;
 }
 
+/**
+ * Where the iOS project is, and whether eas.json's profiles agree on one. The
+ * command takes no build profile, so the project they agree on wins over the
+ * conventional `ios/`.
+ */
+const findIosProject = (root: string) =>
+  Effect.gen(function* () {
+    const config = yield* readEasJson(root).pipe(Effect.orElseSucceed(() => ({ build: {} })));
+    const profiles = yield* Effect.forEach(Object.keys(config.build ?? {}), (name) =>
+      resolveEasBuildProfile(config, name).pipe(Effect.orElseSucceed(() => undefined)),
+    );
+    const [location, ...others] = yield* Effect.all(
+      profiles
+        .flatMap((profile) => profile?.ios ?? [])
+        .filter((ios) => (ios.workspace ?? ios.project) !== undefined)
+        .map((ios) => locateIosProject(root, ios)),
+    );
+    // A named project is read wherever its workspace is, so only it has to match.
+    const agreed = others.every(
+      (other) =>
+        (other.projectPath ?? other.iosDir) === (location?.projectPath ?? location?.iosDir),
+    );
+    return {
+      agreed,
+      project: location !== undefined && agreed ? location : yield* locateIosProject(root),
+    };
+  });
+
 const runConfigureIos = (args: RunConfigureIosArgs) =>
   Effect.gen(function* () {
     const { api, projectId, root, distribution } = args;
@@ -276,24 +310,31 @@ const runConfigureIos = (args: RunConfigureIosArgs) =>
     const iosMeta = yield* readAppMetaOptional(root, "ios");
 
     if (!singleBundleOnly) {
+      const { agreed, project } = yield* findIosProject(root);
       const targets = yield* discoverSignedTargetsIfPresent({
-        iosDir: path.join(root, "ios"),
+        ...project,
         configurationName: IOS_DISCOVERY_CONFIGURATION,
       });
       // `pickMainTarget` only returns undefined for an empty set, so a defined
       // `main` also proves `targets` is non-empty — narrowing both at once.
       const main = targets === undefined ? undefined : pickMainTarget(targets);
       if (targets !== undefined && main !== undefined) {
-        yield* configureIosTargets({ api, projectId, distribution, targets });
+        // The main app goes first: its certificate signs the extensions too.
+        const ordered = [main, ...targets.filter((target) => target !== main)];
+        yield* configureIosTargets({ api, projectId, distribution, targets: ordered });
         return {
           platform: "ios",
           projectId,
           distribution,
           bundleIdentifier: main.bundleId,
-          bundleIdentifiers: targets.map((target) => target.bundleId),
+          bundleIdentifiers: ordered.map((target) => target.bundleId),
         } satisfies IosConfigureResult;
       }
-      if (iosMeta.bundleId !== undefined) {
+      if (!agreed) {
+        yield* printHuman(
+          `The eas.json build profiles name different iOS projects, so their targets cannot be discovered — configuring one bundle only. Run \`better-update credentials configure --platform ios --bundle <id> --distribution ${distribution}\` for each other bundle, app extensions included.`,
+        );
+      } else if (iosMeta.bundleId !== undefined) {
         yield* printHuman(
           "No prebuilt iOS project found — configuring the main bundle only. Run `expo prebuild` (or a build) once so app-extension targets are discovered and configured.",
         );

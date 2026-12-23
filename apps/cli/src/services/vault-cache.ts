@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
+import { fingerprint } from "@better-update/credentials-crypto";
 import { fromBase64, toBase64 } from "@better-update/encoding";
 import { safeJsonParse } from "@better-update/safe-json";
 import { isRecord } from "@better-update/type-guards";
@@ -45,9 +46,17 @@ export interface VaultCacheKey {
   readonly vaultKind?: VaultKind | undefined;
 }
 
+/** Keeps the credentials and env vaults of one org + recipient apart. */
+const vaultPrefix = (key: VaultCacheKey): string => (key.vaultKind === "env" ? "env:" : "");
+
 /**
- * The keychain account a cached vault key is stored under: org + recipient,
- * namespaced by vault kind so the credentials and env vaults cache independently.
+ * The keychain account a cached vault key is stored under: org + recipient
+ * fingerprint, namespaced by vault kind so the credentials and env vaults cache
+ * independently.
+ *
+ * The fingerprint stands in for the recipient itself because Bun stores this name
+ * in the Windows credential's `UserName`, which is limited to 513 characters, and a
+ * post-quantum recipient has about 1,960.
  *
  * The org is in the key because a `device` recipient is USER-scoped (one age key
  * per machine, shared by every org the user belongs to) while `org_vault_key_wraps`
@@ -57,15 +66,21 @@ export interface VaultCacheKey {
  * org B holds (the server compares only the version NUMBER, so a cross-org seal at
  * a matching version is accepted and undecryptable forever).
  *
- * Entries written before the org was in the key sit at a different account name
- * and are simply never read again; {@link legacyCacheAccount} evicts them.
+ * Entries written by older versions sit at different account names and are simply
+ * never read again; {@link legacyCacheAccounts} lists them for eviction.
  */
-const cacheAccount = (key: VaultCacheKey): string =>
-  `${key.vaultKind === "env" ? "env:" : ""}${key.orgId}:${key.publicKey}`;
+export const cacheAccount = (key: VaultCacheKey): string =>
+  `${vaultPrefix(key)}${key.orgId}:${fingerprint(key.publicKey)}`;
 
-/** Pre-org account name, kept only so a stale entry can be deleted rather than left holding a vault key. */
-const legacyCacheAccount = (key: VaultCacheKey): string =>
-  key.vaultKind === "env" ? `env:${key.publicKey}` : key.publicKey;
+/**
+ * Account names older versions used (org + full recipient, and before that the bare
+ * recipient), kept only so a stale entry can be deleted rather than left holding a
+ * vault key.
+ */
+export const legacyCacheAccounts = (key: VaultCacheKey): readonly string[] => [
+  `${vaultPrefix(key)}${key.orgId}:${key.publicKey}`,
+  `${vaultPrefix(key)}${key.publicKey}`,
+];
 
 /** The on-disk (keychain) shape: base64 vault key + provenance + an absolute expiry. */
 interface CachedVaultEntry {
@@ -230,12 +245,12 @@ export const VaultCacheLive = Layer.effect(
             return;
           }
           const now = yield* Clock.currentTimeMillis;
-          // Drop any pre-org entry for this recipient on the way past: nothing
-          // reads it anymore, so left alone it would keep a real vault key at
-          // rest in the keychain forever. Plain delete rather than `evictStale`
+          // Drop any entry an older version left for this recipient on the way
+          // past: nothing reads it anymore, so left alone it would keep a real
+          // vault key at rest in the keychain forever. Plain delete rather than `evictStale`
           // — this runs on every unlock, and the `security` fallback is a
           // subprocess; `clear` is where thoroughness matters.
-          yield* deleteRaw(legacyCacheAccount(key));
+          yield* Effect.forEach(legacyCacheAccounts(key), deleteRaw, { discard: true });
           yield* writeRaw(cacheAccount(key), encodeCacheEntry(key.orgId, vault, now, opts?.ttlMs));
         }),
 
@@ -244,7 +259,9 @@ export const VaultCacheLive = Layer.effect(
       // cannot be deleted through the keyring API, and a plain best-effort delete
       // would report success while leaving the key readable to the next command.
       clear: (key) =>
-        Effect.andThen(evictStale(cacheAccount(key)), evictStale(legacyCacheAccount(key))),
+        Effect.forEach([cacheAccount(key), ...legacyCacheAccounts(key)], evictStale, {
+          discard: true,
+        }),
     };
   }),
 );

@@ -5,9 +5,17 @@ import { IdentityError } from "../lib/exit-codes";
 import { getActiveOrgId } from "./credential-cipher";
 import { forgetCachedEnvVaultKey, unlockEnvVaultKeyInteractive } from "./env-vault-access";
 import { rekeyEnvDek, wrapEnvKeyToRecipients } from "./env-vault-rekey";
+import { rewrapStoredDeks } from "./vault-dek-rewrap";
 
 import type { ApiClient } from "../services/api-client";
 import type { EnvRecipient } from "./env-vault-rekey";
+
+export interface EnvRotationOptions {
+  /** Never wrap the new key to this device or machine key: how a revocation takes env access away. */
+  readonly excludeKeyId?: string | undefined;
+  /** Drop every recovery recipient and wrap the new key to this one instead. */
+  readonly replaceRecovery?: EnvRecipient | undefined;
+}
 
 /**
  * Resolve the env vault's CURRENT recipients to the age recipients the new key is
@@ -15,24 +23,26 @@ import type { EnvRecipient } from "./env-vault-rekey";
  * already dropped the departing user's wraps server-side), and each id is resolved
  * to its public key: device/recovery/machine via `userEncryptionKeys`, account via
  * `accountKeys`. An id that no longer resolves (revoked) is dropped — the server
- * still enforces that a recovery recipient remains. `excludeKeyId` drops one
- * device/machine recipient from the re-wrap — the exclude-and-rotate a robot
- * revocation drives (account wraps are never matched by it).
+ * still enforces that a recovery recipient remains. {@link EnvRotationOptions} say
+ * which of them the new key is withheld from.
  */
-const rewrapSurvivingRecipients = (api: ApiClient, evKey: Uint8Array, excludeKeyId?: string) =>
+const rewrapSurvivingRecipients = (
+  api: ApiClient,
+  evKey: Uint8Array,
+  { excludeKeyId, replaceRecovery }: EnvRotationOptions,
+) =>
   Effect.gen(function* () {
     const { recipients } = yield* api.envVault.listWraps();
-    const [{ items: keys }, { items: accounts }] = yield* Effect.all([
-      api.userEncryptionKeys.list(),
-      api.accountKeys.list(),
-    ]);
+    const [{ items: keys }, { items: accounts }] = yield* Effect.all(
+      [api.userEncryptionKeys.list(), api.accountKeys.list()],
+      { concurrency: "unbounded" },
+    );
     const keyById = new Map(keys.map((key) => [key.id, key.publicKey]));
     const accountById = new Map(accounts.map((account) => [account.id, account.agePublicKey]));
-    const surviving = recipients.filter(
-      (wrap) =>
-        excludeKeyId === undefined ||
-        wrap.recipientKind === "account" ||
-        wrap.recipientId !== excludeKeyId,
+    const surviving = recipients.filter((wrap) =>
+      wrap.recipientKind === "recovery" && replaceRecovery !== undefined
+        ? false
+        : wrap.recipientKind === "account" || wrap.recipientId !== excludeKeyId,
     );
     const resolved: EnvRecipient[] = surviving.flatMap((wrap) => {
       const recipient =
@@ -43,7 +53,10 @@ const rewrapSurvivingRecipients = (api: ApiClient, evKey: Uint8Array, excludeKey
         ? []
         : [{ recipientKind: wrap.recipientKind, recipientId: wrap.recipientId, recipient }];
     });
-    return yield* wrapEnvKeyToRecipients(evKey, resolved);
+    return yield* wrapEnvKeyToRecipients(
+      evKey,
+      replaceRecovery === undefined ? resolved : [...resolved, replaceRecovery],
+    );
   });
 
 /** Re-key every env DEK under the new env key, bumping it to the next env version. */
@@ -52,36 +65,35 @@ const rekeyEnvDeksForRotation = (
   params: {
     readonly orgId: string;
     readonly fromKey: Uint8Array;
+    readonly fromVersion: number;
     readonly toKey: Uint8Array;
     readonly toVersion: number;
   },
 ) =>
   Effect.gen(function* () {
     const { deks } = yield* api.envVault.listCredentialDeks();
-    return yield* Effect.forEach(
-      deks,
-      (dek) =>
-        Effect.try({
-          try: () =>
-            rekeyEnvDek({
-              orgId: params.orgId,
-              credentialId: dek.credentialId,
-              wrappedDek: dek.wrappedDek,
-              from: params.fromKey,
-              fromVersion: dek.vaultVersion,
-              fromKind: "env",
-              to: params.toKey,
-              toVersion: params.toVersion,
-              toKind: "env",
-            }),
-          catch: () =>
-            new IdentityError({
-              message:
-                "Failed to re-key an env value during rotation — re-unlock the env vault and retry.",
-            }),
+    return yield* rewrapStoredDeks({
+      api,
+      vault: { kind: "env", version: params.fromVersion },
+      deks: deks.map(({ credentialId, wrappedDek, vaultVersion }) => ({
+        credentialType: "envVarValue" as const,
+        credentialId,
+        wrappedDek,
+        vaultVersion,
+      })),
+      rewrap: (dek) =>
+        rekeyEnvDek({
+          orgId: params.orgId,
+          credentialId: dek.credentialId,
+          wrappedDek: dek.wrappedDek,
+          from: params.fromKey,
+          fromVersion: dek.vaultVersion,
+          fromKind: "env",
+          to: params.toKey,
+          toVersion: params.toVersion,
+          toKind: "env",
         }),
-      { concurrency: "unbounded" },
-    );
+    });
   });
 
 /**
@@ -89,13 +101,8 @@ const rekeyEnvDeksForRotation = (
  * current recipients, re-key every env DEK, and submit atomically (the server
  * compare-and-swaps on the env version). Clears the env rotation-pending flag a
  * member removal raised. Drops the now-stale cached env key afterwards.
- * `options.excludeKeyId` revokes one device/machine recipient in the same move —
- * the new key is simply never wrapped to it.
  */
-export const rotateEnvVault = (
-  api: ApiClient,
-  options?: { readonly excludeKeyId?: string | undefined },
-) =>
+export const rotateEnvVault = (api: ApiClient, options: EnvRotationOptions = {}) =>
   Effect.gen(function* () {
     const orgId = yield* getActiveOrgId(api);
     const vault = yield* api.orgVault
@@ -114,13 +121,16 @@ export const rotateEnvVault = (
       });
     }
 
-    const current = yield* unlockEnvVaultKeyInteractive(api, orgId);
+    const current = yield* unlockEnvVaultKeyInteractive(api, orgId, {
+      currentVersion: vault.envVaultVersion,
+    });
     const toVersion = current.vaultVersion + 1;
     const newEvKey = generateVaultKey();
-    const wraps = yield* rewrapSurvivingRecipients(api, newEvKey, options?.excludeKeyId);
+    const wraps = yield* rewrapSurvivingRecipients(api, newEvKey, options);
     const envDeks = yield* rekeyEnvDeksForRotation(api, {
       orgId,
       fromKey: current.vaultKey,
+      fromVersion: current.vaultVersion,
       toKey: newEvKey,
       toVersion,
     });

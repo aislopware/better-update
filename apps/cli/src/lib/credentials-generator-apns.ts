@@ -3,14 +3,19 @@ import { compact, toOptional } from "@better-update/type-guards";
 // via Node ESM's cjs-module-lexer, so the entity managers + enums (Keys, ...) are read off
 // the default import.
 import AppleUtils from "@expo/apple-utils";
-import { FileSystem, Data, Effect } from "effect";
+import { Data, Effect } from "effect";
 
 import {
   openVaultSessionInteractive,
   sealForUpload,
   toUploadEnvelope,
 } from "../application/credential-cipher";
+import { rescueUnstoredKey } from "./credential-rescue";
 import { AppleIdGenerateFailedError, messageOf, wrap } from "./credentials-generator-apple";
+import {
+  requireDeletableStoredCopy,
+  requireSessionOnTeam,
+} from "./credentials-generator-apple-revoke";
 import { autoBindProjectId } from "./project-link";
 
 import type { ApiClient } from "../services/api-client";
@@ -50,17 +55,6 @@ const wrapKeyCreate = <T>(run: () => Promise<T>) =>
     },
   });
 
-// Best-effort rescue: persist the one-shot .p8 next to the user so a created-but-
-// unstored key is recoverable. Apple only lets a key be downloaded once, so once
-// the in-memory copy is gone the key is dead weight occupying a team slot.
-const writeRescueP8 = (keyId: string, p8Pem: string) =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const filePath = `AuthKey_${keyId}.p8`;
-    yield* fs.writeFileString(filePath, p8Pem, { mode: 0o600 });
-    return filePath;
-  });
-
 export interface GenerateApnsKeyViaAppleIdInput {
   readonly context: AppleUtils.RequestContext;
   readonly appleTeamIdentifier: string;
@@ -74,6 +68,8 @@ export const generateAndUploadApnsKeyViaAppleId = (
 ) =>
   Effect.gen(function* () {
     const ctx = input.context;
+    // Before the key exists, so a wrong passphrase costs nothing on Apple's side.
+    const session = yield* openVaultSessionInteractive(api);
 
     const key = yield* wrapKeyCreate(async () =>
       AppleUtils.Keys.createKeyAsync(ctx, { name: input.name, isApns: true }),
@@ -86,8 +82,7 @@ export const generateAndUploadApnsKeyViaAppleId = (
 
     const metadata = { keyId: key.id, appleTeamIdentifier: input.appleTeamIdentifier };
 
-    const persist = Effect.gen(function* () {
-      const session = yield* openVaultSessionInteractive(api);
+    const store = Effect.gen(function* () {
       const envelope = yield* sealForUpload({
         session,
         credentialType: "push-key",
@@ -104,26 +99,15 @@ export const generateAndUploadApnsKeyViaAppleId = (
       });
     });
 
-    // Anything after the one-shot download (vault unlock, seal, upload) failing
-    // leaves an orphaned key on Apple that can never be re-downloaded. Rescue the
-    // .p8 to disk and tell the user how to re-import it instead of losing it.
-    const created = yield* persist.pipe(
-      Effect.catch((error) =>
-        Effect.gen(function* () {
-          const rescuePath = yield* writeRescueP8(key.id, p8Pem).pipe(
-            Effect.catch(() => Effect.succeed(null)),
-          );
-          const where =
-            rescuePath === null
-              ? "could not be saved locally and is now unrecoverable"
-              : `was saved to ${rescuePath} — re-import with \`credentials generate push-key --p8 ${rescuePath} --key-id ${key.id} --apple-team-id ${input.appleTeamIdentifier}\``;
-          return yield* new AppleIdGenerateFailedError({
-            step: "store-apns-key",
-            message: `Created APNs key ${key.id} on Apple but failed to store it (${messageOf(error)}). The downloaded .p8 ${where}.`,
-          });
-        }),
-      ),
-    );
+    // The key can never be downloaded again, so losing it here would leave a dead
+    // key occupying one of the team's two slots.
+    const rescuePath = `AuthKey_${key.id}.p8`;
+    const created = yield* rescueUnstoredKey(store, {
+      created: `APNs key ${key.id}`,
+      files: [{ path: rescuePath, content: p8Pem }],
+      reimport: `better-update credentials generate push-key --p8 ${rescuePath} --key-id ${key.id} --apple-team-id ${input.appleTeamIdentifier}`,
+      toError: (message) => new AppleIdGenerateFailedError({ step: "store-apns-key", message }),
+    });
 
     return {
       id: created.id,
@@ -185,17 +169,30 @@ export interface RevokeLocalApnsKeyInput {
 
 /**
  * Revoke an APNs key on Apple and (optionally) delete the stored copy. Only keys
- * still present on the portal are revoked — one already gone upstream is treated
- * as `revokedOnApple: false` and still deleted locally, so cleanup never wedges.
+ * still present on the portal are revoked. One already gone upstream is treated as
+ * `revokedOnApple: false` and still deleted locally, so cleanup never wedges, but
+ * only when the session is on the key's own team: the stored `.p8` cannot be
+ * downloaded again.
  * Shared by the `revoke push-key` command and the interactive wizard.
  */
 export const revokeLocalApnsKey = (api: ApiClient, input: RevokeLocalApnsKeyInput) =>
   Effect.gen(function* () {
+    const { items } = yield* api.applePushKeys.list();
+    const local = items.find((entry) => entry.id === input.pushKeyId);
+    yield* requireDeletableStoredCopy(api, {
+      credential: `Push key ${input.keyId}`,
+      teamRowId: local?.appleTeamId,
+      keepLocal: input.keepLocal,
+    });
     const remoteKeys = yield* listApnsKeysViaAppleId(input.context);
     const present = remoteKeys.some((entry) => entry.developerPortalKeyId === input.keyId);
-    if (present) {
-      yield* revokeApnsKeyViaAppleId(input.context, input.keyId);
-    }
+    yield* present
+      ? revokeApnsKeyViaAppleId(input.context, input.keyId)
+      : requireSessionOnTeam(api, {
+          context: input.context,
+          credential: `Push key ${input.keyId}`,
+          teamRowId: local?.appleTeamId,
+        });
     if (!input.keepLocal) {
       yield* api.applePushKeys.delete({ params: { id: input.pushKeyId } });
     }

@@ -1,14 +1,14 @@
 import { Console, Effect } from "effect";
 
+import { iosCertificateTypeFor } from "../lib/apple-certificate-type";
+import { applePortalTeamId, promptAppleTeamId } from "../lib/apple-team-identifier";
 import { makeAppleTeamLabeler, pushKeyChoice } from "../lib/credential-choices";
-import {
-  ascKeyRequestContext,
-  generateAndUploadDistributionCertificate,
-} from "../lib/credentials-generator-apple";
+import { ascKeyRequestContext } from "../lib/credentials-generator-apple";
 import { uploadCredential } from "../lib/credentials-manager";
 import { CredentialValidationError, MissingCredentialsError } from "../lib/exit-codes";
 import { printHuman, printKeyValue } from "../lib/output";
 import { promptSelect, promptText } from "../lib/prompts";
+import { issueCertificate } from "./certificate-issue";
 import {
   ensureIosCredentials,
   pickIosAscKey,
@@ -64,9 +64,12 @@ const useExistingIosDistributionCert = (ctx: WizardContext) =>
   Effect.gen(function* () {
     const config = yield* promptForBundleConfig(ctx);
     yield* Console.log(
-      `Re-binding distribution certificate + provisioning profile for ${config.bundleIdentifier} (${config.distributionType}).`,
+      `Re-binding certificate + provisioning profile for ${config.bundleIdentifier} (${config.distributionType}).`,
     );
-    const { certId, cert } = yield* pickIosCertificate(ctx.api);
+    const { certId, cert } = yield* pickIosCertificate(ctx.api, {
+      certificateType: iosCertificateTypeFor(config.distributionType),
+      appleTeamId: config.appleTeamId,
+    });
     const ascKeyId = yield* pickIosAscKey(ctx.api, cert.appleTeamId);
     const setupCtx: IosSetupContext = {
       certId,
@@ -101,7 +104,7 @@ const generateNewIosDistributionCert = (ctx: WizardContext) =>
     if (teamKeys.length === 0) {
       return yield* new MissingCredentialsError({
         message: "No ASC API key linked to an Apple team.",
-        hint: "Upload an ASC API key first (App Store Connect API Key > Upload).",
+        hint: "Add one under App Store Connect API Key first. An uploaded key must be given its Apple Team ID.",
       });
     }
     const ascKeyId = yield* promptSelect<string>(
@@ -110,7 +113,7 @@ const generateNewIosDistributionCert = (ctx: WizardContext) =>
     );
     yield* Console.log("Requesting a distribution certificate from Apple...");
     const context = yield* ascKeyRequestContext(ctx.api, ascKeyId);
-    const created = yield* generateAndUploadDistributionCertificate(ctx.api, { context });
+    const created = yield* issueCertificate(ctx.api, context, "IOS_DISTRIBUTION");
     yield* Console.log("Distribution certificate generated.");
     yield* printKeyValue([
       ["ID", created.id],
@@ -129,18 +132,13 @@ const promptPushKeyMethod = () =>
     { value: "upload", label: "Upload a .p8 you already downloaded from the Apple portal" },
   ]);
 
-const addIosPushKey = (ctx: WizardContext) =>
+/** Create a push key through the Apple ID, or store a `.p8` downloaded from the portal. */
+const addPushKey = (ctx: WizardContext, defaultTeamRowId: string | null) =>
   Effect.gen(function* () {
     if ((yield* promptPushKeyMethod()) === "apple-id") {
       const created = yield* createApnsKeyViaAppleId(ctx.api, defaultApnsKeyName());
       yield* Console.log("APNs push key created and registered.");
-      yield* printKeyValue([
-        ["ID", created.id],
-        ["Key ID", created.keyId],
-        ["Apple team", created.appleTeamIdentifier],
-        ["Name", created.name],
-      ]);
-      return undefined;
+      return created;
     }
     yield* printHuman("Apple does not expose APNs key creation via the public ASC API.");
     yield* printHuman(`Create one here, download .p8, then return: ${APPLE_PUSH_KEY_PORTAL_URL}`);
@@ -152,19 +150,9 @@ const addIosPushKey = (ctx: WizardContext) =>
         message: `Push key ID "${keyId}" must be 10 uppercase alphanumeric characters.`,
       });
     }
-    const ascKeys = yield* ctx.api.ascApiKeys.list();
-    const teamKeys = ascKeys.items.filter((entry) => entry.appleTeamId !== null);
-    const [firstKey] = teamKeys;
-    const teamFromAsc =
-      teamKeys.length === 1 && firstKey !== undefined && firstKey.appleTeamId !== null
-        ? firstKey.appleTeamId
-        : undefined;
-    const appleTeamIdentifier = teamFromAsc ?? (yield* promptText("Apple Team identifier"));
-    if (!APPLE_TEN_CHARS.test(appleTeamIdentifier)) {
-      return yield* new CredentialValidationError({
-        message: "Apple Team ID must be 10 uppercase alphanumeric characters.",
-      });
-    }
+    const appleTeamIdentifier = yield* promptAppleTeamId(
+      yield* applePortalTeamId(ctx.api, defaultTeamRowId),
+    );
     const p8Path = yield* promptText("Path to the AuthKey_XXXXXXXXXX.p8 file");
     const created = yield* uploadCredential(ctx.api, {
       platform: "ios",
@@ -175,12 +163,22 @@ const addIosPushKey = (ctx: WizardContext) =>
       appleTeamIdentifier,
     });
     yield* Console.log("APNs push key registered.");
+    return { id: created.id, keyId, appleTeamIdentifier, name: created.name };
+  });
+
+const addIosPushKey = (ctx: WizardContext) =>
+  Effect.gen(function* () {
+    const { items } = yield* ctx.api.ascApiKeys.list();
+    // One team in use: a likely answer, but still the user's to confirm.
+    const teams = new Set(items.flatMap((key) => key.appleTeamId ?? []));
+    const [onlyTeam = null] = teams;
+    const created = yield* addPushKey(ctx, teams.size === 1 ? onlyTeam : null);
     yield* printKeyValue([
       ["ID", created.id],
-      ["Key ID", keyId],
-      ["Apple team", appleTeamIdentifier],
+      ["Key ID", created.keyId],
+      ["Apple team", created.appleTeamIdentifier],
+      ["Name", created.name],
     ]);
-    return undefined;
   });
 
 const bindIosPushKey = (ctx: WizardContext) =>
@@ -223,7 +221,7 @@ const setupProjectPushNotifications = (ctx: WizardContext) =>
     const teamLabel = makeAppleTeamLabeler(teams);
     const pushKeyId =
       choice === "add"
-        ? yield* createNewPushKeyForBundle(ctx, config.appleTeamId)
+        ? (yield* addPushKey(ctx, config.appleTeamId)).id
         : yield* promptSelect<string>(
             "Select a push key to bind",
             keys.items.map((key) => pushKeyChoice(key, teamLabel(key.appleTeamId))),
@@ -236,46 +234,6 @@ const setupProjectPushNotifications = (ctx: WizardContext) =>
       `Push notifications set up: key ${pushKeyId} bound to ${config.bundleIdentifier} (${config.distributionType}).`,
     );
     return undefined;
-  });
-
-const createNewPushKeyForBundle = (ctx: WizardContext, fallbackTeamId: string) =>
-  Effect.gen(function* () {
-    if ((yield* promptPushKeyMethod()) === "apple-id") {
-      const created = yield* createApnsKeyViaAppleId(ctx.api, defaultApnsKeyName());
-      yield* Console.log(`APNs push key ${created.keyId} created.`);
-      return created.id;
-    }
-    yield* printHuman("Apple does not expose APNs key creation via the public ASC API.");
-    yield* printHuman(`Create one here, download .p8, then return: ${APPLE_PUSH_KEY_PORTAL_URL}`);
-    const rawKeyId = (yield* promptText("APNs key ID (10 uppercase alphanumeric)"))
-      .trim()
-      .toUpperCase();
-    if (!APPLE_TEN_CHARS.test(rawKeyId)) {
-      return yield* new CredentialValidationError({
-        message: `Push key ID "${rawKeyId}" must be 10 uppercase alphanumeric characters.`,
-      });
-    }
-    const rawTeamId = (yield* promptText("Apple Team identifier", {
-      defaultValue: fallbackTeamId,
-    }))
-      .trim()
-      .toUpperCase();
-    if (!APPLE_TEN_CHARS.test(rawTeamId)) {
-      return yield* new CredentialValidationError({
-        message: "Apple Team ID must be 10 uppercase alphanumeric characters.",
-      });
-    }
-    const p8Path = yield* promptText("Path to the AuthKey_XXXXXXXXXX.p8 file");
-    const created = yield* uploadCredential(ctx.api, {
-      platform: "ios",
-      type: "push-key",
-      name: rawKeyId,
-      filePath: p8Path,
-      keyId: rawKeyId,
-      appleTeamIdentifier: rawTeamId,
-    });
-    yield* Console.log(`APNs push key ${rawKeyId} uploaded.`);
-    return created.id;
   });
 
 // ── Menus ────────────────────────────────────────────────────────

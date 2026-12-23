@@ -2,7 +2,7 @@ import { Effect } from "effect";
 import { Command } from "effect/cli";
 
 import { ASC_COMMON_ARGS, openAscSession } from "../../../application/app-store-connect";
-import { listBuilds } from "../../../application/apple-builds";
+import { encryptionLabel, listBuilds } from "../../../application/apple-builds";
 import { printHumanList } from "../../../lib/output";
 import { positiveIntFlag } from "../../../lib/params";
 import { runCommand } from "../../../lib/run-command";
@@ -25,7 +25,7 @@ export const buildsListCommand = Command.make(
           build.appVersion ?? "—",
           build.platform ?? "—",
           build.processingState,
-          build.usesNonExemptEncryption ? "non-exempt" : "exempt",
+          encryptionLabel(build.usesNonExemptEncryption),
           build.uploadedDate,
           build.id,
         ]),

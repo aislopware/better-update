@@ -46,17 +46,17 @@ export const parseProviderId = (raw: string): Effect.Effect<number, AppleAuthErr
       );
 };
 
-const readEnvProviderId: Effect.Effect<number | undefined, AppleAuthError, CliRuntime> = Effect.gen(
-  function* () {
+/** The provider that APPLE_PROVIDER_ID names, or undefined when it is not set. */
+export const readEnvProviderId: Effect.Effect<number | undefined, AppleAuthError, CliRuntime> =
+  Effect.gen(function* () {
     const raw = yield* readEnv(APPLE_PROVIDER_ID_ENV);
     if (!raw) {
       return undefined;
     }
     return yield* parseProviderId(raw);
-  },
-);
+  });
 
-const switchSessionProvider = (
+export const switchSessionProvider = (
   appleUtils: ProviderSwitcher,
   providerId: number,
 ): Effect.Effect<void, AppleAuthError> =>

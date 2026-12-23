@@ -6,13 +6,14 @@ import {
 import { toBase64 } from "@better-update/encoding";
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { FileSystem, Effect, Layer } from "effect";
+import { Cause, Effect, Exit, FileSystem, Layer } from "effect";
+import { TestConsole } from "effect/testing";
 
 import type { Identity } from "@better-update/credentials-crypto";
 import type { RequestContext } from "@expo/apple-utils";
 // eslint-disable-next-line import-plugin/no-namespace -- vi.mock factory accepts a partial of the entire module shape; namespace import is the only way to satisfy ModuleMockFactoryWithHelper at compile time
 import type * as AppleUtilsModule from "@expo/apple-utils";
-import type { Context, Exit } from "effect";
+import type { Context } from "effect";
 
 import { CliRuntime } from "../services/cli-runtime";
 import { DeviceUnlockMemoLive } from "../services/device-unlock-memo";
@@ -29,12 +30,16 @@ import {
   listDistributionCerts,
   revokeDistributionCert,
 } from "./credentials-generator-apple";
+import { revokeLocalDistributionCertificate } from "./credentials-generator-apple-revoke";
 import { makeInteractiveModeLayer } from "./interactive-mode";
+import { makeOutputModeLayer } from "./output-mode";
 import { failureError } from "./test-utils";
 
 import type { ApiClient } from "../services/api-client";
 // eslint-disable-next-line import-plugin/no-namespace -- same reason: typed vi.mock factory needs the full module namespace type
 import type * as AppleCertToP12Module from "./apple-cert-to-p12";
+// eslint-disable-next-line import-plugin/no-namespace -- same reason
+import type * as AscCredentialsModule from "./asc-credentials";
 
 // ── module-level mocks ──────────────────────────────────────────
 
@@ -53,6 +58,9 @@ const mocks = vi.hoisted(() => ({
   keysGetAsync: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
   keysGetInfoAsync: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
   keysRevokeAsync: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
+  certificatesUpload: vi.fn<(...args: unknown[]) => unknown>(),
+  certificatesDelete: vi.fn<(...args: unknown[]) => unknown>(),
+  fetchAscCredentials: vi.fn<(...args: unknown[]) => unknown>(),
   applePushKeysUpload: vi.fn<(...args: unknown[]) => unknown>(),
   applePushKeysDelete: vi.fn<(...args: unknown[]) => unknown>(),
   // Stand-in for apple-utils' MaxKeysCreatedError so the SUT's instanceof check
@@ -71,8 +79,18 @@ vi.mock(import("./apple-cert-to-p12"), async (importOriginal) => {
   } as unknown as typeof AppleCertToP12Module;
 });
 
+vi.mock(
+  import("./asc-credentials"),
+  () =>
+    ({
+      fetchAscCredentials: (...args: unknown[]) =>
+        Effect.sync(() => mocks.fetchAscCredentials(...args)),
+    }) as unknown as typeof AscCredentialsModule,
+);
+
 vi.mock(import("@expo/apple-utils"), () => {
   const mocked = {
+    Token: vi.fn<() => void>(),
     Certificate: {
       getAsync: mocks.certificateGetAsync,
       deleteAsync: mocks.certificateDeleteAsync,
@@ -97,6 +115,9 @@ vi.mock(import("@expo/apple-utils"), () => {
     CertificateType: {
       IOS_DISTRIBUTION: "IOS_DISTRIBUTION",
       IOS_DEVELOPMENT: "IOS_DEVELOPMENT",
+      DISTRIBUTION: "DISTRIBUTION",
+      DEVELOPMENT: "DEVELOPMENT",
+      MAC_APP_DISTRIBUTION: "MAC_APP_DISTRIBUTION",
       DEVELOPER_ID_APPLICATION: "DEVELOPER_ID_APPLICATION",
     },
     ProfileType: {
@@ -118,7 +139,8 @@ vi.mock(import("@expo/apple-utils"), () => {
 const certListItem = {
   id: "cert-local-1",
   serialNumber: "abc12345",
-  appleTeamId: "TEAM1234",
+  appleTeamId: "team-uuid-1",
+  certificateType: "IOS_DISTRIBUTION",
 };
 
 interface TestVault {
@@ -177,7 +199,8 @@ const buildApi = (vault: TestVault, roster: readonly RosterItem[] = []) =>
     },
     appleDistributionCertificates: {
       list: () => Effect.succeed({ items: [certListItem] }),
-      upload: () => Effect.succeed({ id: "cert-local-1", appleTeamId: "team-uuid-1" }),
+      upload: mocks.certificatesUpload,
+      delete: mocks.certificatesDelete,
     },
     appleProvisioningProfiles: {
       upload: (args: { payload: { deviceRosterHash?: string; isManaged?: boolean } }) =>
@@ -193,7 +216,30 @@ const buildApi = (vault: TestVault, roster: readonly RosterItem[] = []) =>
           };
         }),
     },
+    ascApiKeys: {
+      list: () =>
+        Effect.succeed({
+          items: [
+            { id: "asc-team-1", appleTeamId: "team-uuid-1" },
+            { id: "asc-team-2", appleTeamId: "team-uuid-2" },
+            { id: "asc-no-team", appleTeamId: null },
+          ],
+        }),
+    },
+    appleTeams: {
+      list: () =>
+        Effect.succeed({
+          items: [
+            { id: "team-uuid-1", appleTeamId: "TEAM123456", name: null },
+            { id: "team-uuid-2", appleTeamId: "OTHER12345", name: null },
+          ],
+        }),
+    },
     applePushKeys: {
+      list: () =>
+        Effect.succeed({
+          items: [{ id: "push-local-1", keyId: "GONEKEY999", appleTeamId: "team-uuid-1" }],
+        }),
       upload: mocks.applePushKeysUpload,
       delete: mocks.applePushKeysDelete,
     },
@@ -203,12 +249,23 @@ const buildApi = (vault: TestVault, roster: readonly RosterItem[] = []) =>
 // and every credential upload now resolves the linked project id best-effort
 // (auto-bind, spec §1a) — the failing read makes that resolve to "not linked".
 // Record writes so the upload-failure test can assert the .p8 was rescued to disk.
-const recordedWrites: { path: string; content: string }[] = [];
+const pendingWrites = new Map<string, { content: string; mode: number | undefined }>();
+const recordedWrites: { path: string; content: string; mode: number | undefined }[] = [];
 const fsStubLayer = Layer.succeed(FileSystem.FileSystem, {
   readFileString: () => Effect.fail(new Error("no filesystem in tests")),
-  writeFileString: (path: string, content: string) =>
+  // A private file is written under a temporary name, then renamed into place.
+  readLink: () => Effect.fail(new Error("not a link")),
+  stat: () => Effect.fail(new Error("no such file")),
+  writeFile: (path: string, content: Uint8Array, options?: { readonly mode?: number }) =>
     Effect.sync(() => {
-      recordedWrites.push({ path, content });
+      pendingWrites.set(path, { content: new TextDecoder().decode(content), mode: options?.mode });
+    }),
+  rename: (from: string, to: string) =>
+    Effect.sync(() => {
+      const written = pendingWrites.get(from);
+      if (written !== undefined) {
+        recordedWrites.push({ path: to, ...written });
+      }
     }),
 } as unknown as Context.Service.Shape<typeof FileSystem.FileSystem>);
 
@@ -217,6 +274,7 @@ const vaultLayer = (privateKey: string) =>
   Layer.mergeAll(
     fsStubLayer,
     makeInteractiveModeLayer(false),
+    makeOutputModeLayer(false),
     Layer.succeed(CliRuntime, {
       argv: [],
       platform: "linux",
@@ -236,9 +294,15 @@ const vaultLayer = (privateKey: string) =>
     }),
   );
 
-const context: RequestContext = { teamId: "TEAM1234", providerId: 100 };
+const context: RequestContext = { teamId: "TEAM123456", providerId: 100 };
 
 beforeEach(() => {
+  mocks.certificatesUpload.mockReturnValue(
+    Effect.succeed({ id: "cert-local-1", appleTeamId: "team-uuid-1" }),
+  );
+  mocks.certificatesDelete.mockReturnValue(Effect.succeed({ deleted: true }));
+  mocks.fetchAscCredentials.mockReturnValue({ keyId: "KEY1234567", issuerId: null, p8Pem: "" });
+  pendingWrites.clear();
   recordedWrites.length = 0;
   recordedDeviceSyncs.length = 0;
   recordedProfileUploads.length = 0;
@@ -250,6 +314,32 @@ const apnsServiceList = [{ id: "U27F4V844T", name: "APNS", configurations: [] }]
 const UDID_A = "00008020-001d09503c68002e";
 const UDID_B = "fb55a12d0a917a55de9d773818bfb67586cf4484";
 const UDID_C = "00008030-001078380cd9802e";
+
+/** Apple with one certificate, listed only under `certificateType`. */
+const listCertificatesUnder = (certificateType: string) =>
+  mocks.certificateGetAsync.mockImplementation(async (...args: unknown[]) => {
+    const { query } = args[1] as { query: { filter: { certificateType: string } } };
+    return query.filter.certificateType === certificateType
+      ? [{ id: "cert-asc-1", attributes: { serialNumber: "abc12345" } }]
+      : [];
+  });
+
+const issuedCertificate = {
+  certificateP12: btoa("fake-p12"),
+  password: "fake-password",
+  certificate: { id: "PORTALCERT" },
+};
+
+const issuedMetadata = {
+  serialNumber: "ABC123",
+  validFrom: "2026-01-01T00:00:00Z",
+  validUntil: "2027-01-01T00:00:00Z",
+  appleTeamId: "TEAM123456",
+  appleTeamName: null,
+  developerIdIdentifier: null,
+  commonName: "iPhone Distribution: Example",
+  certificateType: "IOS_DISTRIBUTION",
+};
 
 // ── tests ──────────────────────────────────────────────────────
 
@@ -289,6 +379,28 @@ describe(generateAndUploadProvisioningProfile, () => {
       expect(profileArgs.certificates).toStrictEqual(["cert-asc-1"]);
       expect(profileArgs.devices).toStrictEqual([]);
       expect(profileArgs.profileType).toBe("IOS_APP_STORE");
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, vaultLayer("unused-identity")))),
+  );
+
+  it.effect("never registers an App Clip as a standalone App ID", () =>
+    Effect.gen(function* () {
+      mocks.certificateGetAsync.mockResolvedValue([
+        { id: "cert-asc-1", attributes: { serialNumber: "abc12345" } },
+      ]);
+      mocks.bundleIdFindAsync.mockResolvedValue(null);
+
+      const error = yield* Effect.flip(
+        generateAndUploadProvisioningProfile(buildApi(yield* makeTestVault), {
+          context,
+          distributionCertificateId: "cert-local-1",
+          bundleIdentifier: "com.example.app.Clip",
+          distributionType: "APP_STORE",
+          appClip: true,
+        }),
+      );
+
+      expect(error).toMatchObject({ message: expect.stringContaining("--app-clip") });
+      expect(mocks.bundleIdCreateAsync).not.toHaveBeenCalled();
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, vaultLayer("unused-identity")))),
   );
 
@@ -443,6 +555,74 @@ describe(generateAndUploadProvisioningProfile, () => {
       expect(exit._tag).toBe("Failure");
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, vaultLayer("unused-identity")))),
   );
+
+  it.effect("finds an Apple Distribution certificate, which Apple files under DISTRIBUTION", () =>
+    Effect.gen(function* () {
+      listCertificatesUnder("DISTRIBUTION");
+      mocks.bundleIdFindAsync.mockResolvedValue({ id: "bundle-asc-1" });
+      mocks.profileCreateAsync.mockResolvedValue({
+        attributes: { profileContent: btoa("fake-profile") },
+      });
+
+      yield* generateAndUploadProvisioningProfile(buildApi(yield* makeTestVault), {
+        context,
+        distributionCertificateId: "cert-local-1",
+        bundleIdentifier: "com.example.app",
+        distributionType: "APP_STORE",
+      });
+
+      const [, profileArgs] = mocks.profileCreateAsync.mock.calls[0] as [
+        unknown,
+        { certificates: string[] },
+      ];
+      expect(profileArgs.certificates).toStrictEqual(["cert-asc-1"]);
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, vaultLayer("unused-identity")))),
+  );
+
+  it.effect("names both kinds when a distribution certificate is used for development", () =>
+    Effect.gen(function* () {
+      listCertificatesUnder("IOS_DISTRIBUTION");
+      mocks.bundleIdFindAsync.mockResolvedValue({ id: "bundle-asc-1" });
+
+      const error = yield* generateAndUploadProvisioningProfile(buildApi(yield* makeTestVault), {
+        context,
+        distributionCertificateId: "cert-local-1",
+        bundleIdentifier: "com.example.app",
+        distributionType: "DEVELOPMENT",
+      }).pipe(Effect.flip);
+
+      expect(error.message).toContain("needs a development certificate");
+      expect(error.message).toContain("IOS_DISTRIBUTION");
+      expect(mocks.profileCreateAsync).not.toHaveBeenCalled();
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, vaultLayer("unused-identity")))),
+  );
+
+  it.effect("returns the devices the profile leaves out", () =>
+    Effect.gen(function* () {
+      listCertificatesUnder("IOS_DISTRIBUTION");
+      mocks.bundleIdFindAsync.mockResolvedValue({ id: "bundle-asc-1" });
+      mocks.deviceGetAsync.mockResolvedValue([
+        { id: "rec-a", attributes: { udid: UDID_A, name: "iPhone A", deviceClass: "IPHONE" } },
+      ]);
+      mocks.deviceCreateAsync.mockRejectedValue(new Error("still processing"));
+      mocks.profileCreateAsync.mockResolvedValue({
+        attributes: { profileContent: btoa("fake-adhoc") },
+      });
+
+      const api = buildApi(yield* makeTestVault, [
+        { id: "dev-a", identifier: UDID_A, name: "iPhone A", enabled: true },
+        { id: "dev-b", identifier: UDID_B, name: "iPhone B", enabled: true },
+      ]);
+      const result = yield* generateAndUploadProvisioningProfile(api, {
+        context,
+        distributionCertificateId: "cert-local-1",
+        bundleIdentifier: "com.example.app",
+        distributionType: "AD_HOC",
+      });
+
+      expect(result.unprovisionableDevices).toStrictEqual([UDID_B]);
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, vaultLayer("unused-identity")))),
+  );
 });
 
 describe(generateAndUploadDistributionCertificate, () => {
@@ -457,7 +637,10 @@ describe(generateAndUploadDistributionCertificate, () => {
       const vault = yield* makeTestVault;
       const api = buildApi(vault);
       const exit = yield* Effect.exit(
-        generateAndUploadDistributionCertificate(api, { context }),
+        generateAndUploadDistributionCertificate(api, {
+          context,
+          certificateType: "IOS_DISTRIBUTION",
+        }),
       ).pipe(
         Effect.provide(Layer.mergeAll(NodeServices.layer, vaultLayer(vault.identity.privateKey))),
       );
@@ -473,7 +656,10 @@ describe(generateAndUploadDistributionCertificate, () => {
       const vault = yield* makeTestVault;
       const api = buildApi(vault);
       const exit = yield* Effect.exit(
-        generateAndUploadDistributionCertificate(api, { context }),
+        generateAndUploadDistributionCertificate(api, {
+          context,
+          certificateType: "IOS_DISTRIBUTION",
+        }),
       ).pipe(
         Effect.provide(Layer.mergeAll(NodeServices.layer, vaultLayer(vault.identity.privateKey))),
       );
@@ -489,7 +675,7 @@ describe(generateAndUploadDistributionCertificate, () => {
   it.effect("returns the apple_teams UUID alongside the Apple Developer identifier", () =>
     Effect.gen(function* () {
       mocks.createCertAndP12Async.mockResolvedValue({
-        certificateP12: "fake-p12-base64",
+        certificateP12: btoa("fake-p12"),
         password: "fake-password",
         certificate: { id: "cert-developer-portal-1" },
       });
@@ -508,6 +694,7 @@ describe(generateAndUploadDistributionCertificate, () => {
       const api = buildApi(vault);
       const result = yield* generateAndUploadDistributionCertificate(api, {
         context,
+        certificateType: "IOS_DISTRIBUTION",
       }).pipe(
         Effect.provide(Layer.mergeAll(NodeServices.layer, vaultLayer(vault.identity.privateKey))),
       );
@@ -516,6 +703,132 @@ describe(generateAndUploadDistributionCertificate, () => {
       expect(result.appleTeamId).toBe("team-uuid-1");
       expect(result.appleTeamIdentifier).toBe("TEAM123456");
       expect(result.developerPortalIdentifier).toBe("cert-developer-portal-1");
+    }),
+  );
+});
+
+describe("a certificate that cannot be stored", () => {
+  it.effect("asks Apple for nothing when the vault does not open", () =>
+    Effect.gen(function* () {
+      const exit = yield* Effect.exit(
+        generateAndUploadDistributionCertificate(buildApi(yield* makeTestVault), {
+          context,
+          certificateType: "IOS_DISTRIBUTION",
+        }),
+      );
+
+      expect(exit._tag).toBe("Failure");
+      expect(mocks.createCertAndP12Async).not.toHaveBeenCalled();
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, vaultLayer("wrong-identity")))),
+  );
+
+  it.effect("saves the .p12 and its password when the upload fails, and prints neither", () =>
+    Effect.gen(function* () {
+      mocks.createCertAndP12Async.mockResolvedValue(issuedCertificate);
+      mocks.extractMetadataFromP12.mockReturnValue(issuedMetadata);
+      mocks.certificatesUpload.mockReturnValue(Effect.fail(new Error("upload boom")));
+
+      const vault = yield* makeTestVault;
+      const error = yield* generateAndUploadDistributionCertificate(buildApi(vault), {
+        context,
+        certificateType: "IOS_DISTRIBUTION",
+      }).pipe(
+        Effect.flip,
+        Effect.provide(Layer.mergeAll(NodeServices.layer, vaultLayer(vault.identity.privateKey))),
+      );
+
+      expect(recordedWrites).toStrictEqual([
+        { path: "AppleCertificate_PORTALCERT.p12", content: "fake-p12", mode: 0o600 },
+        {
+          path: "AppleCertificate_PORTALCERT.p12.password",
+          content: "fake-password",
+          mode: 0o600,
+        },
+      ]);
+      expect(error.message).toContain("upload boom");
+      expect(error.message).toContain("--file AppleCertificate_PORTALCERT.p12 ");
+      expect(error.message).not.toContain("fake-password");
+    }),
+  );
+
+  it.effect("saves them when the user cancels during the upload", () =>
+    Effect.gen(function* () {
+      mocks.createCertAndP12Async.mockResolvedValue(issuedCertificate);
+      mocks.extractMetadataFromP12.mockReturnValue(issuedMetadata);
+      mocks.certificatesUpload.mockReturnValue(Effect.interrupt);
+
+      const vault = yield* makeTestVault;
+      const exit = yield* Effect.exit(
+        generateAndUploadDistributionCertificate(buildApi(vault), {
+          context,
+          certificateType: "IOS_DISTRIBUTION",
+        }),
+      ).pipe(
+        Effect.provide(Layer.mergeAll(NodeServices.layer, vaultLayer(vault.identity.privateKey))),
+      );
+
+      expect(Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)).toBe(true);
+      expect(recordedWrites).toHaveLength(2);
+      expect((yield* TestConsole.errorLines).map(String).join("\n")).toContain(
+        "AppleCertificate_PORTALCERT.p12",
+      );
+    }),
+  );
+});
+
+describe(revokeLocalDistributionCertificate, () => {
+  const revoke = (ascApiKeyId: string) =>
+    Effect.gen(function* () {
+      const api = buildApi(yield* makeTestVault);
+      return yield* revokeLocalDistributionCertificate(api, {
+        ascApiKeyId,
+        distributionCertificateId: "cert-local-1",
+      });
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, vaultLayer("unused-identity"))));
+
+  it.effect("revokes an Apple Distribution certificate, then deletes the stored copy", () =>
+    Effect.gen(function* () {
+      listCertificatesUnder("DISTRIBUTION");
+      mocks.certificateDeleteAsync.mockResolvedValue(undefined);
+
+      const result = yield* revoke("asc-team-1");
+
+      expect(result).toMatchObject({ revokedOnApple: true, deletedLocally: true });
+      expect(mocks.certificateDeleteAsync).toHaveBeenCalledWith(expect.anything(), {
+        id: "cert-asc-1",
+      });
+    }),
+  );
+
+  it.effect("deletes the stored copy when the certificate's own team no longer lists it", () =>
+    Effect.gen(function* () {
+      mocks.certificateGetAsync.mockResolvedValue([]);
+
+      const result = yield* revoke("asc-team-1");
+
+      expect(result).toMatchObject({ revokedOnApple: false, deletedLocally: true });
+    }),
+  );
+
+  it.effect("refuses a key of another team before calling Apple", () =>
+    Effect.gen(function* () {
+      const error = yield* revoke("asc-team-2").pipe(Effect.flip);
+
+      expect(error.message).toContain("TEAM123456");
+      expect(error.message).toContain("OTHER12345");
+      expect(mocks.certificateGetAsync).not.toHaveBeenCalled();
+      expect(mocks.certificatesDelete).not.toHaveBeenCalled();
+    }),
+  );
+
+  it.effect("keeps the stored copy when a team-less key does not list the certificate", () =>
+    Effect.gen(function* () {
+      mocks.certificateGetAsync.mockResolvedValue([]);
+
+      const error = yield* revoke("asc-no-team").pipe(Effect.flip);
+
+      expect(error.message).toContain("no known Apple team");
+      expect(mocks.certificatesDelete).not.toHaveBeenCalled();
     }),
   );
 });
@@ -535,7 +848,7 @@ describe(listDistributionCerts, () => {
         },
       ]);
 
-      const result = yield* listDistributionCerts(context, "IOS_DISTRIBUTION");
+      const result = yield* listDistributionCerts(context, "MAC_APP_DISTRIBUTION");
 
       expect(result).toStrictEqual([
         {
@@ -550,7 +863,23 @@ describe(listDistributionCerts, () => {
         unknown,
         { query: { filter: { certificateType: string } } },
       ];
-      expect(args.query.filter.certificateType).toBe("IOS_DISTRIBUTION");
+      expect(args.query.filter.certificateType).toBe("MAC_APP_DISTRIBUTION");
+    }),
+  );
+
+  it.effect("lists the universal certificates with the iOS-only ones of the same kind", () =>
+    Effect.gen(function* () {
+      mocks.certificateGetAsync.mockResolvedValue([]);
+
+      yield* listDistributionCerts(context, "IOS_DEVELOPMENT");
+
+      expect(
+        mocks.certificateGetAsync.mock.calls.map(
+          ([, args]) =>
+            (args as { query: { filter: { certificateType: string } } }).query.filter
+              .certificateType,
+        ),
+      ).toStrictEqual(["IOS_DEVELOPMENT", "DEVELOPMENT"]);
     }),
   );
 
@@ -692,6 +1021,22 @@ describe(generateAndUploadApnsKeyViaAppleId, () => {
     }),
   );
 
+  it.effect("creates no key when the vault does not open", () =>
+    Effect.gen(function* () {
+      const exit = yield* Effect.exit(
+        generateAndUploadApnsKeyViaAppleId(buildApi(yield* makeTestVault), {
+          context,
+          appleTeamIdentifier: "TEAM123456",
+          appleTeamName: null,
+          name: "x",
+        }),
+      );
+
+      expect(exit._tag).toBe("Failure");
+      expect(mocks.keysCreateAsync).not.toHaveBeenCalled();
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, vaultLayer("wrong-identity")))),
+  );
+
   it.effect("surfaces a download failure without swallowing the orphaned key", () =>
     Effect.gen(function* () {
       mocks.keysCreateAsync.mockResolvedValue({
@@ -749,6 +1094,7 @@ describe(generateAndUploadApnsKeyViaAppleId, () => {
       expect(failureTag(exit)).toBe("AppleIdGenerateFailedError");
       expect(recordedWrites).toHaveLength(1);
       expect(recordedWrites[0]?.path).toBe("AuthKey_APNSKEY123.p8");
+      expect(recordedWrites[0]?.mode).toBe(0o600);
       expect(recordedWrites[0]?.content).toContain("BEGIN PRIVATE KEY");
     }),
   );
@@ -782,6 +1128,61 @@ describe(listApnsKeysViaAppleId, () => {
       expect(result).toStrictEqual([
         { developerPortalKeyId: "k1", name: "apns one", canRevoke: true },
       ]);
+    }),
+  );
+});
+
+describe("revoking what is shared with all projects", () => {
+  /** The API as seen by an org admin or somebody else, with the Apple team shared. */
+  const sharedApi = (isOrgAdmin: boolean) =>
+    Effect.gen(function* () {
+      const api = buildApi(yield* makeTestVault);
+      return {
+        ...api,
+        me: { get: () => Effect.succeed({ canManageOrgSettings: isOrgAdmin }) },
+        appleTeams: {
+          list: () => Effect.succeed({ items: [{ id: "team-uuid-1", boundToAllProjects: true }] }),
+        },
+      } as unknown as ApiClient;
+    });
+  const certificate = (api: ApiClient, keepLocal = false) =>
+    revokeLocalDistributionCertificate(api, {
+      ascApiKeyId: "asc-team-1",
+      distributionCertificateId: "cert-local-1",
+      keepLocal,
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, vaultLayer("unused-identity"))));
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    listCertificatesUnder("DISTRIBUTION");
+    mocks.certificateDeleteAsync.mockResolvedValue(undefined);
+  });
+
+  // Apple's side cannot be undone, so the server's refusal must not come after it.
+  it.effect("stops before Apple when the stored copy could not be deleted", () =>
+    Effect.gen(function* () {
+      const api = yield* sharedApi(false);
+      const push = revokeLocalApnsKey(api, {
+        context,
+        pushKeyId: "push-local-1",
+        keyId: "APNSKEY123",
+        keepLocal: false,
+      });
+      const errors = [yield* Effect.flip(certificate(api)), yield* Effect.flip(push)];
+      const refused = expect.stringContaining("only an org admin can delete the stored copy");
+      expect(errors.map((error) => error.message)).toStrictEqual([refused, refused]);
+      expect(mocks.certificateGetAsync).not.toHaveBeenCalled();
+      expect(mocks.certificateDeleteAsync).not.toHaveBeenCalled();
+      expect(mocks.keysGetAsync).not.toHaveBeenCalled();
+    }),
+  );
+
+  it.effect("revokes for an org admin, and for anybody who keeps the stored copy", () =>
+    Effect.gen(function* () {
+      const byAdmin = yield* certificate(yield* sharedApi(true));
+      expect(byAdmin).toMatchObject({ revokedOnApple: true, deletedLocally: true });
+      const kept = yield* certificate(yield* sharedApi(false), true);
+      expect(kept).toMatchObject({ revokedOnApple: true, deletedLocally: false });
     }),
   );
 });
@@ -861,6 +1262,23 @@ describe(revokeLocalApnsKey, () => {
       expect(result.deletedLocally).toBe(true);
       expect(mocks.keysRevokeAsync).not.toHaveBeenCalled();
       expect(mocks.applePushKeysDelete).toHaveBeenCalledTimes(1);
+    }),
+  );
+
+  it.effect("keeps the stored .p8 when the session is on another team", () =>
+    Effect.gen(function* () {
+      mocks.keysGetAsync.mockResolvedValue([]);
+
+      const error = yield* revokeLocalApnsKey(buildApi(yield* makeTestVault), {
+        context: { teamId: "OTHER12345", providerId: 100 },
+        pushKeyId: "push-local-1",
+        keyId: "GONEKEY999",
+        keepLocal: false,
+      }).pipe(Effect.flip);
+
+      expect(error.message).toContain("TEAM123456");
+      expect(error.message).toContain("OTHER12345");
+      expect(mocks.applePushKeysDelete).not.toHaveBeenCalled();
     }),
   );
 });

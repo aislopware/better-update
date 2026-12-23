@@ -2,11 +2,12 @@ import path from "node:path";
 
 import { fromBase64 } from "@better-update/encoding";
 import { compact } from "@better-update/type-guards";
-import { FileSystem, Console, Effect } from "effect";
+import { FileSystem, Effect } from "effect";
 
 import type { PlatformError } from "effect/PlatformError";
 
-import { autoProvisionExtensionProfile } from "./auto-provision-extension-profiles";
+import { wrapUnlessAuthError } from "./auth-errors";
+import { autoProvisionExtensionProfiles } from "./auto-provision-extension-profiles";
 import { decryptResolveSecret, openVaultSessionForBuild } from "./build-credential-decrypt";
 import { MissingCredentialsError } from "./exit-codes";
 
@@ -16,6 +17,8 @@ import type { CliRuntime } from "../services/cli-runtime";
 import type { DeviceUnlockMemo } from "../services/device-unlock-memo";
 import type { IdentityStore } from "../services/identity-store";
 import type { IosDistribution } from "./build-profile";
+import type { AuthRequiredError } from "./exit-codes";
+import type { OutputMode } from "./output-mode";
 import type { PromptServices } from "./prompts";
 
 export interface DownloadIosCredentialsOptions {
@@ -32,6 +35,8 @@ export interface DownloadIosCredentialsOptions {
    * the main bundle has an ASC API key bound.
    */
   readonly bundleIdentifiers: readonly string[];
+  /** Those of `bundleIdentifiers` that are App Clips. */
+  readonly appClipBundleIdentifiers?: readonly string[];
   readonly distribution: IosDistribution;
   readonly tempDir: string;
 }
@@ -141,7 +146,7 @@ type ResolveSettled =
   | {
       readonly status: "failed";
       readonly bundleIdentifier: string;
-      readonly error: MissingCredentialsError;
+      readonly error: AuthRequiredError | MissingCredentialsError;
     };
 
 const resolveOneBundleSettled = (
@@ -219,21 +224,25 @@ const resolveOneBundleSettled = (
         return Effect.succeed({
           status: "failed",
           bundleIdentifier: options.bundleIdentifier,
-          error: resolveErrorToMissingCredentials(error, "ios", options.bundleIdentifier),
+          error: wrapUnlessAuthError((cause) =>
+            resolveErrorToMissingCredentials(cause, "ios", options.bundleIdentifier),
+          )(error),
         });
       }),
     );
-
-const autoProvisionHint =
-  "Bind an ASC API key to the main bundle (`credentials configure --bind-asc-key <id>`); create one with `credentials generate asc-key` or import a .p8 with `credentials upload-asc-key` first if the team has none. Then rerun the build to auto-provision the extension bundles.";
 
 export const downloadIosCredentials = (
   api: ApiClient,
   options: DownloadIosCredentialsOptions,
 ): Effect.Effect<
   IosCredentials,
-  MissingCredentialsError | PlatformError,
-  FileSystem.FileSystem | CliRuntime | DeviceUnlockMemo | IdentityStore | PromptServices
+  AuthRequiredError | MissingCredentialsError | PlatformError,
+  | FileSystem.FileSystem
+  | CliRuntime
+  | DeviceUnlockMemo
+  | IdentityStore
+  | PromptServices
+  | OutputMode
 > =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -291,10 +300,13 @@ export const downloadIosCredentials = (
       )
       .map((entry) => entry.bundleIdentifier);
 
-    const provisioned = yield* maybeAutoProvision(api, {
+    const provisioned = yield* autoProvisionExtensionProfiles(api, {
       mainContext: mainEntry.value.context,
+      mainBundleIdentifier: options.mainBundleIdentifier,
       missing,
+      appClips: options.appClipBundleIdentifiers ?? [],
       projectId: options.projectId,
+      distribution: options.distribution,
       distributionType: IOS_DISTRIBUTION_TO_TYPE[options.distribution],
     });
 
@@ -326,75 +338,6 @@ export const downloadIosCredentials = (
       p12Password: mainEntry.value.p12Password,
       profiles,
     };
-  });
-
-interface AutoProvisionedEntry {
-  readonly bundleIdentifier: string;
-  readonly profileBase64: string;
-  readonly profileUuid: string;
-}
-
-const maybeAutoProvision = (
-  api: ApiClient,
-  params: {
-    readonly mainContext: ResolvedIosContext;
-    readonly missing: readonly string[];
-    readonly projectId: string;
-    readonly distributionType: "APP_STORE" | "AD_HOC" | "DEVELOPMENT" | "ENTERPRISE";
-  },
-): Effect.Effect<
-  readonly AutoProvisionedEntry[],
-  MissingCredentialsError | PlatformError,
-  FileSystem.FileSystem | CliRuntime | DeviceUnlockMemo | IdentityStore | PromptServices
-> =>
-  Effect.gen(function* () {
-    if (params.missing.length === 0) {
-      return [] as readonly AutoProvisionedEntry[];
-    }
-    const { ascApiKeyId } = params.mainContext;
-    if (ascApiKeyId === null) {
-      const list = params.missing.map((id) => `"${id}"`).join(", ");
-      return yield* new MissingCredentialsError({
-        message: `No iOS bundle configuration for extension bundle(s) ${list}, and no ASC API key is available for this Apple team to auto-provision them.`,
-        hint: autoProvisionHint,
-      });
-    }
-    yield* Console.log(
-      `Auto-provisioning ${params.missing.length} missing extension profile(s) via Apple ASC...`,
-    );
-    return yield* Effect.forEach(
-      params.missing,
-      (bundleIdentifier) =>
-        autoProvisionExtensionProfile(api, {
-          projectId: params.projectId,
-          bundleIdentifier,
-          distributionType: params.distributionType,
-          ascApiKeyId,
-          distributionCertificateId: params.mainContext.distributionCertificateId,
-          appleTeamId: params.mainContext.appleTeamId,
-        }).pipe(
-          Effect.map(
-            (created) =>
-              ({
-                bundleIdentifier: created.bundleIdentifier,
-                profileBase64: created.profileBase64,
-                profileUuid: created.profileUuid,
-              }) satisfies AutoProvisionedEntry,
-          ),
-          Effect.mapError((cause) => {
-            const tag = hasTag(cause) ? cause._tag : "AutoProvisionError";
-            const message =
-              hasTag(cause) && typeof cause.message === "string"
-                ? cause.message
-                : `Failed to auto-provision profile for "${bundleIdentifier}" (${tag})`;
-            return new MissingCredentialsError({
-              message: `Auto-provision failed for "${bundleIdentifier}": ${message}`,
-              hint: autoProvisionHint,
-            });
-          }),
-        ),
-      { concurrency: 2 },
-    );
   });
 
 const writeProfile = (
@@ -437,7 +380,7 @@ export const downloadAndroidCredentials = (
   options: DownloadAndroidCredentialsOptions,
 ): Effect.Effect<
   AndroidCredentials,
-  MissingCredentialsError | PlatformError,
+  AuthRequiredError | MissingCredentialsError | PlatformError,
   FileSystem.FileSystem | CliRuntime | DeviceUnlockMemo | IdentityStore | PromptServices
 > =>
   Effect.gen(function* () {
@@ -452,7 +395,11 @@ export const downloadAndroidCredentials = (
           ...compact({ buildProfile: options.buildProfile }),
         },
       })
-      .pipe(Effect.mapError((cause) => resolveErrorToMissingCredentials(cause, "android")));
+      .pipe(
+        Effect.mapError(
+          wrapUnlessAuthError((cause) => resolveErrorToMissingCredentials(cause, "android")),
+        ),
+      );
 
     if (resolved.platform !== "android") {
       return yield* new MissingCredentialsError({

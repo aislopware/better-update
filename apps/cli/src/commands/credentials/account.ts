@@ -2,21 +2,19 @@ import {
   generateAccountKey,
   openAccountKey,
   sealAccountKey,
-  wrapVaultKey,
 } from "@better-update/credentials-crypto";
-import { toBase64 } from "@better-update/encoding";
 import { Effect } from "effect";
 import { Command } from "effect/cli";
 
-import { getActiveOrgId } from "../../application/credential-cipher";
-import { orgHasCutOver, unlockEnvVaultKeyInteractive } from "../../application/env-vault-access";
+import { grantEnvRecipientIdempotent, orgHasCutOver } from "../../application/env-vault-access";
 import { escrowToEnvelope } from "../../application/passphrase-change";
 import { unlockDeviceIdentityInteractive } from "../../application/vault-access";
 import { IdentityError } from "../../lib/exit-codes";
-import { printHuman, printKeyValue } from "../../lib/output";
+import { printHuman, printHumanKeyValue } from "../../lib/output";
 import { promptPassword } from "../../lib/prompts";
 import { runCommand } from "../../lib/run-command";
 import { apiClient } from "../../services/api-client";
+import { displayRecipient } from "./vault-session";
 
 import type { ApiClient } from "../../services/api-client";
 
@@ -32,23 +30,12 @@ const findOwnAccountKey = (api: ApiClient) =>
  */
 const linkAccountKeyToEnv = (
   api: ApiClient,
-  params: { readonly accountKeyId: string; readonly agePublicKey: string },
+  account: { readonly id: string; readonly agePublicKey: string },
 ) =>
-  Effect.gen(function* () {
-    const ev = yield* unlockEnvVaultKeyInteractive(api, yield* getActiveOrgId(api));
-    const wrapped = yield* Effect.promise(async () =>
-      wrapVaultKey({ vaultKey: ev.vaultKey, recipient: params.agePublicKey }),
-    );
-    yield* api.envVault.addWrap({
-      payload: {
-        envVaultVersion: ev.vaultVersion,
-        wrap: {
-          recipientKind: "account",
-          recipientId: params.accountKeyId,
-          wrappedKey: toBase64(wrapped),
-        },
-      },
-    });
+  grantEnvRecipientIdempotent(api, {
+    recipientKind: "account",
+    recipientId: account.id,
+    recipient: account.agePublicKey,
   });
 
 /**
@@ -95,13 +82,10 @@ const createCommand = Command.make(
       // only false if the org vault was never initialized at all.
       const cutOver = yield* orgHasCutOver(api);
       if (cutOver) {
-        yield* linkAccountKeyToEnv(api, {
-          accountKeyId: registered.id,
-          agePublicKey: registered.agePublicKey,
-        });
+        yield* linkAccountKeyToEnv(api, registered);
       }
 
-      yield* printKeyValue([
+      yield* printHumanKeyValue([
         ["Account key fingerprint", registered.fingerprint],
         ["Env access", cutOver ? "granted (self-linked)" : "pending — vault not initialized"],
       ]);
@@ -139,9 +123,13 @@ const linkCommand = Command.make(
             "This organization's vault is not initialized. Run `better-update credentials identity init` first.",
         });
       }
-      yield* linkAccountKeyToEnv(api, { accountKeyId: own.id, agePublicKey: own.agePublicKey });
-      yield* printHuman(`Linked account key ${own.fingerprint} to the env vault.`);
-      return { linked: true, fingerprint: own.fingerprint };
+      const outcome = yield* linkAccountKeyToEnv(api, own);
+      yield* printHuman(
+        outcome === "granted"
+          ? `Linked account key ${own.fingerprint} to the env vault.`
+          : `Account key ${own.fingerprint} is already linked to the env vault.`,
+      );
+      return { linked: true, alreadyLinked: outcome === "already", fingerprint: own.fingerprint };
     },
     runCommand({ json: "value" }),
   ),
@@ -208,9 +196,9 @@ const showHandler = Effect.fn(
       );
       return { enrolled: false };
     }
-    yield* printKeyValue([
+    yield* printHumanKeyValue([
       ["Account key fingerprint", own.fingerprint],
-      ["Age recipient (public)", own.agePublicKey],
+      ["Age recipient (public)", yield* displayRecipient(own.agePublicKey)],
       ["Enrolled at", own.createdAt],
     ]);
     return { enrolled: true, fingerprint: own.fingerprint };

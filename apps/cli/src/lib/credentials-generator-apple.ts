@@ -13,25 +13,32 @@ import { compact, toOptional } from "@better-update/type-guards";
 // via Node ESM's cjs-module-lexer, so the entity managers + enums (Certificate, BundleId,
 // Profile, Device, ProfileType, CertificateType, Keys, ...) are read off the default import.
 import AppleUtils from "@expo/apple-utils";
-import { Console, Data, Effect } from "effect";
+import { Data, Effect } from "effect";
 
 import {
   openVaultSessionInteractive,
   sealForUpload,
   toUploadEnvelope,
 } from "../application/credential-cipher";
-import { ascCertificateTypes, ascCertificateTypesOfKind } from "./apple-asc-certificate-types";
+import { ascCertificateTypesOfKind } from "./apple-asc-certificate-types";
 import {
   buildTokenRequestContext,
   isCertificateLimitMessage,
   messageOf,
 } from "./apple-asc-connect";
 import { extractMetadataFromP12, normalizeAppleSerial } from "./apple-cert-to-p12";
-import { isMacosCertificateType } from "./apple-certificate-type";
+import {
+  APPLE_CERTIFICATE_TYPE_LABELS,
+  iosCertificateNoun,
+  iosCertificateTypeFor,
+  isMacosCertificateType,
+} from "./apple-certificate-type";
 import { collectProfileDeviceSet } from "./apple-device-roster";
 import { fetchAscCredentials } from "./asc-credentials";
+import { rescueUnstoredKey } from "./credential-rescue";
 import { CertificateLimitError, computeDeviceRosterHashHex } from "./credentials-generator";
 import { autoBindProjectId } from "./project-link";
+import { printWarn } from "./warning-style";
 
 import type { ApiClient } from "../services/api-client";
 import type { AppleCertificateType } from "./apple-certificate-type";
@@ -47,13 +54,6 @@ const DISTRIBUTION_TO_PROFILE_TYPE: Record<DistributionType, AppleUtils.ProfileT
   AD_HOC: AppleUtils.ProfileType.IOS_APP_ADHOC,
   DEVELOPMENT: AppleUtils.ProfileType.IOS_APP_DEVELOPMENT,
   ENTERPRISE: AppleUtils.ProfileType.IOS_APP_INHOUSE,
-};
-
-const DISTRIBUTION_TO_CERTIFICATE_TYPE: Record<DistributionType, AppleUtils.CertificateType> = {
-  APP_STORE: AppleUtils.CertificateType.IOS_DISTRIBUTION,
-  AD_HOC: AppleUtils.CertificateType.IOS_DISTRIBUTION,
-  ENTERPRISE: AppleUtils.CertificateType.IOS_DISTRIBUTION,
-  DEVELOPMENT: AppleUtils.CertificateType.IOS_DEVELOPMENT,
 };
 
 export class AppleIdGenerateFailedError extends Data.TaggedError("AppleIdGenerateFailedError")<{
@@ -115,13 +115,10 @@ const CERTIFICATE_TYPE_TO_APPLE: Record<GeneratableCertificateType, AppleUtils.C
   DEVELOPER_ID_APPLICATION: AppleUtils.CertificateType.DEVELOPER_ID_APPLICATION,
 };
 
-const certificateTypeOf = (
-  certificateType: GeneratableCertificateType | undefined,
-): AppleUtils.CertificateType => CERTIFICATE_TYPE_TO_APPLE[certificateType ?? "IOS_DISTRIBUTION"];
-
 export interface GenerateCertificateInput {
   readonly context: AppleUtils.RequestContext;
-  readonly certificateType?: GeneratableCertificateType;
+  /** Required: a default would quietly issue the wrong kind and use up one of the team's few slots. */
+  readonly certificateType: GeneratableCertificateType;
 }
 
 export const generateAndUploadDistributionCertificate = (
@@ -129,54 +126,63 @@ export const generateAndUploadDistributionCertificate = (
   input: GenerateCertificateInput,
 ) =>
   Effect.gen(function* () {
-    const ctx = input.context;
+    // First: a wrong passphrase, or a device outside the vault, must stop here and
+    // not after Apple has issued a certificate whose key then has nowhere to go.
+    const session = yield* openVaultSessionInteractive(api);
     const result = yield* wrapCertificateCreate(async () =>
-      AppleUtils.createCertificateAndP12Async(ctx, {
-        certificateType: certificateTypeOf(input.certificateType),
+      AppleUtils.createCertificateAndP12Async(input.context, {
+        certificateType: CERTIFICATE_TYPE_TO_APPLE[input.certificateType],
       }),
     );
 
-    const metadata = yield* extractMetadataFromP12({
-      p12Base64: result.certificateP12,
-      password: result.password,
-    }).pipe(
-      Effect.mapError(
-        (cause) => new AppleIdGenerateFailedError({ step: "parse-p12", message: cause.message }),
-      ),
-    );
+    const store = Effect.gen(function* () {
+      const metadata = yield* extractMetadataFromP12({
+        p12Base64: result.certificateP12,
+        password: result.password,
+      });
+      // Sealed alongside the rest so the certificate kind is authenticated end to
+      // end: a server that swapped the type on a download would fail the
+      // metadata-consistency check rather than hand a macOS cert to an iOS build.
+      const envelopeMetadata = {
+        serialNumber: metadata.serialNumber,
+        certificateType: metadata.certificateType,
+        appleTeamIdentifier: metadata.appleTeamId,
+        validFrom: metadata.validFrom,
+        validUntil: metadata.validUntil,
+      };
+      const envelope = yield* sealForUpload({
+        session,
+        credentialType: "distribution-certificate",
+        metadata: envelopeMetadata,
+        secret: { p12Base64: result.certificateP12, p12Password: result.password },
+      });
+      const created = yield* api.appleDistributionCertificates.upload({
+        payload: {
+          ...toUploadEnvelope(envelope),
+          ...envelopeMetadata,
+          ...compact({
+            appleTeamName: toOptional(metadata.appleTeamName),
+            developerIdIdentifier: toOptional(metadata.developerIdIdentifier),
+          }),
+          ...(yield* autoBindProjectId),
+        },
+      });
+      return { created, metadata };
+    });
 
-    const session = yield* openVaultSessionInteractive(api);
-    // Sealed alongside the rest so the certificate kind is authenticated end to
-    // end: a server that swapped the type on a download would fail the
-    // metadata-consistency check rather than hand a macOS cert to an iOS build.
-    const envelopeMetadata = {
-      serialNumber: metadata.serialNumber,
-      certificateType: metadata.certificateType,
-      appleTeamIdentifier: metadata.appleTeamId,
-      validFrom: metadata.validFrom,
-      validUntil: metadata.validUntil,
-    };
-    const envelope = yield* sealForUpload({
-      session,
-      credentialType: "distribution-certificate",
-      metadata: envelopeMetadata,
-      secret: { p12Base64: result.certificateP12, p12Password: result.password },
-    }).pipe(
-      Effect.mapError(
-        (cause) => new AppleIdGenerateFailedError({ step: "encrypt-p12", message: cause.message }),
-      ),
-    );
-
-    const created = yield* api.appleDistributionCertificates.upload({
-      payload: {
-        ...toUploadEnvelope(envelope),
-        ...envelopeMetadata,
-        ...compact({
-          appleTeamName: toOptional(metadata.appleTeamName),
-          developerIdIdentifier: toOptional(metadata.developerIdIdentifier),
-        }),
-        ...(yield* autoBindProjectId),
-      },
+    const p12Path = `AppleCertificate_${result.certificate.id}.p12`;
+    const passwordPath = `${p12Path}.password`;
+    const uploadTarget = isMacosCertificateType(input.certificateType)
+      ? "--platform macos --type macos-certificate"
+      : "--platform ios --type distribution-certificate";
+    const { created, metadata } = yield* rescueUnstoredKey(store, {
+      created: `${APPLE_CERTIFICATE_TYPE_LABELS[input.certificateType]} certificate ${result.certificate.id}`,
+      files: [
+        { path: p12Path, content: Buffer.from(result.certificateP12, "base64") },
+        { path: passwordPath, content: result.password },
+      ],
+      reimport: `better-update credentials upload ${uploadTarget} --name "${APPLE_CERTIFICATE_TYPE_LABELS[input.certificateType]}" --file ${p12Path} --password "$(cat ${passwordPath})"`,
+      toError: (message) => new AppleIdGenerateFailedError({ step: "store-certificate", message }),
     });
 
     return {
@@ -199,11 +205,11 @@ export interface DistributionCertificateSummary {
 
 export const listDistributionCerts = (
   ctx: AppleUtils.RequestContext,
-  certificateType: GeneratableCertificateType = "IOS_DISTRIBUTION",
+  certificateType: GeneratableCertificateType,
 ) =>
   Effect.gen(function* () {
     const lists = yield* Effect.forEach(
-      ascCertificateTypesOfKind(certificateTypeOf(certificateType)),
+      ascCertificateTypesOfKind(certificateType),
       (type) =>
         wrap("apple-list-certificates", async () =>
           AppleUtils.Certificate.getAsync(ctx, { query: { filter: { certificateType: type } } }),
@@ -230,80 +236,6 @@ export const revokeDistributionCert = (
     AppleUtils.Certificate.deleteAsync(ctx, { id: developerPortalIdentifier }),
   );
 
-export interface RevokeLocalDistributionCertificateInput {
-  readonly ascApiKeyId: string;
-  readonly distributionCertificateId: string;
-  readonly keepLocal?: boolean;
-}
-
-export interface RevokeLocalDistributionCertificateResult {
-  readonly localId: string;
-  readonly serialNumber: string;
-  readonly revokedOnApple: boolean;
-  readonly deletedLocally: boolean;
-}
-
-/**
- * Revoke the certificate behind a stored row: match it on Apple by serial
- * (within the lists its stored type can live in), delete it there, and
- * optionally delete the local row. Builds a headless Token context from the ASC
- * key.
- */
-export const revokeLocalDistributionCertificate = (
-  api: ApiClient,
-  input: RevokeLocalDistributionCertificateInput,
-) =>
-  Effect.gen(function* () {
-    const listing = yield* api.appleDistributionCertificates.list();
-    const local = listing.items.find((entry) => entry.id === input.distributionCertificateId);
-    if (local === undefined) {
-      return yield* new AppleIdGenerateFailedError({
-        step: "load-distribution-certificate",
-        message: `Distribution certificate ${input.distributionCertificateId} not found on this account`,
-      });
-    }
-
-    const creds = yield* fetchAscCredentials(api, input.ascApiKeyId);
-    const ctx = buildTokenRequestContext(creds);
-    const targetSerial = normalizeAppleSerial(local.serialNumber);
-
-    const matching = yield* Effect.all(
-      ascCertificateTypes(local.certificateType).map((certificateType) =>
-        wrap("apple-list-certificates", async () =>
-          AppleUtils.Certificate.getAsync(ctx, { query: { filter: { certificateType } } }),
-        ),
-      ),
-      { concurrency: 2 },
-    );
-
-    const ascMatch = matching
-      .flat()
-      .find((entry) => normalizeAppleSerial(entry.attributes.serialNumber) === targetSerial);
-
-    let revokedOnApple = false;
-    if (ascMatch !== undefined) {
-      yield* wrap("apple-revoke-certificate", async () =>
-        AppleUtils.Certificate.deleteAsync(ctx, { id: ascMatch.id }),
-      );
-      revokedOnApple = true;
-    }
-
-    let deletedLocally = false;
-    if (input.keepLocal !== true) {
-      yield* api.appleDistributionCertificates.delete({
-        params: { id: input.distributionCertificateId },
-      });
-      deletedLocally = true;
-    }
-
-    return {
-      localId: input.distributionCertificateId,
-      serialNumber: local.serialNumber,
-      revokedOnApple,
-      deletedLocally,
-    } satisfies RevokeLocalDistributionCertificateResult;
-  });
-
 /** An existing bundle id of any platform, or a new one registered for `platform`. */
 export const findOrCreateBundleId = (
   ctx: AppleUtils.RequestContext,
@@ -326,6 +258,26 @@ export const findOrCreateBundleId = (
     );
     return created.id;
   });
+
+/**
+ * The App ID of an App Clip. It hangs off the parent app's App ID, which only an
+ * Apple ID session can set up; a plain one would take the identifier for good.
+ */
+const findAppClipBundleId = (ctx: AppleUtils.RequestContext, bundleIdentifier: string) =>
+  wrap("apple-find-bundle-id", async () =>
+    AppleUtils.BundleId.findAsync(ctx, { identifier: bundleIdentifier }),
+  ).pipe(
+    Effect.flatMap((existing) =>
+      existing === null
+        ? Effect.fail(
+            new AppleIdGenerateFailedError({
+              step: "apple-find-bundle-id",
+              message: `App Clip "${bundleIdentifier}" has no App ID yet. Register it under its app with \`better-update credentials bundle-id create --app-clip --identifier ${bundleIdentifier} --parent <app bundle id>\`, then retry`,
+            }),
+          )
+        : Effect.succeed(existing.id),
+    ),
+  );
 
 /** The App Store Connect id of the certificate with `serialNumber`, searched under `certificateTypes`. */
 export const findAscCertificateId = (
@@ -360,6 +312,8 @@ export interface GenerateProvisioningProfileInput {
   readonly distributionCertificateId: string;
   readonly bundleIdentifier: string;
   readonly distributionType: DistributionType;
+  /** The bundle is an App Clip, whose App ID has to exist already. */
+  readonly appClip?: boolean | undefined;
   /**
    * Backend device row ids narrowing the roster (AD_HOC/DEVELOPMENT only).
    * A narrowed profile is stored unmanaged: it deliberately diverges from the
@@ -398,12 +352,30 @@ export const generateAndUploadProvisioningProfile = (
       });
     }
 
-    const certificateType = DISTRIBUTION_TO_CERTIFICATE_TYPE[input.distributionType];
+    const neededType = iosCertificateTypeFor(input.distributionType);
+    const findCertificate = findAscCertificateId(
+      ctx,
+      cert.serialNumber,
+      ascCertificateTypesOfKind(neededType),
+    ).pipe(
+      // Checked on a miss, not up front: a certificate stored before its kind was
+      // recorded reads as distribution and still works when Apple lists it.
+      Effect.catchIf(
+        (error) => error.step === "match-apple-certificate" && cert.certificateType !== neededType,
+        () =>
+          new AppleIdGenerateFailedError({
+            step: "match-apple-certificate",
+            message: `A ${input.distributionType} profile needs a ${iosCertificateNoun(neededType)}, and certificate ${cert.serialNumber} is stored as ${cert.certificateType}. Pick or generate a ${iosCertificateNoun(neededType)} (\`better-update credentials generate distribution-certificate --type ${neededType === "IOS_DEVELOPMENT" ? "development" : "distribution"}\`).`,
+          }),
+      ),
+    );
 
     const [certAscId, bundleIdAscId] = yield* Effect.all(
       [
-        findAscCertificateId(ctx, cert.serialNumber, [certificateType]),
-        findOrCreateBundleId(ctx, input.bundleIdentifier),
+        findCertificate,
+        input.appClip === true
+          ? findAppClipBundleId(ctx, input.bundleIdentifier)
+          : findOrCreateBundleId(ctx, input.bundleIdentifier),
       ],
       { concurrency: 2 },
     );
@@ -424,8 +396,8 @@ export const generateAndUploadProvisioningProfile = (
       });
     }
     if (deviceSet.unprovisionable.length > 0) {
-      yield* Console.log(
-        `⚠ ${deviceSet.unprovisionable.length} registered device(s) could not be provisioned (still processing on Apple, rejected, or not an iOS-profile class): ${deviceSet.unprovisionable.join(", ")}`,
+      yield* printWarn(
+        `${deviceSet.unprovisionable.length} registered device(s) could not be provisioned (still processing on Apple, rejected, disabled on the Apple portal, or not an iOS-profile class): ${deviceSet.unprovisionable.join(", ")}`,
       );
     }
 
@@ -472,6 +444,8 @@ export const generateAndUploadProvisioningProfile = (
       profileName: created.profileName,
       validUntil: created.validUntil,
       developerPortalIdentifier: created.developerPortalIdentifier,
+      /** UDIDs of registered devices the profile does not cover. */
+      unprovisionableDevices: deviceSet.unprovisionable,
       /** Raw .mobileprovision bytes (base64) — callers can install without re-downloading. */
       profileBase64,
     };

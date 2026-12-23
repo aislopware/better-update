@@ -1,5 +1,5 @@
 import { it } from "@effect/vitest";
-import { Data, Effect, Exit } from "effect";
+import { Data, Effect, Exit, Layer, Stream } from "effect";
 import { ChildProcessSpawner } from "effect/process";
 
 import {
@@ -10,6 +10,7 @@ import {
   renderDistinguishedName,
 } from "./android-keystore";
 import { BuildFailedError } from "./exit-codes";
+import { makeOutputModeLayer } from "./output-mode";
 import { failureError } from "./test-utils";
 
 class SpawnFailedError extends Data.TaggedError("SpawnFailedError")<{
@@ -21,12 +22,22 @@ const makeStubExecutor = (
   exitCode: (command: unknown) => Effect.Effect<ChildProcessSpawner.ExitCode, unknown>,
 ): ChildProcessSpawner.ChildProcessSpawner["Service"] =>
   ({
-    exitCode,
+    spawn: (command: unknown) =>
+      Effect.map(exitCode(command), (code) => ({
+        exitStatus: Effect.succeed({ _tag: "Exited", code }),
+        all: Stream.empty,
+      })),
   }) as unknown as ChildProcessSpawner.ChildProcessSpawner["Service"];
 
 const provideStubExecutor = (
   exitCode: (command: unknown) => Effect.Effect<ChildProcessSpawner.ExitCode, unknown>,
-) => Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, makeStubExecutor(exitCode));
+) =>
+  Effect.provide(
+    Layer.mergeAll(
+      Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, makeStubExecutor(exitCode)),
+      makeOutputModeLayer(false),
+    ),
+  );
 
 const makeStringStubExecutor = (
   string: (command: unknown) => Effect.Effect<string, unknown>,
@@ -82,6 +93,20 @@ describe("android keystore helpers", () => {
     ).toBe("CN=Jane Doe, O=Acme Inc");
   });
 
+  it.each([
+    ["Example, Inc.", String.raw`Example\, Inc.`],
+    ["X, OU=Y", String.raw`X\, OU\=Y`],
+    ["A+B <C>; D", String.raw`A\+B \<C\>\; D`],
+    [String.raw`Back\slash "Q"`, String.raw`Back\\slash \"Q\"`],
+    ["#1 Apps", String.raw`\#1 Apps`],
+    [" padded ", String.raw`\ padded\ `],
+    ["C# Müller & Co", "C# Müller & Co"],
+  ])("renderDistinguishedName escapes %j", (value, escaped) => {
+    expect(renderDistinguishedName({ commonName: value, organization: value })).toBe(
+      `CN=${escaped}, O=${escaped}`,
+    );
+  });
+
   it.effect("generateAndroidKeystore runs keytool with expected arguments", () =>
     Effect.gen(function* () {
       let executedCommand: Record<string, unknown> | undefined;
@@ -108,15 +133,22 @@ describe("android keystore helpers", () => {
           "/tmp/release.keystore",
           "-alias",
           "release-key",
-          "-storepass",
-          "store-pass",
-          "-keypass",
-          "key-pass",
+          "-storepass:env",
+          "BU_KEYSTORE_PASSWORD",
+          "-keypass:env",
+          "BU_KEY_PASSWORD",
           "-dname",
           "CN=Jane Doe, O=Acme Inc",
           "-noprompt",
         ]),
       );
+      // Anyone on the machine can read argv.
+      expect(executedCommand?.["args"]).not.toContain("store-pass");
+      expect(executedCommand?.["args"]).not.toContain("key-pass");
+      expect(executedCommand?.["options"]).toMatchObject({
+        env: { BU_KEYSTORE_PASSWORD: "store-pass", BU_KEY_PASSWORD: "key-pass" },
+        extendEnv: true,
+      });
     }),
   );
 
@@ -232,9 +264,13 @@ describe("android keystore helpers", () => {
       expect(executedCommand?.["args"]).toContain("-rfc");
       // v4 nests spawn options (env included) under `options`.
       expect(executedCommand?.["options"]).toMatchObject({
-        env: { LC_ALL: "C" },
+        env: { LC_ALL: "C", BU_KEYSTORE_PASSWORD: "store-pass" },
         extendEnv: true,
       });
+      expect(executedCommand?.["args"]).toStrictEqual(
+        expect.arrayContaining(["-storepass:env", "BU_KEYSTORE_PASSWORD"]),
+      );
+      expect(executedCommand?.["args"]).not.toContain("store-pass");
     }),
   );
 

@@ -1,4 +1,10 @@
-import { decodeCacheEntry, encodeCacheEntry, VAULT_CACHE_TTL_MS } from "./vault-cache";
+import {
+  cacheAccount,
+  decodeCacheEntry,
+  encodeCacheEntry,
+  legacyCacheAccounts,
+  VAULT_CACHE_TTL_MS,
+} from "./vault-cache";
 
 import type { UnlockedVault } from "../application/vault-access";
 
@@ -79,5 +85,35 @@ describe("vault-cache entry codec", () => {
       exp: now + VAULT_CACHE_TTL_MS,
     });
     expect(decodeCacheEntry(legacy, now, ORG)).toBeUndefined();
+  });
+});
+
+describe("vault-cache account names", () => {
+  // As long as a real post-quantum recipient.
+  const publicKey = `age1pq1${"q".repeat(1952)}`;
+  const key = { orgId: ORG, publicKey };
+
+  it("fits the 513-character limit of a Windows credential name", () => {
+    expect(cacheAccount(key).length).toBeLessThan(513);
+    expect(cacheAccount({ ...key, vaultKind: "env" }).length).toBeLessThan(513);
+  });
+
+  it("differs between orgs, vault kinds and recipients", () => {
+    const names = [
+      cacheAccount(key),
+      cacheAccount({ ...key, orgId: "org_globex" }),
+      cacheAccount({ ...key, vaultKind: "env" }),
+      cacheAccount({ ...key, publicKey: `${publicKey.slice(0, -1)}p` }),
+    ];
+    expect(new Set(names).size).toBe(names.length);
+    expect(cacheAccount({ ...key, vaultKind: "credentials" })).toBe(cacheAccount(key));
+  });
+
+  it("lists exactly the two names older versions used, for both vault kinds", () => {
+    expect(legacyCacheAccounts(key)).toStrictEqual([`${ORG}:${publicKey}`, publicKey]);
+    expect(legacyCacheAccounts({ ...key, vaultKind: "env" })).toStrictEqual([
+      `env:${ORG}:${publicKey}`,
+      `env:${publicKey}`,
+    ]);
   });
 });

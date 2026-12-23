@@ -9,6 +9,7 @@ import {
   filterCredentials,
   listAllCredentials,
 } from "../lib/credentials-manager";
+import { describeFailure } from "../lib/describe-failure";
 import { MissingCredentialsError } from "../lib/exit-codes";
 import { promptConfirm, promptSelect } from "../lib/prompts";
 
@@ -65,7 +66,7 @@ export const announce = (heading: string) =>
   });
 
 export const reportError = (label: string, cause: unknown) =>
-  Console.log(`✗ ${label}: ${cause instanceof Error ? cause.message : String(cause)}`);
+  Console.log(`✗ ${label}: ${describeFailure(cause)}`);
 
 export const safely = <Value, Err, Req>(
   label: string,

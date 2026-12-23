@@ -1,342 +1,172 @@
-import path from "node:path";
-
-import { fromBase64 } from "@better-update/encoding";
-import { compact, toOptional } from "@better-update/type-guards";
-import { FileSystem, Effect } from "effect";
+import { compact } from "@better-update/type-guards";
+import { Effect } from "effect";
 import { Command, Flag } from "effect/cli";
 
-import {
-  openFromDownload,
-  openVaultSessionInteractive,
-} from "../../../application/credential-cipher";
+import { openVaultSessionInteractive } from "../../../application/credential-cipher";
 import { exitCodeOverrides } from "../../../lib/command-errors";
-import { iosCertificatesOnly } from "../../../lib/credential-choices";
-import { requireSecretString } from "../../../lib/credential-secret";
-import { writeCredentialsJson } from "../../../lib/credentials-json";
-import { CredentialsJsonError } from "../../../lib/exit-codes";
-import { formatCause } from "../../../lib/format-error";
+import {
+  mergeCredentialsJson,
+  readCredentialsJsonRecord,
+  writeCredentialsJson,
+} from "../../../lib/credentials-json";
 import { printHuman, printHumanTable } from "../../../lib/output";
+import { optionalFlag } from "../../../lib/params";
+import { readOptionalProfile } from "../../../lib/profile-env";
 import { runCommand } from "../../../lib/run-command";
+import { printWarn } from "../../../lib/warning-style";
 import { apiClient } from "../../../services/api-client";
 import { CliRuntime } from "../../../services/cli-runtime";
-import { buildIosFromMeta, ensureGitignoreEntries, writeArtifact, writeText } from "./helpers";
+import { ensureGitignoreEntries, resolveKeysDir, writeArtifact } from "./helpers";
+import { downloadAndroid, selectAndroid } from "./pull-android";
+import { assertNoPendingRotation, readAppIdentifier, readLinkedProjectId } from "./pull-context";
+import { downloadIos, selectIos } from "./pull-ios";
 
-import type { VaultSession } from "../../../application/credential-cipher";
-import type { CredentialsJson } from "../../../lib/credentials-json";
-import type { ApiClient } from "../../../services/api-client";
-import type { IdentityStore } from "../../../services/identity-store";
-import type { PullRow } from "./helpers";
+import type { Platform } from "../../../lib/build-profile";
+import type { PulledFile, PullRow } from "./helpers";
+import type { PullContext, Selected } from "./pull-context";
 
-/** Decrypt a download envelope's secret, surfacing failures as CredentialsJsonError. */
-const decryptSecret = (args: {
-  readonly session: VaultSession;
-  readonly credentialType: string;
-  readonly downloaded: Parameters<typeof openFromDownload>[0]["downloaded"];
-  readonly label: string;
-}) =>
-  openFromDownload({
-    session: args.session,
-    credentialType: args.credentialType,
-    downloaded: args.downloaded,
-  }).pipe(
-    Effect.mapError(
-      (cause) =>
-        new CredentialsJsonError({
-          message: `Failed to decrypt ${args.label}: ${formatCause(cause)}`,
-        }),
-    ),
-  );
+interface PullArgs {
+  readonly platform: "all" | Platform;
+  readonly profile: string | undefined;
+  readonly keysDir: string;
+  readonly skipGitignore: boolean;
+}
 
-/** Read a required string field from a decrypted secret. */
-const secretField = (secret: Record<string, unknown>, key: string, label: string) =>
-  requireSecretString(
-    secret,
-    key,
-    (field) => new CredentialsJsonError({ message: `Decrypted ${label} is missing "${field}".` }),
-  );
+const NOTHING: Selected<never> = { warnings: [] };
 
-/** Shared inputs for each per-credential pull/download helper. */
-interface PullCtx {
-  readonly api: ApiClient;
-  readonly fs: FileSystem.FileSystem;
+const PLATFORM_LABELS = { ios: "iOS", android: "Android" } as const;
+
+/**
+ * The platforms to pull. `--platform all` leaves out one the project does not seem to
+ * build: it names an identifier for the other platform only.
+ */
+const platformsToPull = (
+  platform: PullArgs["platform"],
+  apps: Readonly<Record<Platform, string | undefined>>,
+): readonly Platform[] => {
+  if (platform !== "all") {
+    return [platform];
+  }
+  const built = (["ios", "android"] as const).filter((item) => apps[item] !== undefined);
+  return built.length === 0 ? ["ios", "android"] : built;
+};
+
+/** A skipped platform may still be built: its app id can be set in a build profile alone. */
+const skippedWarning = (platform: Platform, profile: string | undefined): string => {
+  const label = PLATFORM_LABELS[platform];
+  return profile === undefined
+    ? `${label} was skipped: the project names no ${label} app id. If a build profile in eas.json sets it, pass --profile <name>, or pass --platform ${platform}.`
+    : `${label} was skipped: neither the project nor the build profile "${profile}" names an ${label} app id. To pull it anyway, pass --platform ${platform}.`;
+};
+
+/** Everything the run depends on, read before the first request and the first write. */
+const readContext = (projectRoot: string, args: PullArgs) =>
+  Effect.gen(function* () {
+    const keysDir = yield* resolveKeysDir(projectRoot, args.keysDir, args.skipGitignore);
+    const existing = yield* readCredentialsJsonRecord(projectRoot);
+    const profile = yield* readOptionalProfile(projectRoot, args.profile);
+    const ctx: PullContext = {
+      api: yield* apiClient,
+      projectId: yield* readLinkedProjectId(projectRoot),
+      profile,
+      keysDir,
+      hasCredentialsJson: existing !== undefined,
+    };
+    const apps = {
+      ios: yield* readAppIdentifier(projectRoot, "ios", profile),
+      android: yield* readAppIdentifier(projectRoot, "android", profile),
+    };
+    const platforms = platformsToPull(args.platform, apps);
+    const warnings =
+      args.platform === "all"
+        ? (["ios", "android"] as const)
+            .filter((item) => !platforms.includes(item))
+            .map((item) => skippedWarning(item, args.profile))
+        : [];
+    return { ctx, existing, apps, platforms, warnings };
+  });
+
+/** Write the pulled files and credentials.json; nothing has been written before this. */
+const writePulled = (params: {
   readonly projectRoot: string;
   readonly keysDir: string;
-  readonly session: VaultSession;
-}
-
-interface IosListItems {
-  readonly certFirst: { readonly id: string; readonly serialNumber: string } | undefined;
-  readonly profileFirst: { readonly id: string; readonly bundleIdentifier: string } | undefined;
-  readonly pushFirst: { readonly id: string; readonly keyId: string } | undefined;
-  readonly ascFirst: { readonly id: string; readonly name: string } | undefined;
-}
-
-const fetchIosListing = (api: ApiClient): Effect.Effect<IosListItems, CredentialsJsonError> =>
+  readonly skipGitignore: boolean;
+  readonly files: readonly PulledFile[];
+  readonly data: Record<string, unknown>;
+}) =>
   Effect.gen(function* () {
-    const [certs, profiles, pushKeys, ascKeys] = yield* Effect.all(
-      [
-        api.appleDistributionCertificates.list(),
-        api.appleProvisioningProfiles.list({ query: {} }),
-        api.applePushKeys.list(),
-        api.ascApiKeys.list(),
-      ],
-      { concurrency: "unbounded" },
-    ).pipe(
-      Effect.mapError(
-        (cause) =>
-          new CredentialsJsonError({
-            message: `Failed to list iOS credentials: ${formatCause(cause)}`,
-          }),
-      ),
-    );
-    return {
-      // credentials.json is EAS's iOS/Android file — a macOS certificate has no
-      // slot in it, so it must not be the one that happens to sort first.
-      certFirst: iosCertificatesOnly(certs.items).at(0),
-      profileFirst: profiles.items.at(0),
-      pushFirst: pushKeys.items.at(0),
-      ascFirst: ascKeys.items.at(0),
-    };
-  });
-
-const downloadIosDistCert = (ctx: PullCtx, id: string) =>
-  Effect.gen(function* () {
-    const data = yield* ctx.api.appleDistributionCertificates.download({ params: { id } }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new CredentialsJsonError({
-            message: `Failed to download distribution certificate: ${formatCause(cause)}`,
-          }),
-      ),
-    );
-    const secret = yield* decryptSecret({
-      session: ctx.session,
-      credentialType: "distribution-certificate",
-      downloaded: data,
-      label: "distribution certificate",
+    const { projectRoot } = params;
+    // Before the first key file, so a write that fails halfway leaves none for `git add`.
+    if (!params.skipGitignore) {
+      const added = yield* ensureGitignoreEntries(projectRoot, [
+        "credentials.json",
+        `${params.keysDir}/`,
+      ]);
+      if (added.length > 0) {
+        yield* printHuman(`Added to .gitignore: ${added.join(", ")}`);
+      }
+    }
+    yield* Effect.forEach(params.files, (file) => writeArtifact(projectRoot, file), {
+      discard: true,
     });
-    const p12Base64 = yield* secretField(secret, "p12Base64", "distribution certificate");
-    const password = yield* secretField(secret, "p12Password", "distribution certificate");
-    const rel = path.join(ctx.keysDir, `${data.id}.p12`);
-    yield* writeArtifact(ctx.fs, ctx.projectRoot, rel, fromBase64(p12Base64));
-    return { rel, password, id: data.id };
+    return yield* writeCredentialsJson(projectRoot, params.data);
   });
 
-const downloadProvisioningProfile = (ctx: PullCtx, id: string) =>
+export const runPull = (args: PullArgs) =>
   Effect.gen(function* () {
-    const data = yield* ctx.api.appleProvisioningProfiles.download({ params: { id } }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new CredentialsJsonError({
-            message: `Failed to download provisioning profile: ${formatCause(cause)}`,
-          }),
-      ),
-    );
-    const rel = path.join(ctx.keysDir, `${data.id}.mobileprovision`);
-    yield* writeArtifact(ctx.fs, ctx.projectRoot, rel, fromBase64(data.profileBase64));
-    return { rel, id: data.id };
-  });
+    const runtime = yield* CliRuntime;
+    const projectRoot = yield* runtime.cwd;
+    const { ctx, existing, apps, platforms, ...context } = yield* readContext(projectRoot, args);
+    yield* assertNoPendingRotation(ctx.api);
 
-const downloadIosPushKey = (ctx: PullCtx, id: string) =>
-  Effect.gen(function* () {
-    const data = yield* ctx.api.applePushKeys.download({ params: { id } }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new CredentialsJsonError({
-            message: `Failed to download push key: ${formatCause(cause)}`,
-          }),
-      ),
-    );
-    const secret = yield* decryptSecret({
-      session: ctx.session,
-      credentialType: "push-key",
-      downloaded: data,
-      label: "push key",
-    });
-    const p8Pem = yield* secretField(secret, "p8Pem", "push key");
-    const rel = path.join(ctx.keysDir, `${data.id}.p8`);
-    yield* writeText(ctx.fs, ctx.projectRoot, rel, p8Pem);
-    return { rel, keyId: data.keyId, teamId: data.appleTeamIdentifier, id: data.id };
-  });
-
-const downloadAscApiKey = (ctx: PullCtx, id: string) =>
-  Effect.gen(function* () {
-    const data = yield* ctx.api.ascApiKeys.getCredentials({ params: { id } }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new CredentialsJsonError({
-            message: `Failed to download ASC API key: ${formatCause(cause)}`,
-          }),
-      ),
-    );
-    const secret = yield* decryptSecret({
-      session: ctx.session,
-      credentialType: "asc-api-key",
-      // `getCredentials` keys the row id as `ascApiKeyId`; the cipher binds on `id`.
-      downloaded: {
-        id: data.ascApiKeyId,
-        ciphertext: data.ciphertext,
-        wrappedDek: data.wrappedDek,
-        vaultVersion: data.vaultVersion,
-        keyId: data.keyId,
-        issuerId: data.issuerId,
-      },
-      label: "ASC API key",
-    });
-    const p8Pem = yield* secretField(secret, "p8Pem", "ASC API key");
-    const rel = path.join(ctx.keysDir, `${data.ascApiKeyId}-asc.p8`);
-    yield* writeText(ctx.fs, ctx.projectRoot, rel, p8Pem);
-    return { rel, keyId: data.keyId, issuerId: toOptional(data.issuerId), id: data.ascApiKeyId };
-  });
-
-const pullIos = (
-  ctx: PullCtx,
-): Effect.Effect<
-  { readonly entry: CredentialsJson["ios"]; readonly rows: readonly PullRow[] },
-  CredentialsJsonError,
-  CliRuntime | IdentityStore
-> =>
-  Effect.gen(function* () {
-    const listing = yield* fetchIosListing(ctx.api);
-    const rows: PullRow[] = [];
-    const storage = new Map<
-      string,
-      { readonly relPath: string; readonly extras?: Record<string, string> }
-    >();
-
-    if (listing.certFirst) {
-      const result = yield* downloadIosDistCert(ctx, listing.certFirst.id);
-      storage.set(listing.certFirst.id, {
-        relPath: result.rel,
-        extras: { password: result.password },
-      });
-      rows.push({ type: "ios:distribution-certificate", path: result.rel, id: result.id });
-    }
-    if (listing.profileFirst) {
-      const result = yield* downloadProvisioningProfile(ctx, listing.profileFirst.id);
-      storage.set(listing.profileFirst.id, { relPath: result.rel });
-      rows.push({ type: "ios:provisioning-profile", path: result.rel, id: result.id });
-    }
-    if (listing.pushFirst) {
-      const result = yield* downloadIosPushKey(ctx, listing.pushFirst.id);
-      storage.set(listing.pushFirst.id, {
-        relPath: result.rel,
-        extras: { keyId: result.keyId, teamId: result.teamId },
-      });
-      rows.push({ type: "ios:push-key", path: result.rel, id: result.id });
-    }
-    if (listing.ascFirst) {
-      const result = yield* downloadAscApiKey(ctx, listing.ascFirst.id);
-      storage.set(listing.ascFirst.id, {
-        relPath: result.rel,
-        extras: compact({ keyId: result.keyId, issuerId: result.issuerId }),
-      });
-      rows.push({ type: "ios:asc-api-key", path: result.rel, id: result.id });
-    }
-
-    const entry = buildIosFromMeta({
-      first: listing.certFirst
-        ? { id: listing.certFirst.id, label: listing.certFirst.serialNumber }
-        : undefined,
-      profileFirst: listing.profileFirst
-        ? { id: listing.profileFirst.id, label: listing.profileFirst.bundleIdentifier }
-        : undefined,
-      pushFirst: listing.pushFirst
-        ? { id: listing.pushFirst.id, label: listing.pushFirst.keyId }
-        : undefined,
-      ascFirst: listing.ascFirst
-        ? { id: listing.ascFirst.id, label: listing.ascFirst.name }
-        : undefined,
-      storage,
-    });
-    return { entry, rows };
-  });
-
-const pullAndroid = (
-  ctx: PullCtx,
-): Effect.Effect<
-  { readonly entry: CredentialsJson["android"]; readonly rows: readonly PullRow[] },
-  CredentialsJsonError,
-  CliRuntime | IdentityStore
-> =>
-  Effect.gen(function* () {
-    const [keystores, gsaKeys] = yield* Effect.all(
-      [ctx.api.androidUploadKeystores.list(), ctx.api.googleServiceAccountKeys.list()],
-      { concurrency: "unbounded" },
-    ).pipe(
-      Effect.mapError(
-        (cause) =>
-          new CredentialsJsonError({
-            message: `Failed to list Android credentials: ${formatCause(cause)}`,
-          }),
-      ),
-    );
-
-    const rows: PullRow[] = [];
-    const keystoreFirst = keystores.items.at(0);
-    if (!keystoreFirst) {
-      return { entry: undefined, rows: [] } as const;
-    }
-    const keystoreData = yield* ctx.api.androidUploadKeystores
-      .download({ params: { id: keystoreFirst.id } })
-      .pipe(
-        Effect.mapError(
-          (cause) =>
-            new CredentialsJsonError({
-              message: `Failed to download keystore: ${formatCause(cause)}`,
-            }),
-        ),
+    // One platform after the other: either may prompt.
+    const ios = platforms.includes("ios") ? yield* selectIos(ctx, apps.ios) : NOTHING;
+    const android = platforms.includes("android")
+      ? yield* selectAndroid(ctx, apps.android)
+      : NOTHING;
+    const skipped = [...context.warnings, ...ios.warnings, ...android.warnings];
+    if (ios.selection === undefined && android.selection === undefined) {
+      yield* Effect.forEach(skipped, printWarn, { discard: true });
+      yield* printHuman(
+        `No ${args.platform} credentials to pull.${existing === undefined ? "" : " credentials.json was left unchanged."}`,
       );
-    const keystoreSecret = yield* decryptSecret({
-      session: ctx.session,
-      credentialType: "keystore",
-      downloaded: keystoreData,
-      label: "keystore",
-    });
-    const keystoreBase64 = yield* secretField(keystoreSecret, "keystoreBase64", "keystore");
-    const keystorePassword = yield* secretField(keystoreSecret, "keystorePassword", "keystore");
-    const keyPassword = yield* secretField(keystoreSecret, "keyPassword", "keystore");
-    const keystoreRel = path.join(ctx.keysDir, `${keystoreData.id}.keystore`);
-    yield* writeArtifact(ctx.fs, ctx.projectRoot, keystoreRel, fromBase64(keystoreBase64));
-    rows.push({ type: "android:keystore", path: keystoreRel, id: keystoreData.id });
-
-    const entry: NonNullable<CredentialsJson["android"]> = {
-      keystore: {
-        keystorePath: keystoreRel,
-        keystorePassword,
-        keyAlias: keystoreData.keyAlias,
-        keyPassword,
-      },
-    };
-
-    const gsaFirst = gsaKeys.items.at(0);
-    if (gsaFirst) {
-      const gsaData = yield* ctx.api.googleServiceAccountKeys
-        .download({ params: { id: gsaFirst.id } })
-        .pipe(
-          Effect.mapError(
-            (cause) =>
-              new CredentialsJsonError({
-                message: `Failed to download Google service account key: ${formatCause(cause)}`,
-              }),
-          ),
-        );
-      const gsaSecret = yield* decryptSecret({
-        session: ctx.session,
-        credentialType: "google-service-account-key",
-        downloaded: gsaData,
-        label: "Google service account key",
-      });
-      const json = yield* secretField(gsaSecret, "json", "Google service account key");
-      const rel = path.join(ctx.keysDir, `${gsaData.id}-gsa.json`);
-      yield* writeText(ctx.fs, ctx.projectRoot, rel, json);
-      rows.push({ type: "android:google-service-account-key", path: rel, id: gsaData.id });
-      return {
-        entry: { ...entry, googleServiceAccountKey: { path: rel } },
-        rows,
-      } as const;
+      return { pulled: 0, items: [] as readonly PullRow[], warnings: skipped };
     }
-    return { entry, rows } as const;
+
+    const session = yield* openVaultSessionInteractive(ctx.api);
+    const iosPulled = ios.selection && (yield* downloadIos(ctx, session, ios.selection));
+    const androidPulled =
+      android.selection && (yield* downloadAndroid(ctx, session, android.selection));
+    const pulled = [iosPulled, androidPulled].filter((result) => result !== undefined);
+    const files = pulled.flatMap((result) => result.files);
+    const warnings = [...skipped, ...pulled.flatMap((result) => result.warnings)];
+
+    const outPath = yield* writePulled({
+      projectRoot,
+      keysDir: ctx.keysDir,
+      skipGitignore: args.skipGitignore,
+      files,
+      data: mergeCredentialsJson(
+        existing ?? {},
+        compact({ ios: iosPulled?.entry, android: androidPulled?.entry }),
+      ),
+    });
+
+    const items = files.map((file) => file.row);
+    yield* printHumanTable(
+      ["Type", "App", "Distribution", "Path", "ID"],
+      items.map((row) => [
+        row.type,
+        row.appId ?? "-",
+        row.distributionType ?? "-",
+        row.path,
+        row.id,
+      ]),
+    );
+    yield* Effect.forEach(warnings, printWarn, { discard: true });
+    yield* printHuman("");
+    yield* printHuman(`credentials.json written to ${outPath}`);
+    return { pulled: items.length, path: outPath, items, warnings };
   });
 
 export const pullCommand = Command.make(
@@ -345,6 +175,12 @@ export const pullCommand = Command.make(
     platform: Flag.Literals("platform", ["ios", "android", "all"]).pipe(
       Flag.withDescription("Limit to a single platform"),
       Flag.withDefault("all"),
+    ),
+    profile: Flag.String("profile").pipe(
+      Flag.withDescription(
+        "eas.json build profile that picks the iOS distribution type (needed without prompts when the app has several)",
+      ),
+      optionalFlag,
     ),
     "keys-dir": Flag.String("keys-dir").pipe(
       Flag.withDescription("Directory (relative to project root) for downloaded key files"),
@@ -355,58 +191,16 @@ export const pullCommand = Command.make(
       Flag.withDefault(false),
     ),
   },
-  Effect.fn(
-    function* (args) {
-      const api = yield* apiClient;
-      const runtime = yield* CliRuntime;
-      const projectRoot = yield* runtime.cwd;
-      const fs = yield* FileSystem.FileSystem;
-      const session = yield* openVaultSessionInteractive(api);
-      const ctx: PullCtx = { api, fs, projectRoot, keysDir: args["keys-dir"], session };
-
-      const includeIos = args.platform === "all" || args.platform === "ios";
-      const includeAndroid = args.platform === "all" || args.platform === "android";
-
-      const iosResult = includeIos
-        ? yield* pullIos(ctx)
-        : { entry: undefined, rows: [] as readonly PullRow[] };
-      const androidResult = includeAndroid
-        ? yield* pullAndroid(ctx)
-        : { entry: undefined, rows: [] as readonly PullRow[] };
-
-      const allRows = [...iosResult.rows, ...androidResult.rows];
-      if (allRows.length === 0) {
-        yield* printHuman(`No ${args.platform} credentials available to pull.`);
-        return { pulled: 0, items: [] as readonly PullRow[] };
-      }
-
-      const next: CredentialsJson = compact({
-        ios: iosResult.entry,
-        android: androidResult.entry,
-      });
-      const outPath = yield* writeCredentialsJson(projectRoot, next);
-
-      if (!args["skip-gitignore"]) {
-        const added = yield* ensureGitignoreEntries(fs, projectRoot, [
-          "credentials.json",
-          `${args["keys-dir"]}/`,
-        ]);
-        if (added.length > 0) {
-          yield* printHuman(`Added to .gitignore: ${added.join(", ")}`);
-        }
-      }
-
-      yield* printHumanTable(
-        ["Type", "Path", "ID"],
-        allRows.map((row) => [row.type, row.path, row.id]),
-      );
-      yield* printHuman("");
-      yield* printHuman(`credentials.json written to ${outPath}`);
-      return { pulled: allRows.length, path: outPath, items: allRows };
-    },
-    runCommand({ json: "value" }),
-  ),
+  (args) =>
+    runPull({
+      platform: args.platform,
+      profile: args.profile,
+      keysDir: args["keys-dir"],
+      skipGitignore: args["skip-gitignore"],
+    }).pipe(runCommand({ json: "value" })),
 ).pipe(
-  Command.withDescription("Download account credentials into a local credentials.json"),
+  Command.withDescription(
+    "Download this project's signing credentials into a local credentials.json",
+  ),
   Command.provide(exitCodeOverrides({ CredentialValidationError: 5 })),
 );

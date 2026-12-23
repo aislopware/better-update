@@ -2,8 +2,7 @@ import { compact } from "@better-update/type-guards";
 import { Effect } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 
-import { keyHoldsEnvWrap, orgHasCutOver } from "../../application/env-vault-access";
-import { rotateEnvVault } from "../../application/env-vault-rotation";
+import { orgHasCutOver } from "../../application/env-vault-access";
 import {
   createRobotAccount,
   rotateRobotAccountBearer,
@@ -14,7 +13,6 @@ import {
   grantRobotVault,
   prepareRobotGrant,
 } from "../../application/robot-grant";
-import { currentRecipients, rotateVaultTo } from "../../application/vault-rotation";
 import { IdentityError } from "../../lib/exit-codes";
 import { formatCause } from "../../lib/format-error";
 import { printHuman, printHumanKeyValue, printHumanList } from "../../lib/output";
@@ -25,7 +23,7 @@ import { serializeRobotEnv } from "../../lib/robot-env";
 import { runCommand } from "../../lib/run-command";
 import { apiClient } from "../../services/api-client";
 import { CliRuntime } from "../../services/cli-runtime";
-import { confirmRecipients, toRotationRecipient } from "./access";
+import { confirmRevocation, endRobotVaultAccess, readRobotVaultAccess } from "./robot-vault-access";
 
 import type { ApiClient } from "../../services/api-client";
 
@@ -37,23 +35,6 @@ const resolveName = (flag: string | undefined) =>
     const runtime = yield* CliRuntime;
     const userName = yield* runtime.userName;
     return `ci-${userName}`;
-  });
-
-/**
- * If the robot's machine key holds an env wrap, rotate the env vault to a new key
- * it never receives (the exclude-and-rotate `revoke` drives for the credentials
- * vault, on the env side). Returns whether an env revocation actually happened.
- */
-const revokeRobotEnvAccess = (api: ApiClient, keyId: string) =>
-  Effect.gen(function* () {
-    if (!(yield* keyHoldsEnvWrap(api, keyId))) {
-      return false;
-    }
-    const rotated = yield* rotateEnvVault(api, { excludeKeyId: keyId });
-    yield* printHuman(
-      `Revoked env-vault access and rotated the env vault to version ${String(rotated.envVaultVersion)}.`,
-    );
-    return true;
   });
 
 /** `--project` flag when given, else the linked project from the local context. */
@@ -79,7 +60,7 @@ const resolveProjectId = (flag: string | undefined) => {
  * beyond the first 100 projects) simply fall back to the raw project id.
  */
 const projectNamesById = (api: ApiClient) =>
-  api.projects.list({ query: { page: 1, limit: 100, sort: "lastActivityAt" } }).pipe(
+  api.projects.list({ query: { page: 1, limit: 100, sort: "-lastActivityAt" } }).pipe(
     Effect.map((result) => new Map(result.items.map((project) => [project.id, project.name]))),
     Effect.orElseSucceed(() => new Map<string, string>()),
   );
@@ -138,6 +119,7 @@ const createCommand = Command.make(
         ["Id", robot.account.id],
         ["Project", robot.account.projectId],
         ["Role", robot.account.role],
+        ["Vault key id", robot.account.userEncryptionKeyId ?? "-"],
       ]);
       yield* printHuman("");
       yield* printHuman(
@@ -169,16 +151,19 @@ const createCommand = Command.make(
             );
       const granted = grantSession !== undefined && grantError === undefined;
       if (grantError !== undefined) {
-        yield* printHuman(
-          `⚠ Registered but not granted: ${grantError}\n` +
-            `  An org admin can grant it later: better-update credentials access grant ${robot.account.id}`,
-        );
+        yield* printHuman(`⚠ Registered but not granted: ${grantError}`);
       }
       yield* printHuman(
         granted
           ? `✓ Granted vault access to ${robot.account.name} — this robot reads credentials non-interactively.`
           : `Registered ${robot.account.name}'s vault identity (not yet a vault member).`,
       );
+      // `access grant` takes the id of the robot's vault key, not of the robot.
+      if (!granted && robot.account.userEncryptionKeyId !== null) {
+        yield* printHuman(
+          `  An org admin can grant it later: better-update credentials access grant ${robot.account.userEncryptionKeyId}`,
+        );
+      }
 
       // Post-cutover the env vault is a SEPARATE key, so the credentials-vault
       // grant above does not cover env decryption — self-link the robot as an
@@ -207,6 +192,7 @@ const createCommand = Command.make(
 
       return {
         id: robot.account.id,
+        userEncryptionKeyId: robot.account.userEncryptionKeyId,
         name: robot.account.name,
         projectId: robot.account.projectId,
         role: robot.account.role,
@@ -322,7 +308,7 @@ const rotateCommand = Command.make(
       if (identity?.length === 0) {
         return yield* new IdentityError({
           message:
-            "--identity needs a value: this robot's current age private key (AGE-SECRET-KEY-1…), " +
+            "--identity needs a value: this robot's current age private key (AGE-SECRET-KEY-…), " +
             "found inside its original BETTER_UPDATE_ROBOT or BETTER_UPDATE_IDENTITY secret.",
         });
       }
@@ -355,7 +341,9 @@ const revokeCommand = Command.make(
   "revoke",
   {
     id: Argument.String("id").pipe(Argument.withDescription("Robot account id")),
-    yes: yesFlag("Skip the out-of-band fingerprint confirmation prompt"),
+    yes: yesFlag(
+      "Skip the warning, the question before the revocation and the out-of-band fingerprint confirmation prompt",
+    ),
   },
   Effect.fn(
     function* (args) {
@@ -366,48 +354,31 @@ const revokeCommand = Command.make(
         return yield* new IdentityError({ message: `No robot account matches id "${args.id}".` });
       }
 
-      let vaultRevoked = false;
-      if (robot.userEncryptionKeyId !== null) {
-        const recipients = yield* currentRecipients(api);
-        const target = recipients.find((key) => key.id === robot.userEncryptionKeyId);
-        if (target !== undefined) {
-          const surviving = recipients.filter((key) => key.id !== target.id);
-          if (!surviving.some((key) => key.kind === "recovery")) {
-            return yield* new IdentityError({
-              message:
-                "Refusing to revoke this robot — it would leave the vault without its offline recovery recipient. Rotate recovery first with `credentials access recovery rotate`.",
-            });
-          }
-          yield* confirmRecipients(surviving, args.yes);
-          const rotated = yield* rotateVaultTo({
-            api,
-            recipients: surviving.map(toRotationRecipient),
-          });
-          yield* printHuman(
-            `Revoked vault access and rotated the vault to version ${String(rotated.vaultVersion)}.`,
-          );
-          vaultRevoked = true;
-        }
+      // Read first, because the server drops the key's wraps together with the
+      // robot; act on it last, so that nothing about the vault can keep a leaked
+      // bearer alive.
+      const access = yield* readRobotVaultAccess(api, robot.userEncryptionKeyId);
+      if (access !== undefined && !args.yes && !(yield* confirmRevocation(access, robot))) {
+        yield* printHuman("Cancelled. Nothing was revoked.");
+        return { revoked: false, id: robot.id };
       }
-
-      // The env vault (post-cutover) is keyed separately, so an env-recipient
-      // robot needs its own exclude-and-rotate — no fingerprint confirmation:
-      // the surviving set was just confirmed above (or includes account keys,
-      // which carry no out-of-band fingerprint to check).
-      const envRevoked =
-        robot.userEncryptionKeyId !== null && (yield* orgHasCutOver(api))
-          ? yield* revokeRobotEnvAccess(api, robot.userEncryptionKeyId)
-          : false;
-
       yield* api["robot-accounts"].revoke({ params: { id: args.id } });
-      yield* printHuman(`Revoked robot account ${robot.name} (${robot.id}).`);
-      return { revoked: true, id: robot.id, vaultRevoked, envRevoked };
+      yield* printHuman(
+        `Revoked robot account ${robot.name} (${robot.id}). Its bearer no longer authenticates.`,
+      );
+      const vaults = yield* endRobotVaultAccess({
+        api,
+        robotId: robot.id,
+        access,
+        yes: args.yes,
+      });
+      return { revoked: true, id: robot.id, ...vaults };
     },
     runCommand({ json: "value" }),
   ),
 ).pipe(
   Command.withDescription(
-    "Revoke a robot account: its bearer stops authenticating immediately; if it holds vault or env-vault access, it is excluded and the vault(s) rotated too",
+    "Revoke a robot account: its bearer stops authenticating immediately; if it holds vault or env-vault access, each of those vaults is then rotated without it (needs an org admin's device that can open them; for anyone else the commands an admin must run are listed)",
   ),
 );
 

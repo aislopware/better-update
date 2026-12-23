@@ -1,7 +1,7 @@
 import { it } from "@effect/vitest";
 import { Effect, Exit } from "effect";
 
-import { parseCredentialsJson } from "./credentials-json";
+import { mergeCredentialsJson, parseCredentialsJson } from "./credentials-json";
 import { CredentialsJsonError } from "./exit-codes";
 import { failureError } from "./test-utils";
 
@@ -110,4 +110,31 @@ describe(parseCredentialsJson, () => {
       expect(Exit.isFailure(exit)).toBe(true);
     }),
   );
+});
+
+describe(mergeCredentialsJson, () => {
+  const keystore = {
+    keystorePath: "credentials/new.keystore",
+    keystorePassword: "new",
+    keyAlias: "upload",
+    keyPassword: "new",
+  };
+
+  it("replaces only the pulled fields of the pulled platform", () => {
+    const existing = {
+      note: "ours",
+      ios: { provisioningProfilePath: "main.mobileprovision" },
+      android: { keystore: { keyAlias: "old" }, googleServiceAccountKey: { path: "gsa.json" } },
+    };
+    expect(mergeCredentialsJson(existing, { android: { keystore } })).toStrictEqual({
+      ...existing,
+      android: { keystore, googleServiceAccountKey: { path: "gsa.json" } },
+    });
+  });
+
+  it("fills a file without sections", () => {
+    expect(mergeCredentialsJson({}, { android: { keystore } })).toStrictEqual({
+      android: { keystore },
+    });
+  });
 });

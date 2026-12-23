@@ -29,6 +29,13 @@ export const publicKeyFingerprint = (key: KeyObject): string =>
     .update(key.export({ type: "spki", format: "der" }))
     .digest("hex");
 
+const stringType = (type: forge.asn1.Type): forge.asn1.Class =>
+  // eslint-disable-next-line typescript/no-unsafe-type-assertion -- @types/node-forge declares `valueTagClass` as an ASN.1 class, but forge writes it as the value's type
+  type as unknown as forge.asn1.Class;
+
+/** An X.509 email address is an IA5String, which holds ASCII only. */
+const ASCII = /^[\u0020-\u007E]*$/u;
+
 /**
  * A 2048-bit RSA key (what Apple's portal requires) and a CSR carrying the
  * requester's name and email — Keychain Access's "Request a Certificate From a
@@ -37,16 +44,33 @@ export const publicKeyFingerprint = (key: KeyObject): string =>
 export const createSigningRequest = (params: {
   readonly commonName: string;
   readonly email: string;
-}): Effect.Effect<SigningRequest, CredentialValidationError> =>
-  Effect.try({
+}): Effect.Effect<SigningRequest, CredentialValidationError> => {
+  if (!ASCII.test(params.email)) {
+    return Effect.fail(
+      new CredentialValidationError({
+        message: `The signing request's email address must be plain ASCII: "${params.email}".`,
+      }),
+    );
+  }
+  return Effect.try({
     try: () => {
       const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
       const privateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" });
       const csr = forge.pki.createCertificationRequest();
       csr.publicKey = forge.pki.publicKeyFromPem(publicKey.export({ type: "spki", format: "pem" }));
+      // Without a string type forge writes a PrintableString of raw UTF-16 units,
+      // which no parser can read once the name has a letter outside Latin-1.
       csr.setSubject([
-        { name: "commonName", value: params.commonName },
-        { name: "emailAddress", value: params.email },
+        {
+          name: "commonName",
+          value: params.commonName,
+          valueTagClass: stringType(forge.asn1.Type.UTF8),
+        },
+        {
+          name: "emailAddress",
+          value: params.email,
+          valueTagClass: stringType(forge.asn1.Type.IA5STRING),
+        },
       ]);
       csr.sign(forge.pki.privateKeyFromPem(privateKeyPem), forge.md.sha256.create());
       return {
@@ -60,13 +84,16 @@ export const createSigningRequest = (params: {
         message: `Could not create the signing request: ${error instanceof Error ? error.message : String(error)}`,
       }),
   });
+};
 
 /** The subject CN, e.g. `Developer ID Application: Example Inc (ABCDE12345)`. */
-export const certificateCommonName = (certificate: X509Certificate): string | undefined =>
-  certificate.subject
-    .split("\n")
-    .find((part) => part.startsWith("CN="))
-    ?.slice("CN=".length);
+export const certificateCommonName = (certificate: X509Certificate): string | undefined => {
+  // `certificate.subject` is RFC 2253 text: it would turn "Example, Inc." into
+  // "Example\\, Inc.". Node returns an array when the attribute is repeated.
+  const cn: unknown = certificate.toLegacyObject().subject.CN;
+  const first: unknown = Array.isArray(cn) ? cn[0] : cn;
+  return typeof first === "string" ? first : undefined;
+};
 
 /** Parse a `.cer` as Apple ships it (DER) or as PEM. */
 export const readCertificate = (

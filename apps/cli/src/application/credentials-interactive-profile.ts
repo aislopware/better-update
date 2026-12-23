@@ -14,6 +14,7 @@ import { promptSelect } from "../lib/prompts";
 import { regenerateProvisioningProfileViaAppleId } from "./credentials-interactive-apple-id";
 
 import type { ApiClient } from "../services/api-client";
+import type { AppleIdRunMemo, AppleLogin } from "./credentials-interactive-apple-id";
 import type { IosSetupInput } from "./credentials-interactive-ios-asc";
 
 /**
@@ -23,16 +24,15 @@ import type { IosSetupInput } from "./credentials-interactive-ios-asc";
  * silent skips (no keys on the team yet) stay uncached so a key minted mid-run
  * still gets offered to later bundles.
  */
-export interface AscBindingMemo {
+export interface AscBindingMemo extends AppleIdRunMemo {
   /** Internal Apple team id → chosen ASC key id, or null when the user declined. */
   readonly bindChoiceByTeam: Ref.Ref<ReadonlyMap<string, string | null>>;
-  /** The mint-an-ASC-key-from-this-session offer was already answered this run. */
-  readonly ascKeyOfferSettled: Ref.Ref<boolean>;
 }
 
 export const makeAscBindingMemo: Effect.Effect<AscBindingMemo> = Effect.all({
   bindChoiceByTeam: Ref.make<ReadonlyMap<string, string | null>>(new Map()),
   ascKeyOfferSettled: Ref.make(false),
+  appleLogin: Ref.make<AppleLogin | null>(null),
 });
 
 const findBoundIosConfig = (api: ApiClient, input: IosSetupInput) =>
@@ -192,10 +192,9 @@ export const regenerateProvisioningProfile = (
           distributionCertificateId: config.appleDistributionCertificateId,
           distributionType,
           bundleConfigurationId: config.id,
+          appleTeamId: config.appleTeamId,
         },
-        options?.memo === undefined
-          ? undefined
-          : { ascKeyOfferSettled: options.memo.ascKeyOfferSettled },
+        options?.memo,
       );
     }
     yield* printHuman("Regenerating provisioning profile via App Store Connect API...");

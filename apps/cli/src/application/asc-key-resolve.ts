@@ -148,6 +148,26 @@ export const pickOrCreateAscApiKey = (api: ApiClient, promptMessage?: string) =>
   });
 
 /**
+ * Write a picked key id to the eas.json submit profile so the next run reuses
+ * it. Best-effort: a failed write is reported and only costs picking again.
+ */
+export const saveSubmitProfileAscApiKeyId = (
+  projectRoot: string,
+  profileName: string,
+  keyId: string,
+) =>
+  setSubmitProfileAscApiKeyId(projectRoot, profileName, keyId).pipe(
+    Effect.flatMap((path) =>
+      printHuman(`Saved ascApiKeyId to ${path} (submit profile "${profileName}") for reuse.`),
+    ),
+    Effect.catch((error) =>
+      printHuman(
+        `Note: could not write ascApiKeyId to eas.json (${error.message}). Add it manually to reuse this key.`,
+      ),
+    ),
+  );
+
+/**
  * Resolve the ASC API key id for the eas.json-driven command groups
  * (`testflight` / `app-store`): flag > profile > interactive team-labeled picker
  * (plus create-from-Apple-ID) — never a silent lone-key auto-pick, which grabs
@@ -178,13 +198,7 @@ export const resolveSubmitProfileAscApiKeyId = (params: {
       ),
     );
     if (picked !== null) {
-      // Best-effort: a failed write only costs re-picking next run.
-      yield* setSubmitProfileAscApiKeyId(params.projectRoot, params.profileName, picked).pipe(
-        Effect.flatMap((path) =>
-          printHuman(`Saved ascApiKeyId to ${path} (submit profile "${params.profileName}").`),
-        ),
-        Effect.catch(() => Effect.void),
-      );
+      yield* saveSubmitProfileAscApiKeyId(params.projectRoot, params.profileName, picked);
       return picked;
     }
     return yield* new AppStoreError({

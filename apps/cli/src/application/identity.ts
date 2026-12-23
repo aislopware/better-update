@@ -23,23 +23,30 @@ export interface ActiveRecipient {
 }
 
 /**
- * Generate, seal, and persist a fresh device identity. Fails if one already
- * exists — replacing a key orphans every credential wrapped to it until an admin
- * re-grants access, so that is a deliberate, separate action, not a silent
- * overwrite.
+ * Fail if this machine already has an identity — replacing a key orphans every
+ * credential wrapped to it until an admin re-grants access, so that is a
+ * deliberate, separate action, not a silent overwrite.
  */
+export const requireNoLocalIdentity: Effect.Effect<void, IdentityError, IdentityStore> = Effect.gen(
+  function* () {
+    const store = yield* IdentityStore;
+    if ((yield* store.load) !== null) {
+      return yield* new IdentityError({
+        message:
+          "An identity already exists at ~/.better-update/identity.json. If it was never registered with this organization, run `better-update credentials identity register`. To create a new device key instead, remove the file first (you will lose access to credentials wrapped to the old key until an admin re-grants it).",
+      });
+    }
+    return undefined;
+  },
+);
+
+/** Generate, seal, and persist a fresh device identity. */
 export const createLocalIdentity = (
   passphrase: string,
 ): Effect.Effect<Identity, IdentityError, IdentityStore> =>
   Effect.gen(function* () {
+    yield* requireNoLocalIdentity;
     const store = yield* IdentityStore;
-    const existing = yield* store.load;
-    if (existing !== null) {
-      return yield* new IdentityError({
-        message:
-          "An identity already exists at ~/.better-update/identity.json. Remove it to create a new device key (you will lose access to credentials wrapped to the old key until an admin re-grants it).",
-      });
-    }
     const identity = yield* Effect.promise(async () => generateIdentity());
     const file = yield* Effect.promise(async () =>
       sealIdentity({ privateKey: identity.privateKey, passphrase }),

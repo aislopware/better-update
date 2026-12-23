@@ -5,6 +5,12 @@ import {
   createApnsKeyViaAppleId,
   defaultApnsKeyName,
 } from "../../application/credentials-interactive-apple-id";
+import {
+  applePortalTeamId,
+  isAppleTeamId,
+  normalizeAppleTeamId,
+  promptAppleTeamId,
+} from "../../lib/apple-team-identifier";
 import { applePortalExitCodes } from "../../lib/command-errors";
 import { uploadCredential } from "../../lib/credentials-manager";
 import { CredentialValidationError } from "../../lib/exit-codes";
@@ -18,7 +24,6 @@ import type { ApiClient } from "../../services/api-client";
 
 const APPLE_PUSH_KEY_PORTAL_URL = "https://developer.apple.com/account/resources/authkeys/list";
 const KEY_ID_PATTERN = /^[A-Z0-9]{10}$/u;
-const APPLE_TEAM_ID_PATTERN = /^[A-Z0-9]{10}$/u;
 
 interface PushKeyArgs {
   readonly method?: string | undefined;
@@ -32,15 +37,17 @@ interface PushKeyArgs {
 
 type PushKeyMethod = "apple-id" | "upload";
 
-const resolveAppleTeamFromAscKey = (api: ApiClient, ascApiKeyId: string | undefined) =>
+/** The team of `--asc-key-id`; `undefined` when the key has none, so the prompt takes over. */
+const resolveAppleTeamFromAscKey = (api: ApiClient, ascApiKeyId: string) =>
   Effect.gen(function* () {
-    if (ascApiKeyId === undefined) {
-      return undefined;
+    const { items } = yield* api.ascApiKeys.list();
+    const key = items.find((entry) => entry.id === ascApiKeyId);
+    if (key === undefined) {
+      return yield* new CredentialValidationError({
+        message: `ASC API key ${ascApiKeyId} not found. List stored keys with \`better-update credentials list\`.`,
+      });
     }
-    const ascKeys = yield* api.ascApiKeys.list();
-    const match = ascKeys.items.find((entry) => entry.id === ascApiKeyId);
-    const teamId = match?.appleTeamId;
-    return typeof teamId === "string" ? teamId : undefined;
+    return yield* applePortalTeamId(api, key.appleTeamId);
   });
 
 const validateKeyId = (value: string) =>
@@ -53,7 +60,7 @@ const validateKeyId = (value: string) =>
       );
 
 const validateAppleTeamId = (value: string) =>
-  APPLE_TEAM_ID_PATTERN.test(value)
+  isAppleTeamId(value)
     ? Effect.succeed(value)
     : Effect.fail(
         new CredentialValidationError({
@@ -63,17 +70,19 @@ const validateAppleTeamId = (value: string) =>
 
 const resolvePushKeyInput = (api: ApiClient, args: PushKeyArgs) =>
   Effect.gen(function* () {
-    const derivedTeamId = yield* resolveAppleTeamFromAscKey(api, args["asc-key-id"]);
+    const ascKeyId = args["asc-key-id"];
+    const givenTeamId =
+      args["apple-team-id"] ??
+      (ascKeyId === undefined ? undefined : yield* resolveAppleTeamFromAscKey(api, ascKeyId));
 
     const rawKeyId =
       args["key-id"] ?? (yield* promptText("APNs key ID (10 uppercase alphanumeric)"));
     const keyId = yield* validateKeyId(rawKeyId.trim().toUpperCase());
 
-    const rawTeamId =
-      args["apple-team-id"] ??
-      derivedTeamId ??
-      (yield* promptText("Apple Team identifier (10 uppercase alphanumeric)"));
-    const appleTeamIdentifier = yield* validateAppleTeamId(rawTeamId.trim().toUpperCase());
+    const appleTeamIdentifier =
+      givenTeamId === undefined
+        ? yield* promptAppleTeamId(undefined)
+        : yield* validateAppleTeamId(normalizeAppleTeamId(givenTeamId));
 
     const p8Path =
       args.p8 ?? (yield* promptText("Path to the AuthKey_XXXXXXXXXX.p8 file you downloaded"));

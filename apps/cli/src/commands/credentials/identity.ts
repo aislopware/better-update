@@ -3,11 +3,13 @@ import { Command, Flag } from "effect/cli";
 
 import type { UserEncryptionKey } from "@better-update/api";
 
+import { getActiveOrgId } from "../../application/credential-cipher";
 import {
   activeRecipient,
   createLocalIdentity,
   loadIdentityFileOrFail,
   registerRecipient,
+  requireNoLocalIdentity,
 } from "../../application/identity";
 import {
   orgVaultExists,
@@ -22,6 +24,7 @@ import { promptPassword, promptText } from "../../lib/prompts";
 import { runCommand } from "../../lib/run-command";
 import { apiClient } from "../../services/api-client";
 import { CliRuntime } from "../../services/cli-runtime";
+import { displayRecipient } from "./vault-session";
 
 const resolveLabel = (flag: string | undefined) =>
   Effect.gen(function* () {
@@ -46,11 +49,18 @@ const promptNewPassphrase = Effect.gen(function* () {
 });
 
 const printRecipient = (key: UserEncryptionKey) =>
-  printKeyValue([
-    ["Label", key.label],
-    ["Recipient (public key)", key.publicKey],
-    ["Fingerprint", key.fingerprint],
-  ]);
+  Effect.gen(function* () {
+    yield* printKeyValue([
+      ["Label", key.label],
+      ["Recipient (public key)", yield* displayRecipient(key.publicKey)],
+      ["Fingerprint", key.fingerprint],
+    ]);
+  });
+
+const vaultAlreadySetUp = new IdentityError({
+  message:
+    "The org vault is already initialized. If this device can't decrypt credentials yet, ask an admin to grant it access — or self-link from a device that already has it.",
+});
 
 const createCommand = Command.make(
   "create",
@@ -61,10 +71,14 @@ const createCommand = Command.make(
     ),
   },
   Effect.fn(function* (args) {
+    // A missing or expired login makes `runCommand` log in and run this again,
+    // so find that out before anything is asked or saved.
+    const api = yield* apiClient;
+    yield* getActiveOrgId(api);
+    yield* requireNoLocalIdentity;
     const label = yield* resolveLabel(args.label);
     const passphrase = yield* promptNewPassphrase;
     const identity = yield* createLocalIdentity(passphrase);
-    const api = yield* apiClient;
     const registered = yield* registerRecipient(api, {
       kind: "device",
       publicKey: identity.publicKey,
@@ -118,7 +132,7 @@ const showHandler = Effect.fn(function* () {
   const recipient = yield* activeRecipient;
   yield* printKeyValue([
     ["Source", recipient.source === "env" ? "robot (env)" : "~/.better-update/identity.json"],
-    ["Recipient (public key)", recipient.publicKey],
+    ["Recipient (public key)", yield* displayRecipient(recipient.publicKey)],
     ["Fingerprint", recipient.fingerprint],
   ]);
 }, runCommand());
@@ -160,11 +174,15 @@ const initCommand = Command.make(
           });
       const deviceKey = yield* ensureRegistered;
 
+      // `bootstrapVault` registers a recovery key first, which cannot be deleted.
+      if (yield* orgVaultExists(api)) {
+        return yield* vaultAlreadySetUp;
+      }
       const result = yield* bootstrapVault({
         api,
         deviceKeyId: deviceKey.id,
         deviceRecipient: recipient.publicKey,
-      });
+      }).pipe(Effect.catchTag("Conflict", () => Effect.fail(vaultAlreadySetUp)));
 
       yield* printHuman(
         "✓ Org credential vault bootstrapped — this device can now upload and read credentials.",
@@ -182,15 +200,8 @@ const initCommand = Command.make(
         ["Recovery fingerprint", result.recoveryFingerprint],
         ["Recovery private key", result.recoveryPrivateKey],
       ]);
-    })
-      .pipe(
-        Effect.catchTag("Conflict", () =>
-          printHuman(
-            "The org vault is already initialized. If this device can't decrypt credentials yet, ask an admin to grant it access — or self-link from a device that already has it.",
-          ),
-        ),
-      )
-      .pipe(runCommand()),
+      return undefined;
+    }).pipe(runCommand()),
 ).pipe(
   Command.withDescription(
     "Bootstrap the org credential vault (first-time setup): create the vault key and an offline recovery key",

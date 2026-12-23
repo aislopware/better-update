@@ -4,13 +4,11 @@ import { homedir } from "node:os";
 import path from "node:path";
 
 import { Effect } from "effect";
-import { ChildProcess } from "effect/process";
 
 import type { Scope } from "effect";
-import type { ChildProcessSpawner } from "effect/process";
 
 import { APPLE_INTERMEDIATE_CAS } from "./apple-intermediate-cas";
-import { runText } from "./child-process";
+import { execFailureDetail, runTool } from "./exec-tool";
 import { KeychainError } from "./exit-codes";
 
 export interface AcquireKeychainOptions {
@@ -41,31 +39,41 @@ export interface KeychainHandle {
 
 // ── shell helpers ─────────────────────────────────────────────────
 
-const runOrFail = (
-  cmd: ChildProcess.Command,
-  step: string,
-): Effect.Effect<string, KeychainError, ChildProcessSpawner.ChildProcessSpawner> =>
-  runText(cmd).pipe(
-    Effect.mapError(
-      (cause) =>
-        new KeychainError({
-          message: `keychain ${step} failed: ${String(cause)}`,
-        }),
+const redact = (message: string, secrets: readonly string[]): string =>
+  secrets
+    .filter((secret) => secret.length > 0)
+    .reduce((text, secret) => text.replaceAll(secret, "***"), message);
+
+/** Run `security` and return its stdout; `secrets` never reach the error message. */
+const security = (
+  args: readonly string[],
+  secrets: readonly string[] = [],
+): Effect.Effect<string, KeychainError> =>
+  runTool("security", args).pipe(
+    Effect.flatMap((result) =>
+      result.exitCode === 0
+        ? Effect.succeed(result.stdout)
+        : Effect.fail(
+            new KeychainError({
+              message: redact(
+                `keychain ${args[0] ?? "command"} failed: ${execFailureDetail(result)}`,
+                secrets,
+              ),
+            }),
+          ),
     ),
   );
 
-const listCurrentKeychains = Effect.gen(function* () {
-  // `security list-keychains -d user` returns each keychain path on its own line,
-  // Surrounded by double quotes and optionally preceded by whitespace.
-  const output = yield* runOrFail(
-    ChildProcess.make("security", ["list-keychains", "-d", "user"]),
-    "list-keychains",
-  );
-  return output
-    .split("\n")
-    .map((line) => line.trim().replace(/^"/u, "").replace(/"$/u, ""))
-    .filter((line) => line.length > 0);
-});
+// `security list-keychains -d user` returns each keychain path on its own line,
+// Surrounded by double quotes and optionally preceded by whitespace.
+const listCurrentKeychains = security(["list-keychains", "-d", "user"]).pipe(
+  Effect.map((output) =>
+    output
+      .split("\n")
+      .map((line) => line.trim().replace(/^"/u, "").replace(/"$/u, ""))
+      .filter((line) => line.length > 0),
+  ),
+);
 
 // Parse `security find-identity -v <keychain>` output to extract the first
 // Signing identity. Lines look like:
@@ -83,161 +91,118 @@ export const parseSigningIdentity = (
     )
     .at(0);
 
-// ── acquireRelease ────────────────────────────────────────────────
+// ── scoped keychain ───────────────────────────────────────────────
 
 /**
- * Acquire an ephemeral macOS keychain, import a `.p12` into it, add it to the
- * user search list, and tear it all down on scope close. The keychain name is
- * namespaced as `better-update-<uuid>` and lives in `$tempDir`, so cleanup is
- * guaranteed under all termination paths.
+ * Create an ephemeral macOS keychain, import a `.p12` into it and add it to the
+ * user search list, for the enclosing scope. It is named `better-update-<uuid>`
+ * and lives in `$tempDir`.
+ *
+ * Creating it is the only step that is acquired, so whatever fails later still
+ * deletes it, and `delete-keychain` also takes the entry off the search list.
+ * That list belongs to the user: other builds add and remove their own entries
+ * meanwhile, so it is never put back to what it was at the start.
  */
 export const acquireKeychain = ({
   tempDir,
   p12Path,
   p12Password,
   policy = "codesigning",
-}: AcquireKeychainOptions): Effect.Effect<
-  KeychainHandle,
-  KeychainError,
-  ChildProcessSpawner.ChildProcessSpawner | Scope.Scope
-> => {
-  const keychainName = `better-update-${randomUUID()}.keychain-db`;
-  const keychainPath = path.join(tempDir, keychainName);
-  const keychainPassword = randomBytes(32).toString("hex");
+}: AcquireKeychainOptions): Effect.Effect<KeychainHandle, KeychainError, Scope.Scope> =>
+  Effect.gen(function* () {
+    const keychainName = `better-update-${randomUUID()}.keychain-db`;
+    const keychainPath = path.join(tempDir, keychainName);
+    const keychainPassword = randomBytes(32).toString("hex");
+    const secrets = [keychainPassword, p12Password];
 
-  return Effect.acquireRelease(
-    // ── acquire ─────────────────────────────────────────────────
-    Effect.gen(function* () {
-      const priorKeychains = yield* listCurrentKeychains;
+    yield* Effect.acquireRelease(
+      security(["create-keychain", "-p", keychainPassword, keychainPath], secrets),
+      () => runTool("security", ["delete-keychain", keychainPath]),
+    );
 
-      yield* runOrFail(
-        ChildProcess.make("security", ["create-keychain", "-p", keychainPassword, keychainPath]),
-        "create-keychain",
-      );
+    yield* security(["unlock-keychain", "-p", keychainPassword, keychainPath], secrets);
 
-      yield* runOrFail(
-        ChildProcess.make("security", ["unlock-keychain", "-p", keychainPassword, keychainPath]),
-        "unlock-keychain",
-      );
+    // No auto-lock: no timeout flag and no lock-on-sleep. The keychain lives
+    // only for this command and is deleted on release, but a long archive or
+    // a slow notarization wait can outlast any timeout — and a locked
+    // keychain makes codesign pop a GUI password prompt (CI: hang, or
+    // errSecInternalComponent) for a password nobody but this process knows.
+    yield* security(["set-keychain-settings", keychainPath]);
 
-      // No auto-lock: no timeout flag and no lock-on-sleep. The keychain lives
-      // only for this command and is deleted on release, but a long archive or
-      // a slow notarization wait can outlast any timeout — and a locked
-      // keychain makes codesign pop a GUI password prompt (CI: hang, or
-      // errSecInternalComponent) for a password nobody but this process knows.
-      yield* runOrFail(
-        ChildProcess.make("security", ["set-keychain-settings", keychainPath]),
-        "set-keychain-settings",
-      );
+    // A `.p12` carries only the leaf; without the issuing intermediate in a
+    // reachable keychain the identity is not valid and codesign cannot build
+    // its chain (clean CI runners, a process with its own HOME).
+    const caPaths = yield* Effect.promise(async () =>
+      Promise.all(
+        APPLE_INTERMEDIATE_CAS.map(async (ca) => {
+          const caPath = path.join(tempDir, `${randomUUID()}-${ca.fileName}`);
+          await writeFile(caPath, Buffer.from(ca.derBase64, "base64"));
+          return caPath;
+        }),
+      ),
+    );
+    yield* security(["add-certificates", "-k", keychainPath, ...caPaths]);
 
-      // A `.p12` carries only the leaf; without the issuing intermediate in a
-      // reachable keychain the identity is not valid and codesign cannot build
-      // its chain (clean CI runners, a process with its own HOME).
-      const caPaths = yield* Effect.promise(async () =>
-        Promise.all(
-          APPLE_INTERMEDIATE_CAS.map(async (ca) => {
-            const caPath = path.join(tempDir, `${randomUUID()}-${ca.fileName}`);
-            await writeFile(caPath, Buffer.from(ca.derBase64, "base64"));
-            return caPath;
-          }),
-        ),
-      );
-      yield* runOrFail(
-        ChildProcess.make("security", ["add-certificates", "-k", keychainPath, ...caPaths]),
-        "add-certificates",
-      );
+    yield* security(
+      ["import", p12Path, "-k", keychainPath, "-P", p12Password, "-T", "/usr/bin/codesign"],
+      secrets,
+    );
 
-      yield* runOrFail(
-        ChildProcess.make("security", [
-          "import",
-          p12Path,
-          "-k",
-          keychainPath,
-          "-P",
-          p12Password,
-          "-T",
-          "/usr/bin/codesign",
-        ]),
-        "import",
-      );
-
-      yield* runOrFail(
-        ChildProcess.make("security", [
-          "set-key-partition-list",
-          "-S",
-          "apple-tool:,apple:,codesign:",
-          "-s",
-          "-k",
-          keychainPassword,
-          keychainPath,
-        ]),
+    yield* security(
+      [
         "set-key-partition-list",
-      );
+        "-S",
+        "apple-tool:,apple:,codesign:",
+        "-s",
+        "-k",
+        keychainPassword,
+        keychainPath,
+      ],
+      secrets,
+    );
 
-      // `list-keychains -d user -s` persists into ~/Library/Preferences and
-      // silently does nothing when that directory is missing (containers, a
-      // sandboxed HOME) — leaving the keychain off the search list, so neither
-      // chain building nor xcodebuild export can see it.
-      yield* Effect.promise(async () =>
-        mkdir(path.join(homedir(), "Library", "Preferences"), { recursive: true }),
-      );
+    // `list-keychains -d user -s` persists into ~/Library/Preferences and
+    // silently does nothing when that directory is missing (containers, a
+    // sandboxed HOME) — leaving the keychain off the search list, so neither
+    // chain building nor xcodebuild export can see it.
+    yield* Effect.promise(async () =>
+      mkdir(path.join(homedir(), "Library", "Preferences"), { recursive: true }),
+    );
 
-      // Prepend our keychain to the search list while preserving the user's
-      // Existing ones.
-      yield* runOrFail(
-        ChildProcess.make("security", [
-          "list-keychains",
-          "-d",
-          "user",
-          "-s",
-          keychainPath,
-          ...priorKeychains,
-        ]),
-        "list-keychains -s (add)",
-      );
+    // Read right before the write: `-s` replaces the whole list, and another
+    // build may have changed it since this one started.
+    yield* security([
+      "list-keychains",
+      "-d",
+      "user",
+      "-s",
+      keychainPath,
+      ...(yield* listCurrentKeychains),
+    ]);
 
-      // Matched by the uuid-unique file name: `security` reports the resolved
-      // path (`/private/var/...` for a `/var/...` temp dir).
-      const searchList = yield* listCurrentKeychains;
-      if (!searchList.some((entry) => path.basename(entry) === keychainName)) {
-        return yield* new KeychainError({
-          message: `Could not add the signing keychain to the user keychain search list (HOME=${homedir()}).`,
-        });
-      }
+    // Matched by the uuid-unique file name: `security` reports the resolved
+    // path (`/private/var/...` for a `/var/...` temp dir).
+    const searchList = yield* listCurrentKeychains;
+    if (!searchList.some((entry) => path.basename(entry) === keychainName)) {
+      return yield* new KeychainError({
+        message: `Could not add the signing keychain to the user keychain search list (HOME=${homedir()}).`,
+      });
+    }
 
-      const identitiesOutput = yield* runOrFail(
-        ChildProcess.make("security", ["find-identity", "-v", "-p", policy, keychainPath]),
-        "find-identity",
-      );
-      const identity = parseSigningIdentity(identitiesOutput);
-      if (!identity) {
-        return yield* new KeychainError({
-          message: "No signing identity found after importing .p12 into ephemeral keychain.",
-        });
-      }
+    const identity = parseSigningIdentity(
+      yield* security(["find-identity", "-v", "-p", policy, keychainPath]),
+    );
+    if (!identity) {
+      return yield* new KeychainError({
+        message:
+          "The .p12 holds no valid signing identity: its certificate is expired, revoked or of another kind, or its private key is missing.",
+      });
+    }
 
-      return {
-        handle: {
-          keychainName,
-          keychainPath,
-          signingIdentity: identity.name,
-          signingIdentityHash: identity.hash,
-        },
-        priorKeychains,
-      };
-    }),
-
-    // ── release ─────────────────────────────────────────────────
-    ({ priorKeychains }) =>
-      Effect.gen(function* () {
-        // Restore the original search list first, then delete our keychain.
-        yield* runText(
-          ChildProcess.make("security", ["list-keychains", "-d", "user", "-s", ...priorKeychains]),
-        ).pipe(Effect.catch(() => Effect.void));
-
-        yield* runText(ChildProcess.make("security", ["delete-keychain", keychainPath])).pipe(
-          Effect.catch(() => Effect.void),
-        );
-      }),
-  ).pipe(Effect.map(({ handle }) => handle));
-};
+    return {
+      keychainName,
+      keychainPath,
+      signingIdentity: identity.name,
+      signingIdentityHash: identity.hash,
+    };
+  });

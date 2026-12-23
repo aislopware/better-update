@@ -8,7 +8,7 @@ import type { IdentityFile } from "@better-update/credentials-crypto";
 import { IdentityError } from "../lib/exit-codes";
 import { promptPassword, requireInteractive } from "../lib/prompts";
 import { DeviceUnlockMemo } from "../services/device-unlock-memo";
-import { VaultCache, VaultCacheLive } from "../services/vault-cache";
+import { VAULT_CACHE_TTL_MS, VaultCache, VaultCacheLive } from "../services/vault-cache";
 import { activeEnvPrivateKey, activeRecipient, loadIdentityFileOrFail } from "./identity";
 
 import type { InteractiveProhibitedError } from "../lib/exit-codes";
@@ -16,6 +16,7 @@ import type { PromptServices } from "../lib/prompts";
 import type { ApiClient } from "../services/api-client";
 import type { CliRuntime } from "../services/cli-runtime";
 import type { IdentityStore } from "../services/identity-store";
+import type { VaultCacheKey } from "../services/vault-cache";
 
 /** The org vault key unlocked locally, tagged with the version + recipient it came from. */
 export interface UnlockedVault {
@@ -208,8 +209,43 @@ export const grantRecipient = (args: {
   });
 
 /**
+ * The keychain half of an interactive unlock, shared by the credentials and the
+ * env vault. A cached key is used only while the server is still at its version:
+ * after a rotation from another device the old key opens nothing and seals what
+ * the server refuses, although this device may well hold a wrap at the new
+ * version. Then the entry is dropped and the identity unlocked again, which keeps
+ * what was left of a longer `credentials unlock --duration`.
+ */
+export const unlockThroughCache = <VersionErr, VersionReq, UnlockErr, UnlockReq>(options: {
+  readonly key: VaultCacheKey;
+  readonly cacheTtlMs?: number | undefined;
+  /** The server's current version of this vault; `undefined` when the vault is gone. */
+  readonly currentVersion: Effect.Effect<number | undefined, VersionErr, VersionReq>;
+  readonly unlock: (privateKey: string) => Effect.Effect<UnlockedVault, UnlockErr, UnlockReq>;
+}) =>
+  Effect.gen(function* () {
+    const cache = yield* VaultCache;
+    const cached = yield* cache.get(options.key);
+    if (cached !== undefined) {
+      if ((yield* options.currentVersion) === cached.vault.vaultVersion) {
+        return cached.vault;
+      }
+      yield* cache.clear(options.key);
+    }
+    const { privateKey } = yield* unlockDeviceIdentityInteractive();
+    const vault = yield* options.unlock(privateKey);
+    const remainingMs =
+      cached === undefined ? undefined : Math.max(cached.remainingMs, VAULT_CACHE_TTL_MS);
+    yield* cache.set(options.key, vault, { ttlMs: options.cacheTtlMs ?? remainingMs });
+    return vault;
+    // Discharge `VaultCache` here: it only needs `CliRuntime` (already in scope),
+    // so the cache stays an internal detail and never widens the requirements of
+    // the publish / download / credential flows that unlock a vault.
+  }).pipe(Effect.provide(VaultCacheLive));
+
+/**
  * Unlock the org vault key for an interactive command, reusing a cached vault key
- * from the OS keychain when one is present and unexpired — so the device
+ * from the OS keychain when one is present, unexpired and current — so the device
  * passphrase is prompted at most once per cache TTL rather than on every command
  * (`better-update credentials unlock` / `lock` drive that session explicitly).
  * A CI robot's env-sourced key carries no passphrase and is never cached: it
@@ -237,29 +273,51 @@ export const unlockVaultKeyInteractive = (
     if (recipient.source !== "file") {
       return yield* unlockVaultKey(api, undefined);
     }
-    const cache = yield* VaultCache;
-    const cached = yield* cache.get({ orgId: options.orgId, publicKey: recipient.publicKey });
-    if (cached !== undefined) {
-      return cached.vault;
-    }
-    const { privateKey } = yield* unlockDeviceIdentityInteractive();
-    const vault = yield* unlockVaultKeyWith(api, privateKey);
-    yield* cache.set({ orgId: options.orgId, publicKey: recipient.publicKey }, vault, {
-      ttlMs: options.cacheTtlMs,
+    return yield* unlockThroughCache({
+      key: { orgId: options.orgId, publicKey: recipient.publicKey },
+      cacheTtlMs: options.cacheTtlMs,
+      currentVersion: Effect.suspend(() => api.orgVault.get()).pipe(
+        Effect.map((vault): number | undefined => vault.vaultVersion),
+        Effect.catchTag("NotFound", () => Effect.succeed(undefined)),
+      ),
+      unlock: (privateKey) => unlockVaultKeyWith(api, privateKey),
     });
-    return vault;
-    // Discharge `VaultCache` here — it only needs `CliRuntime` (already in scope),
-    // so the cache stays an internal detail and never widens the requirements of
-    // the publish / download / credential flows that call this.
-  }).pipe(Effect.provide(VaultCacheLive));
+  });
+
+/**
+ * Unlock the vault from this device and wrap it to `target`, idempotently.
+ * `addWrap` answers Conflict both for a duplicate wrap and for a rotation that
+ * landed after the unlock, so "already" is reported only when the wrap exists;
+ * otherwise the grant runs once more, from a fresh unlock.
+ */
+export const grantRecipientIdempotent = (args: {
+  readonly api: ApiClient;
+  readonly orgId: string;
+  readonly target: UserEncryptionKey;
+}) =>
+  Effect.gen(function* () {
+    const { api, orgId, target } = args;
+    const grantOnce = unlockVaultKeyInteractive(api, { orgId }).pipe(
+      Effect.flatMap((vault) => grantRecipient({ api, vault, target })),
+      Effect.as("granted" as const),
+    );
+    return yield* grantOnce.pipe(
+      Effect.catchTag("Conflict", () =>
+        Effect.gen(function* () {
+          const { recipients } = yield* api.orgVault.listWraps();
+          return recipients.some((wrap) => wrap.userEncryptionKeyId === target.id)
+            ? ("already" as const)
+            : yield* grantOnce;
+        }),
+      ),
+    );
+  });
 
 /**
  * Forget this device's cached vault key for `orgId`. Called after a rotation
- * re-keys the vault: the cached key + version are now stale, so leaving them
- * would make the next seal upload a key/version the server CAS-rejects (and the
- * next decrypt fail integrity). Clearing forces a fresh unlock at the new version
- * next time — which also correctly locks out a device that just revoked its own
- * access.
+ * re-keys the vault: the cached key is dead, so it should not stay at rest in the
+ * keychain. The next command unlocks at the new version, which also correctly
+ * locks out a device that just revoked its own access.
  *
  * `orgId` is explicit rather than "whatever org is active now" because the caller
  * that matters most — `org switch` — runs this AFTER the switch has landed, and

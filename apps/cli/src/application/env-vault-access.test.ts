@@ -16,7 +16,12 @@ import { InteractiveModeLive } from "../lib/interactive-mode";
 import { CliRuntime } from "../services/cli-runtime";
 import { DeviceUnlockMemoLive } from "../services/device-unlock-memo";
 import { IdentityStore } from "../services/identity-store";
-import { grantEnvRecipient, grantEnvRecipientIdempotent, orgHasCutOver } from "./env-vault-access";
+import {
+  grantEnvRecipient,
+  grantEnvRecipientIdempotent,
+  orgHasCutOver,
+  toEnvRecipient,
+} from "./env-vault-access";
 
 import type { ApiClient } from "../services/api-client";
 
@@ -86,7 +91,7 @@ describe("granting an env recipient", () => {
       yield* grantEnvRecipient({
         api,
         vault: { vaultKey: envKey, vaultVersion: 5, keyId: "self" },
-        target,
+        target: toEnvRecipient(target),
       });
 
       // The wrap row targets the machine key at the version we unlocked from
@@ -208,7 +213,7 @@ describe("granting an env recipient idempotently", () => {
         },
       });
 
-      const outcome = yield* grantEnvRecipientIdempotent(api, fixture.target).pipe(
+      const outcome = yield* grantEnvRecipientIdempotent(api, toEnvRecipient(fixture.target)).pipe(
         Effect.provide(Layer.mergeAll(NodeServices.layer, layers(fixture.caller.privateKey))),
       );
 
@@ -238,12 +243,39 @@ describe("granting an env recipient idempotently", () => {
         wrappedRecipientIds: ["key-device"],
       });
 
-      const outcome = yield* grantEnvRecipientIdempotent(api, fixture.target).pipe(
+      const outcome = yield* grantEnvRecipientIdempotent(api, toEnvRecipient(fixture.target)).pipe(
         Effect.provide(Layer.mergeAll(NodeServices.layer, layers(fixture.caller.privateKey))),
       );
 
       expect(outcome).toBe("already");
       expect(attempts).toBe(1);
+    }),
+  );
+
+  it.effect("does not take a device wrap for an account key's", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup;
+      let attempts = 0;
+      const api = buildIdempotentApi(fixture, {
+        addWrap: () => {
+          attempts += 1;
+          return attempts === 1
+            ? Effect.fail(new Conflict({ message: "stale env vault version" }))
+            : Effect.succeed({});
+        },
+        wrappedRecipientIds: ["key-device"],
+      });
+
+      const outcome = yield* grantEnvRecipientIdempotent(api, {
+        recipientKind: "account",
+        recipientId: "key-device",
+        recipient: fixture.device.publicKey,
+      }).pipe(
+        Effect.provide(Layer.mergeAll(NodeServices.layer, layers(fixture.caller.privateKey))),
+      );
+
+      expect(outcome).toBe("granted");
+      expect(attempts).toBe(2);
     }),
   );
 
@@ -260,7 +292,7 @@ describe("granting an env recipient idempotently", () => {
         },
       });
 
-      const outcome = yield* grantEnvRecipientIdempotent(api, fixture.target).pipe(
+      const outcome = yield* grantEnvRecipientIdempotent(api, toEnvRecipient(fixture.target)).pipe(
         Effect.provide(Layer.mergeAll(NodeServices.layer, layers(fixture.caller.privateKey))),
       );
 

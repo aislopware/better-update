@@ -7,11 +7,12 @@ import {
   pushKeyChoice,
 } from "../lib/credential-choices";
 import { revokeLocalApnsKey } from "../lib/credentials-generator-apns";
-import { revokeLocalDistributionCertificate } from "../lib/credentials-generator-apple";
+import { revokeLocalDistributionCertificate } from "../lib/credentials-generator-apple-revoke";
 import { MissingCredentialsError } from "../lib/exit-codes";
 import { printKeyValue } from "../lib/output";
 import { promptConfirm, promptSelect } from "../lib/prompts";
 import { AppleAuth } from "../services/apple-auth";
+import { pickRevocationAscKey } from "./revocation-asc-key";
 
 import type { WizardContext } from "./credentials-manager-shared";
 
@@ -27,27 +28,19 @@ export const revokeIosDistributionCert = (ctx: WizardContext) =>
         hint: "Run 'Add a new distribution certificate' to create one first.",
       });
     }
-    const ascKeys = yield* ctx.api.ascApiKeys.list();
-    const teamKeys = ascKeys.items.filter((entry) => entry.appleTeamId !== null);
-    if (teamKeys.length === 0) {
-      return yield* new MissingCredentialsError({
-        message: "No ASC API key linked to an Apple team.",
-        hint: "Upload an ASC API key first so the CLI can call Apple to revoke.",
-      });
-    }
     const teamLabel = makeAppleTeamLabeler((yield* ctx.api.appleTeams.list()).items);
     const localId = yield* promptSelect<string>(
       "Select a distribution certificate to revoke",
       certs.items.map((cert) => distributionCertChoice(cert, teamLabel(cert.appleTeamId))),
     );
     const target = certs.items.find((entry) => entry.id === localId);
-    const matchingAscKey = teamKeys.find((key) => key.appleTeamId === target?.appleTeamId);
-    const ascApiKeyId =
-      matchingAscKey?.id ??
-      (yield* promptSelect<string>(
-        "Select an ASC API key to call Apple with",
-        teamKeys.map((key) => ({ value: key.id, label: `${key.name} (${key.keyId})` })),
-      ));
+    if (target === undefined) {
+      return yield* new MissingCredentialsError({
+        message: `Selected certificate ${localId} not found.`,
+        hint: "Re-run and pick again.",
+      });
+    }
+    const ascApiKeyId = yield* pickRevocationAscKey(ctx.api, target.appleTeamId);
     const keepLocal = yield* promptConfirm("Keep the certificate in this account after revoking?", {
       initialValue: false,
     });

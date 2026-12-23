@@ -5,8 +5,10 @@ import { ChildProcess } from "effect/process";
 
 import type { ChildProcessSpawner } from "effect/process";
 
-import { runExitCode, runText } from "./child-process";
+import { runStreaming, runText } from "./child-process";
 import { BuildFailedError } from "./exit-codes";
+
+import type { OutputMode } from "./output-mode";
 
 const DEFAULT_KEYSTORE_VALIDITY_DAYS = 10_000;
 
@@ -20,10 +22,19 @@ export interface GenerateAndroidKeystoreInput {
   readonly validityDays?: number;
 }
 
+/** Escape an attribute value per RFC 2253, so `Example, Inc.` stays one attribute. */
+const escapeDnValue = (value: string): string =>
+  value.replaceAll(/[\\,+"<>;=]|^[ #]| $/gu, (character) => `\\${character}`);
+
 export const renderDistinguishedName = (params: {
   readonly commonName: string;
   readonly organization: string;
-}): string => `CN=${params.commonName}, O=${params.organization}`;
+}): string => `CN=${escapeDnValue(params.commonName)}, O=${escapeDnValue(params.organization)}`;
+
+// Passwords reach keytool through its `:env` modifier: argv is readable by every
+// process on the machine through ps.
+const STORE_PASSWORD_ENV = "BU_KEYSTORE_PASSWORD";
+const KEY_PASSWORD_ENV = "BU_KEY_PASSWORD";
 
 export interface KeystoreCertificate {
   readonly md5: string;
@@ -88,13 +99,13 @@ export const extractKeystoreCertificate = (params: {
         params.keystorePath,
         "-alias",
         params.keyAlias,
-        "-storepass",
-        params.storePassword,
+        "-storepass:env",
+        STORE_PASSWORD_ENV,
       ],
       // `extendEnv` is required: without it v4 hands the child ONLY this record,
       // so keytool would run without a PATH. The pin itself is what keeps
       // keytool's prose in English for the parser below.
-      { env: { LC_ALL: "C" }, extendEnv: true },
+      { env: { LC_ALL: "C", [STORE_PASSWORD_ENV]: params.storePassword }, extendEnv: true },
     ),
   ).pipe(
     Effect.mapError(
@@ -135,38 +146,39 @@ export const extractKeystoreCertificate = (params: {
 
 export const generateAndroidKeystore = (
   input: GenerateAndroidKeystoreInput,
-): Effect.Effect<void, BuildFailedError, ChildProcessSpawner.ChildProcessSpawner> =>
-  runExitCode(
-    ChildProcess.make(
-      "keytool",
-      [
-        "-genkeypair",
-        "-v",
-        "-storetype",
-        "JKS",
-        "-keystore",
-        input.outputPath,
-        "-alias",
-        input.keyAlias,
-        "-keyalg",
-        "RSA",
-        "-keysize",
-        "2048",
-        "-validity",
-        String(input.validityDays ?? DEFAULT_KEYSTORE_VALIDITY_DAYS),
-        "-storepass",
-        input.storePassword,
-        "-keypass",
-        input.keyPassword,
-        "-dname",
-        renderDistinguishedName({
-          commonName: input.commonName,
-          organization: input.organization,
-        }),
-        "-noprompt",
-      ],
-      { stdout: "inherit", stderr: "inherit" },
-    ),
+): Effect.Effect<void, BuildFailedError, ChildProcessSpawner.ChildProcessSpawner | OutputMode> =>
+  runStreaming(
+    "keytool",
+    [
+      "-genkeypair",
+      "-v",
+      "-storetype",
+      "JKS",
+      "-keystore",
+      input.outputPath,
+      "-alias",
+      input.keyAlias,
+      "-keyalg",
+      "RSA",
+      "-keysize",
+      "2048",
+      "-validity",
+      String(input.validityDays ?? DEFAULT_KEYSTORE_VALIDITY_DAYS),
+      "-storepass:env",
+      STORE_PASSWORD_ENV,
+      "-keypass:env",
+      KEY_PASSWORD_ENV,
+      "-dname",
+      renderDistinguishedName({
+        commonName: input.commonName,
+        organization: input.organization,
+      }),
+      "-noprompt",
+    ],
+    {
+      env: { [STORE_PASSWORD_ENV]: input.storePassword, [KEY_PASSWORD_ENV]: input.keyPassword },
+      extendEnv: true,
+    },
   ).pipe(
     Effect.mapError(
       (cause) =>

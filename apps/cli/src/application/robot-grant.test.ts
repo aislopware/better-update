@@ -82,6 +82,7 @@ const setup = Effect.gen(function* () {
         getWrap: () => Effect.succeed({ vaultVersion: 3, wrappedKey: toBase64(vaultWrap) }),
         addWrap: ({ payload }: { readonly payload: AddWrapPayload }) =>
           stub.addWrap?.(payload) ?? Effect.succeed({}),
+        listWraps: () => Effect.succeed({ recipients: [{ userEncryptionKeyId: "key-device" }] }),
       },
       envVault: {
         getWrap: () =>

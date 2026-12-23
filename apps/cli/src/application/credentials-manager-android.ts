@@ -1,7 +1,7 @@
 import path from "node:path";
 
 import { fromBase64 } from "@better-update/encoding";
-import { FileSystem, Console, Effect } from "effect";
+import { Console, Effect } from "effect";
 
 import { keystoreChoice } from "../lib/credential-choices";
 import { requireSecretString } from "../lib/credential-secret";
@@ -9,6 +9,7 @@ import { generateAndUploadKeystore } from "../lib/credentials-generator";
 import { uploadCredential } from "../lib/credentials-manager";
 import { IdentityError, MissingCredentialsError } from "../lib/exit-codes";
 import { printHuman, printKeyValue } from "../lib/output";
+import { writePrivateFile } from "../lib/private-file";
 import { readAppMetaOptional, readProjectId } from "../lib/project-link";
 import { promptPassword, promptSelect, promptText } from "../lib/prompts";
 import { CliRuntime } from "../services/cli-runtime";
@@ -125,8 +126,7 @@ const downloadAndroidKeystoreInteractive = (ctx: WizardContext) =>
     const defaultPath = path.join(cwd, `${data.id}.keystore`);
     const rawTarget = yield* promptText("Output path", { defaultValue: defaultPath });
     const target = rawTarget.trim().length === 0 ? defaultPath : rawTarget;
-    const fs = yield* FileSystem.FileSystem;
-    yield* fs.writeFile(target, fromBase64(keystoreBase64));
+    yield* writePrivateFile(target, fromBase64(keystoreBase64));
     yield* Console.log("Keystore downloaded.");
     yield* printKeyValue([
       ["Path", target],

@@ -13,15 +13,13 @@ import {
   APPLE_CERTIFICATE_TYPE_LABELS,
   isMacosCertificateType,
 } from "../lib/apple-certificate-type";
-import { isoDate } from "../lib/credential-choices";
-import {
-  ascKeyRequestContext,
-  generateAndUploadDistributionCertificate,
-} from "../lib/credentials-generator-apple";
+import { isoDate, makeAppleTeamLabeler } from "../lib/credential-choices";
+import { ascKeyRequestContext } from "../lib/credentials-generator-apple";
 import { uploadCredential } from "../lib/credentials-manager";
 import { MissingCredentialsError } from "../lib/exit-codes";
 import { printHumanTable, printKeyValue } from "../lib/output";
 import { promptPassword, promptSelect, promptText } from "../lib/prompts";
+import { issueCertificate } from "./certificate-issue";
 import { announce, BACK, pickAndDelete, safely, safePrompt } from "./credentials-manager-shared";
 
 import type { AppleCertificateType } from "../lib/apple-certificate-type";
@@ -43,13 +41,14 @@ const listMacosCertificates = (ctx: WizardContext) =>
     if (macos.length === 0) {
       return yield* Console.log("No macOS certificates stored yet.");
     }
+    const teamLabel = makeAppleTeamLabeler((yield* ctx.api.appleTeams.list()).items);
     return yield* printHumanTable(
       ["ID", "Kind", "Serial", "Apple team", "Expires"],
       macos.map((cert) => [
         cert.id,
         APPLE_CERTIFICATE_TYPE_LABELS[cert.certificateType],
         cert.serialNumber,
-        cert.appleTeamId,
+        teamLabel(cert.appleTeamId),
         isoDate(cert.validUntil),
       ]),
     );
@@ -83,7 +82,7 @@ const generateMacosCertificate = (ctx: WizardContext) =>
     if (teamKeys.length === 0) {
       return yield* new MissingCredentialsError({
         message: "No ASC API key linked to an Apple team.",
-        hint: "Upload an ASC API key first (iOS > App Store Connect API Key > Upload).",
+        hint: "Add one under iOS > App Store Connect API Key first. An uploaded key must be given its Apple Team ID.",
       });
     }
     const certificateType = yield* promptSelect<(typeof GENERATABLE_MACOS_TYPES)[number]>(
@@ -99,10 +98,7 @@ const generateMacosCertificate = (ctx: WizardContext) =>
     );
     yield* Console.log("Requesting the certificate from Apple...");
     const context = yield* ascKeyRequestContext(ctx.api, ascKeyId);
-    const created = yield* generateAndUploadDistributionCertificate(ctx.api, {
-      context,
-      certificateType,
-    });
+    const created = yield* issueCertificate(ctx.api, context, certificateType);
     yield* Console.log("macOS certificate generated.");
     return yield* printKeyValue([
       ["ID", created.id],

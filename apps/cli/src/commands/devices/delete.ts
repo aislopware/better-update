@@ -13,18 +13,22 @@ export const deleteDeviceCommand = Command.make(
     id: Argument.String("id").pipe(Argument.withDescription("Device ID")),
     yes: yesFlag(),
   },
-  Effect.fn(function* (args) {
-    if (!args.yes) {
-      const confirmed = yield* promptConfirm(`Delete device ${args.id}?`, {
-        initialValue: false,
-      });
-      if (!confirmed) {
-        yield* printHuman("Cancelled.");
-        return;
+  Effect.fn(
+    function* (args) {
+      if (!args.yes) {
+        const confirmed = yield* promptConfirm(`Delete device ${args.id}?`, {
+          initialValue: false,
+        });
+        if (!confirmed) {
+          yield* printHuman("Cancelled.");
+          return { id: args.id, deleted: false };
+        }
       }
-    }
-    const api = yield* apiClient;
-    yield* api.devices.delete({ params: { id: args.id } });
-    yield* printHuman(`Deleted device ${args.id}.`);
-  }, runCommand()),
+      const api = yield* apiClient;
+      yield* api.devices.delete({ params: { id: args.id } });
+      yield* printHuman(`Deleted device ${args.id}.`);
+      return { id: args.id, deleted: true };
+    },
+    runCommand({ json: "value" }),
+  ),
 ).pipe(Command.withDescription("Delete a device permanently"));
