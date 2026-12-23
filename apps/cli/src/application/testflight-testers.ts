@@ -2,9 +2,9 @@
  * TestFlight beta-tester operations on the headless ASC (`@expo/apple-utils`)
  * entity layer. Backs the `testflight tester` command group. In v2.1.21 a
  * `BetaGroup` has no tester getters/removers — testers are listed via
- * `BetaTester.getAsync` with a group/app filter, single-added via
- * `BetaTester.createAsync`, bulk-imported through the group entity, and removed
- * via the tester instance. Each function returns plain data for the JSON envelope.
+ * `BetaTester.getAsync` with a group/app filter, added and imported via
+ * `BetaTester.createAsync`, and removed via the tester instance. Each function
+ * returns plain data for the JSON envelope.
  */
 import { compact, toDbNull } from "@better-update/type-guards";
 import AppleUtils from "@expo/apple-utils";
@@ -12,6 +12,8 @@ import { Effect } from "effect";
 
 import { wrapConnect } from "../lib/apple-asc-connect";
 import { AppStoreError } from "../lib/exit-codes";
+
+import type { AppleConnectError } from "../lib/apple-asc-connect";
 
 /** A beta tester projected to the fields the CLI surfaces. */
 export interface BetaTesterView {
@@ -111,30 +113,53 @@ export interface ImportTesterRow {
   readonly lastName: string;
 }
 
-/** One row of {@link importTesters}'s result: Apple's per-tester assignment outcome. */
+/** One row of {@link importTesters}'s result. */
 export interface ImportResultRow {
-  readonly email: string | null;
-  readonly result: string;
+  readonly email: string;
+  readonly result: "ASSIGNED" | "FAILED";
   readonly errors: readonly string[];
 }
 
+/** Apple rate-limits a key per hour, so a large file goes out a few rows at a time. */
+const IMPORT_CONCURRENCY = 4;
+
 /**
- * Bulk-import testers into a beta group. Apple returns a per-tester
- * `assignmentResult` (ASSIGNED / FAILED / NOT_QUALIFIED_FOR_INTERNAL_GROUP), so a
- * partial success is surfaced row-by-row rather than failing the whole batch.
+ * Add each tester to a beta group. One request per tester, because the bulk
+ * endpoint (`bulkBetaTesterAssignments`) takes an Apple ID session only: it is
+ * not in the public API, which is all an API key reaches. A refused tester is a
+ * row of the result; when Apple refuses every one of them, the import fails.
  */
-export const importTesters = (group: AppleUtils.BetaGroup, rows: readonly ImportTesterRow[]) =>
-  wrapConnect("apple-bulk-beta-testers", async () =>
-    group.createBulkBetaTesterAssignmentsAsync([...rows]),
-  ).pipe(
-    Effect.map((assignment) =>
-      assignment.attributes.betaTesters.map((tester): ImportResultRow => ({
-        email: tester.email,
-        result: tester.assignmentResult,
-        errors: (tester.errors ?? []).map((error) => error.key),
-      })),
-    ),
-  );
+export const importTesters = (
+  ctx: AppleUtils.RequestContext,
+  betaGroupId: string,
+  rows: readonly ImportTesterRow[],
+) =>
+  Effect.gen(function* () {
+    const failures: AppleConnectError[] = [];
+    const results = yield* Effect.forEach(
+      rows,
+      (row) =>
+        wrapConnect("apple-create-beta-tester", async () =>
+          AppleUtils.BetaTester.createAsync(ctx, { betaGroupId, ...row }),
+        ).pipe(
+          Effect.as<ImportResultRow>({ email: row.email, result: "ASSIGNED", errors: [] }),
+          Effect.catchTag("AppleConnectError", (error) => {
+            failures.push(error);
+            return Effect.succeed<ImportResultRow>({
+              email: row.email,
+              result: "FAILED",
+              errors: [error.message],
+            });
+          }),
+        ),
+      { concurrency: IMPORT_CONCURRENCY },
+    );
+    const [firstFailure] = failures;
+    if (firstFailure !== undefined && failures.length === rows.length) {
+      return yield* firstFailure;
+    }
+    return results;
+  });
 
 export interface RemoveTesterInput {
   readonly email: string;

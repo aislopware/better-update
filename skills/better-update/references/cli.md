@@ -1007,9 +1007,11 @@ better-update testflight feedback list [--type screenshot|crash|all] \        # 
 when the submit profile names a group that does not exist yet. Internal groups (`--internal`, the default)
 admit only App Store Connect users; `--no-internal` makes an external group (public testers, needs beta review).
 
-- **`tester import`** is partial-success aware: Apple returns a per-tester result (`ASSIGNED` / `FAILED` /
-  `NOT_QUALIFIED_FOR_INTERNAL_GROUP`), surfaced row-by-row instead of failing the whole batch. `firstName` and
-  `lastName` are required for every row (Apple's bulk endpoint requires them).
+- **`tester import`** adds the testers one by one and reports each (`ASSIGNED` / `FAILED` with Apple's reason), so
+  one refused tester does not stop the rest. It fails only when Apple refuses all of them. `firstName` and
+  `lastName` are required for every row.
+- **`review withdraw`** may be refused: Apple documents no way to withdraw a beta review with an API key. When it
+  is, withdraw the build in App Store Connect.
 - **`tester remove`** removes a tester from a single group by default; `--delete` removes the tester account
   entirely (from every group + the app).
 - **`review set-detail`** demo password: pass `--demo-account-password`, or set `BETTER_UPDATE_DEMO_ACCOUNT_PASSWORD`

@@ -66,18 +66,14 @@ export const testerImportCommand = Command.make(
         id: args["group-id"],
         name: args.group,
       });
-      const results = yield* importTesters(group, rows);
+      const results = yield* importTesters(session.ctx, group.id, rows);
       const failed = results.filter((result) => result.result !== "ASSIGNED");
       yield* printHuman(
         `Imported ${String(results.length - failed.length)}/${String(results.length)} testers into "${group.attributes.name}".`,
       );
       yield* printHumanList(
         ["Email", "Result", "Errors"],
-        results.map((result) => [
-          result.email ?? "—",
-          result.result,
-          result.errors.join("; ") || "—",
-        ]),
+        results.map((result) => [result.email, result.result, result.errors.join("; ") || "—"]),
         "No testers imported.",
       );
       return { items: results };

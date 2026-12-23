@@ -59,7 +59,11 @@ export const betaReviewStatus = (build: AppleUtils.Build) =>
     ),
   );
 
-/** Withdraw a build's in-flight beta review submission. Fails clearly when none exists. */
+/**
+ * Withdraw a build's in-flight beta review submission. Fails clearly when none
+ * exists, and when Apple refuses: the public API documents no such request, so an
+ * API key may not be allowed to make it.
+ */
 export const withdrawBetaReview = (build: AppleUtils.Build) =>
   Effect.gen(function* () {
     const submission = yield* wrapConnect("apple-get-beta-review-submission", async () =>
@@ -72,6 +76,13 @@ export const withdrawBetaReview = (build: AppleUtils.Build) =>
     }
     yield* wrapConnect("apple-withdraw-beta-review-submission", async () =>
       submission.deleteAsync(),
+    ).pipe(
+      Effect.mapError(
+        ({ message }) =>
+          new AppStoreError({
+            message: `Apple did not withdraw the submission: ${message}. App Store Connect API keys have no documented way to do it. Open the build under TestFlight in App Store Connect and withdraw it there.`,
+          }),
+      ),
     );
     return { buildId: build.id, withdrawn: true };
   });
