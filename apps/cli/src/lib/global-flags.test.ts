@@ -1,3 +1,8 @@
+import { NodeServices } from "@effect/platform-node";
+import { it } from "@effect/vitest";
+import { Effect, Option } from "effect";
+import { Primitive } from "effect/cli";
+
 import { detectJsonMode, globalFlagAt, resolveGlobalFlags } from "./global-flags";
 
 // These flags are GLOBAL and load-bearing: the root command derives the
@@ -128,6 +133,40 @@ describe("globalFlagAt (argv scanner shared with the command-name walk)", () => 
       span: 1,
     });
   });
+
+  it.effect.each([
+    "true",
+    "yes",
+    "on",
+    "1",
+    "y",
+    "false",
+    "no",
+    "off",
+    "0",
+    "n",
+    "YES",
+    "t",
+    "2",
+    "constructor",
+  ])("reads the value %s as the parser does", (token) =>
+    Effect.gen(function* () {
+      const parsed = Option.getOrUndefined(
+        yield* Primitive.Boolean.parse(token).pipe(Effect.option),
+      );
+      // A token that is no boolean is the next command or argument.
+      expect(globalFlagAt(["--json", token], 0)).toStrictEqual(
+        parsed === undefined
+          ? { name: "json", value: true, span: 1 }
+          : { name: "json", value: parsed, span: 2 },
+      );
+      expect(globalFlagAt([`--json=${token}`], 0)).toStrictEqual({
+        name: "json",
+        value: parsed ?? true,
+        span: 1,
+      });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
 
   it("spans the value of --log-level", () => {
     expect(globalFlagAt(["--log-level", "debug"], 0)).toStrictEqual({

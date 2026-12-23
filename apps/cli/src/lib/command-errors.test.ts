@@ -1,6 +1,6 @@
 import { NodeServices } from "@effect/platform-node";
 import { it } from "@effect/vitest";
-import { Data, Effect, FileSystem, Layer } from "effect";
+import { Cause, Data, Effect, Exit, FileSystem, Layer } from "effect";
 import { TestConsole } from "effect/testing";
 
 import { CliRuntime } from "../services/cli-runtime";
@@ -19,7 +19,7 @@ const runtimeStub = () => {
       argv: [],
       platform: "linux",
       cwd: Effect.succeed("/"),
-      // @effect-diagnostics-next-line effect/effectSucceedWithVoid:off -- undefined is the success value of getEnv
+      // undefined is the success value of getEnv
       getEnv: () => Effect.succeed(undefined),
       homeDirectory: Effect.succeed("/"),
       userName: Effect.succeed("test"),
@@ -101,6 +101,39 @@ describe("handleCommandErrors (exit-code policy boundary)", () => {
       yield* handleCommandErrors(Effect.fail(new UnmappedError({ message: "boom" })));
       expect(runtime.codes).toStrictEqual([1]);
       expect((yield* lastEnvelope).error.tag).toBe("Unknown");
+    }).pipe(Effect.provide(Layer.mergeAll(makeOutputModeLayer(true), runtime.layer)));
+  });
+
+  it.effect("a crash prints the error envelope like any other failure", () => {
+    const runtime = runtimeStub();
+    return Effect.gen(function* () {
+      yield* handleCommandErrors(Effect.die(new Error("ENOENT: missing.cer")));
+      expect(runtime.codes).toStrictEqual([1]);
+      expect((yield* lastEnvelope).error).toStrictEqual({
+        code: 1,
+        tag: "Unknown",
+        message: "ENOENT: missing.cer",
+      });
+    }).pipe(Effect.provide(Layer.mergeAll(makeOutputModeLayer(true), runtime.layer)));
+  });
+
+  it.effect("a crash prints its stack on stderr in human mode", () => {
+    const runtime = runtimeStub();
+    return Effect.gen(function* () {
+      yield* handleCommandErrors(Effect.die(new Error("boom")));
+      const stderr = (yield* TestConsole.errorLines).map(String).join("\n");
+      expect(stderr).toMatch(/^boom\n/u);
+      expect(stderr).toContain("command-errors.test.ts");
+      expect(yield* TestConsole.logLines).toStrictEqual([]);
+    }).pipe(Effect.provide(Layer.mergeAll(makeOutputModeLayer(false), runtime.layer)));
+  });
+
+  it.effect("an interruption is not reported as a failure", () => {
+    const runtime = runtimeStub();
+    return Effect.gen(function* () {
+      const exit = yield* Effect.exit(handleCommandErrors(Effect.interrupt));
+      expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+      expect(runtime.codes).toStrictEqual([]);
     }).pipe(Effect.provide(Layer.mergeAll(makeOutputModeLayer(true), runtime.layer)));
   });
 

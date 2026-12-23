@@ -8,11 +8,12 @@ import nodeModule from "node:module";
  * `node_modules` (the build keeps it external), and otherwise falls back to
  * Node's `module.stripTypeScriptTypes`. A project with TypeScript ≤ 6 takes
  * the first path, as under Expo CLI. One without TypeScript, or on TypeScript
- * 7.0 (a native compiler whose npm package has no `transpileModule`), takes
- * the fallback, which Bun does not implement — so the raw source would reach
+ * 7 (a native compiler whose npm package has no `transpileModule`), takes the
+ * fallback, which Bun does not implement — so the raw source would reach
  * `Module._compile` and die on the first type annotation. Bun ships a
  * TypeScript transpiler of its own; expose it under the Node API name so the
- * fallback lands.
+ * fallback lands. For TypeScript 7.1+ this relies on the root override that
+ * pins `require-utils` to 58.0.5 (see `external` in `scripts/build.ts`).
  *
  * `require-utils` reads `typeof stripTypeScriptTypes` ONCE at module init, and
  * `@expo/config-plugins` (imported statically elsewhere) pulls it in during

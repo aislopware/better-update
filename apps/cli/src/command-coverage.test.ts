@@ -116,18 +116,12 @@ describe("command coverage (by-construction --json / --non-interactive)", () => 
     // - application/command-exit.ts: the SINGLE error-emission boundary —
     //   Console.log writes the JSON error envelope, Console.error the human
     //   stderr line. This IS the contract, not a violation.
-    // - the inherently-interactive wizard/login flows: every prompt is gated by
-    //   ensureInteractive (lib/prompts.ts) which fails with
-    //   InteractiveProhibitedError before any wizard line is reached in
-    //   --json/CI mode, so their Console.log can never pollute a machine stream.
+    // - the inherently-interactive wizard/login flows. A file belongs here only
+    //   when EVERY line it prints runs behind an interactive gate; one that also
+    //   prints on a headless path must use printHuman.
     const consoleAllowList = new Set([
       "src/application/command-exit.ts",
       "src/application/login.ts",
-      "src/application/update-publish-helpers.ts",
-      "src/application/credentials-interactive.ts",
-      "src/application/credentials-interactive-apple-id.ts",
-      "src/application/credentials-interactive-ios-asc.ts",
-      "src/application/credentials-rebind.ts",
       "src/application/credentials-manager.ts",
       "src/application/credentials-manager-shared.ts",
       "src/application/credentials-manager-android.ts",
@@ -139,6 +133,32 @@ describe("command coverage (by-construction --json / --non-interactive)", () => 
     const offenders = grepFiles(String.raw`-E 'Console\.(log|error)'`)
       .filter(onDelegationPath)
       .filter((file) => !consoleAllowList.has(file));
+    expect(offenders).toStrictEqual([]);
+  });
+
+  it("no lib file writes output via raw Console.log (would pollute --json stdout)", () => {
+    // Lib code runs inside every command, headless ones included. Its Console.error
+    // lines are fine: only stdout carries the envelope.
+    //
+    // Allow-list:
+    // - lib/output.ts: the OutputMode-aware printers themselves.
+    // - lib/run-command.ts: the success envelope, plus the login retry, which runs
+    //   only when prompts are allowed.
+    const stdoutAllowList = new Set(["src/lib/output.ts", "src/lib/run-command.ts"]);
+    const offenders = grepFiles(String.raw`-E '\bConsole\.log\b'`)
+      .filter((file) => file.startsWith("src/lib/") && !file.endsWith(".test.ts"))
+      .filter((file) => !stdoutAllowList.has(file));
+    expect(offenders).toStrictEqual([]);
+  });
+
+  it("only env exec lets a child process inherit stdout", () => {
+    // An inherited stdout ignores OutputMode: the child's lines land before the
+    // envelope. runStreaming (lib/child-process.ts) redirects them in --json mode;
+    // `env exec` is the exception, because the child's stdout is its product.
+    const allowList = new Set(["src/lib/child-process.ts", "src/commands/env/exec.ts"]);
+    const offenders = grepFiles(String.raw`-E '(stdout|stdio): .*"inherit"'`)
+      .filter((file) => !file.endsWith(".test.ts"))
+      .filter((file) => !allowList.has(file));
     expect(offenders).toStrictEqual([]);
   });
 

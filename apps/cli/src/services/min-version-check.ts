@@ -16,6 +16,8 @@ const CACHE_TTL_MS = 15 * 60 * 1000;
 const FOREGROUND_TIMEOUT_MS = 1500;
 
 interface VersionThresholdCacheEntry {
+  /** The server that published it: the next command may talk to another one. */
+  readonly baseUrl: string;
   readonly requireAbove: string;
   readonly checkedAt: number;
 }
@@ -47,8 +49,8 @@ export const MinVersionCheckLive = Layer.effect(
     const cacheDir = path.join(homeDirectory, ".better-update");
     const cacheFile = path.join(cacheDir, "min-cli-version.json");
 
-    const readCache: Effect.Effect<VersionThresholdCacheEntry | undefined> = Effect.gen(
-      function* () {
+    const readCache = (baseUrl: string): Effect.Effect<VersionThresholdCacheEntry | undefined> =>
+      Effect.gen(function* () {
         const content = yield* fs.readFileString(cacheFile).pipe(Effect.orElseSucceed(() => ""));
         if (content.length === 0) {
           return undefined;
@@ -59,54 +61,66 @@ export const MinVersionCheckLive = Layer.effect(
         }).pipe(Effect.orElseSucceed(() => undefined));
         if (
           isRecord(parsed) &&
+          parsed["baseUrl"] === baseUrl &&
           typeof parsed["requireAbove"] === "string" &&
           typeof parsed["checkedAt"] === "number"
         ) {
           return {
+            baseUrl,
             requireAbove: parsed["requireAbove"],
             checkedAt: parsed["checkedAt"],
           } satisfies VersionThresholdCacheEntry;
         }
         return undefined;
-      },
-    );
+      });
 
-    const fetchThreshold: Effect.Effect<string | undefined> = Effect.gen(function* () {
-      const baseUrl = yield* configStore.getBaseUrl;
-      const request = HttpClientRequest.get(`${baseUrl}/api/config`).pipe(
-        HttpClientRequest.setHeader("accept", "application/json"),
+    /** Best effort: a home that cannot be written must not drop the server's answer. */
+    const writeCache = (entry: VersionThresholdCacheEntry): Effect.Effect<void> =>
+      fs
+        .makeDirectory(cacheDir, { recursive: true })
+        .pipe(
+          Effect.andThen(fs.writeFileString(cacheFile, `${JSON.stringify(entry, null, 2)}\n`)),
+          Effect.ignore,
+        );
+
+    const fetchThreshold = (baseUrl: string): Effect.Effect<string | undefined> =>
+      Effect.gen(function* () {
+        const request = HttpClientRequest.get(`${baseUrl}/api/config`).pipe(
+          HttpClientRequest.setHeader("accept", "application/json"),
+        );
+        const response = yield* httpClient.execute(request);
+        if (response.status < 200 || response.status >= 300) {
+          return undefined;
+        }
+        const body = yield* response.json;
+        if (!isRecord(body) || typeof body["requireCliVersionAbove"] !== "string") {
+          return undefined;
+        }
+        return body["requireCliVersionAbove"];
+      }).pipe(
+        Effect.timeout(FOREGROUND_TIMEOUT_MS),
+        Effect.catch(() => Effect.succeed(undefined)),
       );
-      const response = yield* httpClient.execute(request);
-      if (response.status < 200 || response.status >= 300) {
-        return undefined;
-      }
-      const body = yield* response.json;
-      if (!isRecord(body) || typeof body["requireCliVersionAbove"] !== "string") {
-        return undefined;
-      }
-      const requireAbove = body["requireCliVersionAbove"];
-      yield* fs.makeDirectory(cacheDir, { recursive: true });
-      yield* fs.writeFileString(
-        cacheFile,
-        `${JSON.stringify({ requireAbove, checkedAt: Date.now() }, null, 2)}\n`,
-      );
-      return requireAbove;
-    }).pipe(
-      Effect.timeout(FOREGROUND_TIMEOUT_MS),
-      Effect.catch(() => Effect.succeed(undefined)),
-    );
 
     return {
       requireVersionAbove: Effect.gen(function* () {
-        const entry = yield* readCache;
-        const fresh = entry !== undefined && Date.now() - entry.checkedAt <= CACHE_TTL_MS;
-        if (fresh) {
-          return entry.requireAbove;
+        const baseUrl = yield* configStore.getBaseUrl;
+        const entry = yield* readCache(baseUrl);
+        if (entry !== undefined) {
+          // Negative after the clock was set back: such an entry would never expire.
+          const elapsed = Date.now() - entry.checkedAt;
+          if (elapsed >= 0 && elapsed <= CACHE_TTL_MS) {
+            return entry.requireAbove;
+          }
         }
         // Stale or missing: probe the server. On failure fall back to the stale
         // cached value (a prior killswitch still bites offline) or fail open.
-        const fetched = yield* fetchThreshold;
-        return fetched ?? entry?.requireAbove;
+        const fetched = yield* fetchThreshold(baseUrl);
+        if (fetched === undefined) {
+          return entry?.requireAbove;
+        }
+        yield* writeCache({ baseUrl, requireAbove: fetched, checkedAt: Date.now() });
+        return fetched;
       }),
     };
   }),

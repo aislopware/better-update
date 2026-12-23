@@ -1,6 +1,7 @@
 import { Context, Effect, Layer, PlatformError } from "effect";
 
 import { exitWith } from "../application/command-exit";
+import { failureHint } from "./describe-failure";
 import { PartialCompletionError } from "./exit-codes";
 import { formatCause } from "./format-error";
 
@@ -25,6 +26,7 @@ export const BASE_EXIT_CODES: ExitCodeMap = {
   Forbidden: 1,
   NotFound: 1,
   OrgError: 1,
+  ServerError: 1,
   // 2 — validation
   BadRequest: 2,
   BuildProfileError: 2,
@@ -42,6 +44,8 @@ export const BASE_EXIT_CODES: ExitCodeMap = {
   AuthRequiredError: 3,
   DirtyRepoError: 3,
   LoginError: 3,
+  // Safety net: the API client maps a 401 to AuthRequiredError.
+  Unauthorized: 3,
   // 4 — project not linked / Apple auth
   AppleAuthError: 4,
   ProjectNotLinkedError: 4,
@@ -61,6 +65,7 @@ export const BASE_EXIT_CODES: ExitCodeMap = {
   NotarizationError: 6,
   // effect's FileSystem / ChildProcess failure (reason: SystemError | BadArgument)
   PlatformError: 6,
+  PlistError: 6,
   ProvisioningError: 6,
   StagingError: 6,
   // 7 — publish / upload pipeline
@@ -104,7 +109,6 @@ const TAG_MESSAGE: Readonly<Record<string, (error: TaggedFailure) => string>> = 
 interface TaggedFailure {
   readonly _tag: string;
   readonly message: string;
-  readonly hint?: unknown;
 }
 
 const isTaggedFailure = (error: unknown): error is TaggedFailure =>
@@ -124,8 +128,9 @@ interface CompletedWork {
 /**
  * Map every failure to its exit code + error envelope so the resulting
  * effect's failure channel is `never`. Tags outside the policy exit 1 with the
- * squashed cause; interruption (Ctrl-C at a prompt) is not a failure and passes
- * through to the runtime, which exits 130. A {@link PartialCompletionError} is
+ * squashed cause, and so does a defect (a crash), with its stack in human mode;
+ * interruption (Ctrl-C at a prompt) is not a failure and passes through to the
+ * runtime, which exits 130. A {@link PartialCompletionError} is
  * reported as the failure it wraps (same tag and exit code), plus its `data`
  * (envelope) and `detail` (human message).
  */
@@ -153,9 +158,16 @@ export const handleCommandErrors = <Requirements>(
         return exitWith(code, {
           tag: error._tag,
           message: format ? format(error) : error.message,
-          hint: typeof error.hint === "string" ? error.hint : undefined,
+          hint: failureHint(error),
           ...completed,
         });
       }),
+      Effect.catchDefect((defect) =>
+        exitWith(1, {
+          tag: "Unknown",
+          message: formatCause(defect),
+          detail: defect instanceof Error ? defect.stack : undefined,
+        }),
+      ),
     );
   });

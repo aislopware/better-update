@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
@@ -47,7 +48,7 @@ export const CALLBACK_PAGE = `<!doctype html>
       if (!token) {
         render("Missing token. Return to the CLI and run login again.");
       } else {
-        fetch("/callback/token", {
+        fetch(window.location.pathname + "/token", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ token }),
@@ -75,6 +76,7 @@ export interface BrowserLoginServer {
 }
 
 export interface BrowserLoginSession {
+  /** Unguessable and new for each login: knowing it is what lets a caller submit a token. */
   readonly callbackPath: string;
   readonly waitForToken: Effect.Effect<string, BrowserLoginError>;
   readonly handleRequest: (request: Request) => Promise<Response>;
@@ -88,6 +90,10 @@ export interface CreateBrowserLoginServerOptions {
 export const createBrowserLoginSession = (
   options: CreateBrowserLoginServerOptions = {},
 ): BrowserLoginSession => {
+  // Any page open in the browser can post to a loopback port or navigate to it,
+  // and would log the CLI in to another account; it cannot guess this path. It is
+  // a path and not a query so that the web console returns it untouched.
+  const callbackPath = `/callback/${randomBytes(32).toString("base64url")}`;
   const tokenDeferred = Effect.runSync(Deferred.make<string, BrowserLoginSessionClosedError>());
   const waitForToken = Deferred.await(tokenDeferred).pipe(
     Effect.timeoutOrElse({
@@ -116,18 +122,22 @@ export const createBrowserLoginSession = (
   };
 
   return {
-    callbackPath: "/callback",
+    callbackPath,
     waitForToken,
     handleRequest: async (request) => {
       const url = new URL(request.url);
 
-      if (request.method === "GET" && url.pathname === "/callback") {
+      if (request.method === "GET" && url.pathname === callbackPath) {
         return new Response(CALLBACK_PAGE, {
-          headers: { "content-type": "text/html; charset=utf-8" },
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "cache-control": "no-store",
+            "referrer-policy": "no-referrer",
+          },
         });
       }
 
-      if (request.method === "POST" && url.pathname === "/callback/token") {
+      if (request.method === "POST" && url.pathname === `${callbackPath}/token`) {
         try {
           const body: unknown = await request.json();
           if (!isRecord(body)) {

@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
 
-import { FileSystem, Context, Effect, Layer } from "effect";
-import { HttpClient, HttpClientRequest } from "effect/http";
+import { Cause, FileSystem, Context, Effect, Layer, Schedule, Stream } from "effect";
+import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
 
 import { BaseDownloadError } from "../lib/exit-codes";
+import { formatCause } from "../lib/format-error";
 import { sha256Namespaced } from "../lib/sha256";
+import { failWhenStalled, REQUEST_TIMEOUT } from "../lib/transport-failure";
 
 export interface DownloadToFileInput {
   /** Fully-qualified URL to GET the exact base bundle bytes. */
@@ -24,7 +26,34 @@ export interface DownloadToFileInput {
 }
 
 /** Launch bundles are always served as application/javascript (see expo-export). */
-const LAUNCH_CONTENT_TYPE = "application/javascript";
+export const LAUNCH_CONTENT_TYPE = "application/javascript";
+
+const isStalled = ({ reason }: HttpClientError.HttpClientError): boolean =>
+  "cause" in reason && Cause.isTimeoutError(reason.cause);
+
+/**
+ * `isTransientError`, plus a body that broke off after its headers arrived. Not a stall:
+ * the update is live by now, and trying again would keep the publish waiting for minutes.
+ */
+const isInterruptedDownload = (error: HttpClientError.HttpClientError): boolean =>
+  !isStalled(error) && (HttpClient.isTransientError(error) || error.reason._tag === "DecodeError");
+
+/** The whole body, however long it takes, as long as bytes keep coming. */
+const readBody = (response: HttpClientResponse.HttpClientResponse) =>
+  response.stream.pipe(
+    failWhenStalled(
+      () =>
+        new HttpClientError.HttpClientError({
+          reason: new HttpClientError.TransportError({
+            request: response.request,
+            cause: new Cause.TimeoutError(),
+            description: `no data for ${REQUEST_TIMEOUT}`,
+          }),
+        }),
+    ),
+    Stream.runCollect,
+    Effect.map((chunks) => Buffer.concat(chunks)),
+  );
 
 export interface DownloadResult {
   readonly byteSize: number;
@@ -45,37 +74,34 @@ export class PresignedDownloadClient extends Context.Service<
 export const PresignedDownloadClientLive = Layer.effect(
   PresignedDownloadClient,
   Effect.gen(function* () {
-    const client = yield* HttpClient.HttpClient;
+    const client = HttpClient.timeout(yield* HttpClient.HttpClient, REQUEST_TIMEOUT);
     const fileSystem = yield* FileSystem.FileSystem;
 
     return {
       downloadToFile: ({ url, outPath, expectedLaunchAssetHash, headers }: DownloadToFileInput) =>
         Effect.gen(function* () {
-          const response = yield* client
+          // The retry covers the body read as well: that is where a long download
+          // is most likely to lose its connection.
+          const buffer = yield* client
             .execute(HttpClientRequest.get(url, headers === undefined ? undefined : { headers }))
             .pipe(
+              Effect.flatMap(HttpClientResponse.filterStatusOk),
+              Effect.flatMap(readBody),
+              Effect.retry({
+                while: isInterruptedDownload,
+                times: 4,
+                schedule: Schedule.exponential("500 millis", 2),
+              }),
               Effect.mapError(
                 (cause) =>
-                  new BaseDownloadError({ message: `Base download failed: ${String(cause)}` }),
+                  new BaseDownloadError({
+                    message:
+                      cause.reason._tag === "StatusCodeError"
+                        ? `Base download failed with status ${cause.reason.response.status} for ${url}.`
+                        : `Base download failed: ${formatCause(cause)}`,
+                  }),
               ),
             );
-
-          if (response.status < 200 || response.status >= 300) {
-            return yield* new BaseDownloadError({
-              message: `Base download failed with status ${response.status} for ${url}.`,
-            });
-          }
-
-          const bytes = yield* response.arrayBuffer.pipe(
-            Effect.mapError(
-              (cause) =>
-                new BaseDownloadError({
-                  message: `Failed to read base download body: ${String(cause)}`,
-                }),
-            ),
-          );
-          const buffer = new Uint8Array(bytes);
-
           const contentSha256Hex = createHash("sha256").update(buffer).digest("hex");
           const actualLaunchHash = sha256Namespaced(LAUNCH_CONTENT_TYPE, contentSha256Hex);
           if (actualLaunchHash !== expectedLaunchAssetHash) {

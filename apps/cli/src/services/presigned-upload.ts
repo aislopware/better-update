@@ -1,9 +1,25 @@
-import { FileSystem, Context, Effect, Layer } from "effect";
-import { HttpClient, HttpClientRequest } from "effect/http";
+import { FileSystem, Context, Effect, Layer, Schedule } from "effect";
+import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 
 import { PresignedUrlExpiredError, UploadFailedError } from "../lib/exit-codes";
+import { fetchWithContentLength } from "../lib/fetch-content-length";
+import { formatCause } from "../lib/format-error";
+import { ERROR_BODY_TIMEOUT } from "../lib/transport-failure";
 
 const EXPIRY_SAFETY_MARGIN_MS = 30_000;
+
+/**
+ * The slowest upload that still counts as moving, low because several files share the
+ * link. `fetch` takes a megabyte or two of the body before any of it is sent, so its
+ * progress cannot be told. This is the outer limit: Bun itself gives up on a
+ * connection that has taken no bytes from it for about five minutes.
+ */
+const MIN_BYTES_PER_SECOND = 1024;
+const STALL_GRACE_MS = 60_000;
+
+/** How long one attempt to upload `byteSize` bytes may take. */
+const uploadTimeoutMs = (byteSize: number): number =>
+  STALL_GRACE_MS + Math.ceil((byteSize / MIN_BYTES_PER_SECOND) * 1000);
 
 export interface PutToPresignedUrlInput {
   readonly url: string;
@@ -25,7 +41,18 @@ export class PresignedUploadClient extends Context.Service<
 export const PresignedUploadClientLive = Layer.effect(
   PresignedUploadClient,
   Effect.gen(function* () {
-    const client = yield* HttpClient.HttpClient;
+    // A presigned PUT writes fixed bytes to a fixed key, so unlike the management
+    // API it is safe to repeat after an error response too. An expired URL
+    // answers 403, which is not transient.
+    const httpClient = yield* HttpClient.HttpClient;
+    const clientFor = (byteSize: number) =>
+      HttpClient.retryTransient(HttpClient.timeout(httpClient, uploadTimeoutMs(byteSize)), {
+        retryOn: "errors-and-responses",
+        times: 4,
+        schedule: Schedule.exponential("500 millis", 2).pipe(
+          Schedule.while(HttpClient.retryAfterAtMost("30 seconds")),
+        ),
+      });
     const fileSystem = yield* FileSystem.FileSystem;
 
     return {
@@ -45,13 +72,7 @@ export const PresignedUploadClientLive = Layer.effect(
             });
           }
 
-          // R2 presigned PUTs require Content-Length. `bodyFile` makes the
-          // fetch-based client send a streaming body, so fetch falls back to
-          // chunked transfer-encoding and drops the (forbidden-to-set)
-          // content-length header -> R2 returns 411 MissingContentLength. Read
-          // the artifact into a Uint8Array instead: it has a known size, so
-          // fetch emits Content-Length itself and the explicit header survives.
-          const bytes = yield* fileSystem.readFile(filePath).pipe(
+          const { size } = yield* fileSystem.stat(filePath).pipe(
             Effect.mapError(
               (cause) =>
                 new UploadFailedError({
@@ -59,26 +80,35 @@ export const PresignedUploadClientLive = Layer.effect(
                 }),
             ),
           );
+          if (size !== BigInt(byteSize)) {
+            return yield* new UploadFailedError({
+              message: `${filePath} changed before its upload: expected ${byteSize} bytes, found ${size}.`,
+            });
+          }
 
           const request = HttpClientRequest.put(url).pipe(
-            HttpClientRequest.bodyUint8Array(bytes),
-            HttpClientRequest.setHeaders({
-              "content-length": String(byteSize),
-              ...headers,
-            }),
+            HttpClientRequest.bodyStream(fileSystem.stream(filePath), { contentLength: byteSize }),
+            // After the body, so the signed content-type wins over its default.
+            HttpClientRequest.setHeaders({ ...headers }),
           );
 
-          const response = yield* client.execute(request).pipe(
-            Effect.mapError(
-              (cause) =>
-                new UploadFailedError({
-                  message: `HTTP request to presigned URL failed: ${String(cause)}`,
-                }),
-            ),
-          );
+          const response = yield* clientFor(byteSize)
+            .execute(request)
+            .pipe(
+              Effect.provideService(FetchHttpClient.Fetch, fetchWithContentLength(byteSize)),
+              Effect.mapError(
+                (cause) =>
+                  new UploadFailedError({
+                    message: `HTTP request to presigned URL failed: ${formatCause(cause)}`,
+                  }),
+              ),
+            );
 
           if (response.status < 200 || response.status >= 300) {
-            const body = yield* response.text.pipe(Effect.orElseSucceed(() => ""));
+            const body = yield* response.text.pipe(
+              Effect.timeout(ERROR_BODY_TIMEOUT),
+              Effect.orElseSucceed(() => ""),
+            );
             return yield* new UploadFailedError({
               message: `Presigned URL upload failed with status ${response.status}: ${body}`,
             });

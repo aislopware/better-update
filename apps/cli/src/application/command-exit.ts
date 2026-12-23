@@ -14,14 +14,15 @@ export interface ExitFailure {
   readonly hint?: string | undefined;
   /** Optional machine-readable state left behind; the JSON envelope's `data`. */
   readonly data?: unknown;
-  /** Optional lines printed after the message in human mode only (JSON has `data`). */
+  /** Optional lines printed last, in human mode only (JSON has `data`). */
   readonly detail?: string | undefined;
 }
 
 /**
  * Single error-emission site for every command. OutputMode-aware:
  *
- * - Human mode: print the message on stderr + set the exit code (unchanged).
+ * - Human mode: print the message, then the hint and the detail when present, on
+ *   stderr + set the exit code.
  * - JSON mode: print the schema-versioned ERROR envelope on stdout (so a single
  *   stdout parser reads `ok:false` from the same stream consumers read success
  *   from) + set the exit code. The human stderr line is suppressed so stdout
@@ -47,7 +48,9 @@ export const exitWith = (
       yield* Console.log(serializeEnvelope(envelope));
     } else {
       yield* Console.error(
-        failure.detail === undefined ? failure.message : `${failure.message}\n${failure.detail}`,
+        [failure.message, failure.hint, failure.detail]
+          .filter((line) => line !== undefined)
+          .join("\n"),
       );
     }
     const runtime = yield* CliRuntime;

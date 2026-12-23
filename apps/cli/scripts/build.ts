@@ -95,10 +95,12 @@ const compile = async (target: TargetName, outfile: string): Promise<boolean> =>
     plugins: [unwrapUmd],
     // `@expo/require-utils` (behind `@expo/config`) transpiles `app.config.ts`
     // with the USER's TypeScript, required at run time from their project, so
-    // the workspace's must never be embedded. Its static
-    // `require("typescript/unstable/proto")` (the TS 7.1+ branch) would
-    // otherwise be resolved at build time, and fail once the workspace
-    // TypeScript drops `./unstable/*`.
+    // the workspace's must never be embedded. TypeScript 7.1 replaced
+    // `./unstable/*` with `./sync` and `./proto`. The root `overrides` holds
+    // require-utils at 58.0.5: 58.0.6 starts `typescript/sync`, whose channel
+    // reads `stdout._handle.fd`, which Bun does not provide
+    // (oven-sh/bun#39747), so it would crash on a project with TypeScript 7.1.
+    // Remove the override once that is fixed.
     external: ["typescript"],
     define: { "process.env.NODE_ENV": JSON.stringify("production") },
     compile: {
@@ -117,6 +119,11 @@ const compile = async (target: TargetName, outfile: string): Promise<boolean> =>
       // find module". Config plugins, app.config.* and their imports must
       // resolve exactly as they do under Node.
       autoloadPackageJson: true,
+      // Without `aot`, trim removes only Bun's own command line (package
+      // manager, test runner, bundler, linter), never a runtime API, so config
+      // plugins evaluated from the user's disk still work. It saves ~65 MB.
+      // Windows is left out because no test runs that binary.
+      trim: !target.startsWith("windows-"),
     },
   });
   if (!result.success) {

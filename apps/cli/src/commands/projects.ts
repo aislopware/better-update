@@ -1,6 +1,11 @@
 import { Effect } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 
+import {
+  readProjectVaultAccess,
+  remainingRotations,
+  vaultAccessWarning,
+} from "../application/project-vault-access";
 import { printHuman, printHumanKeyValue, printList } from "../lib/output";
 import { optionalFlag, positiveIntFlag, yesFlag } from "../lib/params";
 import { promptConfirm } from "../lib/prompts";
@@ -48,7 +53,7 @@ const listCommand = Command.make(
   },
   Effect.fn(function* (args) {
     const api = yield* apiClient;
-    const sort = args.sort === "name" ? "name" : "lastActivityAt";
+    const sort = args.sort === "name" ? "name" : "-lastActivityAt";
     const { page } = args;
     const { limit } = args;
     const status = listStatus(args.all, args.archived);
@@ -198,9 +203,12 @@ const deleteCommand = Command.make(
   },
   Effect.fn(
     function* (args) {
+      const api = yield* apiClient;
+      // Read first: the server drops the vault access of the robots with the project.
+      const access = yield* readProjectVaultAccess(api, args.id);
       if (!args.yes) {
         const confirmed = yield* promptConfirm(
-          `Delete project ${args.id}? This permanently removes all its branches, channels, and updates.`,
+          `Delete project ${args.id}? This permanently removes all its branches, channels, and updates.${vaultAccessWarning(access)}`,
           { initialValue: false },
         );
         if (!confirmed) {
@@ -208,10 +216,19 @@ const deleteCommand = Command.make(
           return undefined;
         }
       }
-      const api = yield* apiClient;
       yield* api.projects.delete({ params: { id: args.id } });
       yield* printHuman(`Project ${args.id} deleted.`);
-      return { id: args.id, deleted: true };
+      const commands = yield* remainingRotations(api, access);
+      if (commands.length === 0) {
+        return { id: args.id, deleted: true };
+      }
+      yield* printHuman(
+        [
+          "Its CI robots lost their vault access. Credential downloads stay blocked for the whole organization until an org admin runs, on a device with vault access:",
+          ...commands.map((command) => `  ${command}`),
+        ].join("\n"),
+      );
+      return { id: args.id, deleted: true, rotationPending: true, commands };
     },
     runCommand({ json: "value" }),
   ),

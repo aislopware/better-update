@@ -10,6 +10,7 @@ export interface PtyRunInput {
   readonly command: string;
   readonly args: readonly string[];
   readonly cwd: string;
+  /** The whole environment; nothing is added from this process. */
   readonly env: Readonly<Record<string, string>>;
   /**
    * Terminal name the subprocess sees as `TERM` (the pty overwrites `env.TERM`
@@ -45,26 +46,6 @@ const ptyDimensions = (): { readonly cols: number; readonly rows: number } => {
   };
 };
 
-// Bun.spawn wants `Record<string, string>`, but NodeJS.ProcessEnv values are
-// `string | undefined`. Drop undefined entries so the merge is type-safe. TERM
-// is pinned to the pty name, matching what node-pty used to do.
-const mergeEnv = (
-  overrides: Readonly<Record<string, string>>,
-  terminalName: string,
-): Record<string, string> => {
-  const merged: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (typeof value === "string") {
-      merged[key] = value;
-    }
-  }
-  for (const [key, value] of Object.entries(overrides)) {
-    merged[key] = value;
-  }
-  merged["TERM"] = terminalName;
-  return merged;
-};
-
 interface PtySession {
   readonly terminal: Bun.Terminal;
   readonly proc: Bun.Subprocess;
@@ -76,27 +57,33 @@ const trySpawn = (input: PtyRunInput, onData: (chunk: Uint8Array) => void): PtyS
   const { cols, rows } = ptyDimensions();
   const terminalName = input.terminalName ?? "xterm-256color";
   const { promise: drained, resolve: markDrained } = Promise.withResolvers<undefined>();
-  const terminal = new Bun.Terminal({
-    cols,
-    rows,
-    name: terminalName,
-    data: (_terminal, data) => {
-      onData(data);
-    },
-    exit: () => {
-      markDrained(undefined);
-    },
-  });
   try {
     const proc = Bun.spawn([input.command, ...input.args], {
-      terminal,
+      // Inline options, not a `Bun.Terminal`: Bun keeps an instance open for the
+      // next spawn, so its `exit` never fires and every step waits out the grace.
+      terminal: {
+        cols,
+        rows,
+        name: terminalName,
+        data: (_terminal, data) => {
+          onData(data);
+        },
+        exit: () => {
+          markDrained(undefined);
+        },
+      },
       cwd: input.cwd,
-      env: mergeEnv(input.env, terminalName),
+      // TERM is pinned to the pty's name.
+      env: { ...input.env, TERM: terminalName },
       windowsVerbatimArguments: input.windowsVerbatimArguments ?? false,
     });
+    const { terminal } = proc;
+    if (terminal === undefined) {
+      proc.kill();
+      return new Error("no pseudo-terminal was attached");
+    }
     return { terminal, proc, drained };
   } catch (error) {
-    terminal.close();
     return error instanceof Error ? error : new Error(String(error));
   }
 };
@@ -231,7 +218,13 @@ const runInPtyWithStream = (
 
     proc.exited
       .then(async (exitCode) => {
-        await Promise.race([drained, Bun.sleep(DRAIN_GRACE_MS)]);
+        // Cancelled once the output is in: the CLI cannot exit while a timer is pending.
+        const grace = Promise.withResolvers<undefined>();
+        const timer = setTimeout(() => {
+          grace.resolve(undefined);
+        }, DRAIN_GRACE_MS);
+        await Promise.race([drained, grace.promise]);
+        clearTimeout(timer);
         finish(exitCode);
       })
       .catch((error: unknown) => {

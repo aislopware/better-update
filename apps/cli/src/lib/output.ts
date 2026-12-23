@@ -108,6 +108,31 @@ export const printHuman = (message: string): Effect.Effect<void, never, OutputMo
   });
 
 /**
+ * Run `effect` with what it prints on stdout sent to stderr: status lines that must not
+ * mix with the data on stdout.
+ */
+export const printingToStderr = <Value, Err, Req>(
+  effect: Effect.Effect<Value, Err, Req>,
+): Effect.Effect<Value, Err, Req> =>
+  Effect.updateService(effect, Console.Console, (console) => ({
+    // eslint-disable-next-line typescript/no-misused-spread -- a Node console carries its methods as own properties
+    ...console,
+    log: (...args: readonly unknown[]) => {
+      console.error(...args);
+    },
+  }));
+
+/**
+ * Emit a line that a script must see as well, such as input that was left out. JSON mode
+ * sends it to stderr, so stdout stays the one envelope.
+ */
+export const printNotice = (message: string): Effect.Effect<void, never, OutputMode> =>
+  Effect.gen(function* () {
+    const { json } = yield* OutputMode;
+    yield* json ? Console.error(prefixLine(yield* currentLogPrefix, message)) : printHuman(message);
+  });
+
+/**
  * Human-ONLY aligned table. Identical layout to {@link printTable} in human mode
  * but emits NOTHING in JSON mode.
  *

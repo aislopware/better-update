@@ -9,7 +9,7 @@ import { ArtifactNotFoundError, BuildProfileError } from "../lib/exit-codes";
 import { extractRawRuntimeVersion, readAppMeta, readExpoConfig } from "../lib/expo-config";
 import { runFingerprintForPlatform } from "../lib/fingerprint";
 import { readGitContext } from "../lib/git-context";
-import { readGradleConfig, warnOnGradleMismatch } from "../lib/gradle-config";
+import { readGradleConfig, resolveApplicationId } from "../lib/gradle-config";
 import { readOtaExpoConfig, resolveOtaRuntimeVersion } from "../lib/ota-expo-config";
 import { printHuman, printKeyValue } from "../lib/output";
 import { pullBuildEnv } from "../lib/profile-env";
@@ -22,7 +22,7 @@ import { resolveAppMeta } from "./resolve-app-meta";
 
 import type { BuildTarget } from "../commands/build/reserve-and-upload";
 import type { AppMeta, BuildProfile, Platform, RawRuntimeVersion } from "../lib/build-profile";
-import type { FingerprintRun } from "../lib/runtime-version";
+import type { FingerprintRun } from "../lib/fingerprint";
 
 export interface RunUploadWorkflowOptions {
   readonly platform: Platform;
@@ -79,7 +79,7 @@ export const androidUploadFormat = (
   return lower.endsWith(".aab") ? "aab" : profileFormat;
 };
 
-const resolveAndroidTarget = (
+export const resolveAndroidTarget = (
   profile: BuildProfile,
   appMeta: AppMeta,
   projectRoot: string,
@@ -96,9 +96,11 @@ const resolveAndroidTarget = (
         message: "Missing Android applicationId (set android.applicationId or your Expo config).",
       });
     }
-    const gradleConfig = yield* readGradleConfig(`${projectRoot}/android`);
-    yield* warnOnGradleMismatch(gradleConfig, appMeta.androidPackage);
-    const bundleId = gradleConfig?.applicationId ?? appMeta.androidPackage;
+    const bundleId = yield* resolveApplicationId({
+      override: profile.android.metaOverride?.applicationId,
+      gradleConfig: yield* readGradleConfig(`${projectRoot}/android`, profile.android.module),
+      androidPackage: appMeta.androidPackage,
+    });
     const target: BuildTarget =
       androidUploadFormat(artifactPath, profile.android.format) === "aab"
         ? { platform: "android", distribution: "play-store", artifactFormat: "aab" }
@@ -171,7 +173,6 @@ const resolveUploadMeta = (params: {
       raw,
       appVersion: appMeta.appVersion,
       projectRoot,
-      platform,
       buildNumber: appMeta.buildNumber,
       sdkVersion: expoConfig?.sdkVersion,
       fingerprint: params.fingerprint,
@@ -220,7 +221,7 @@ export const runUploadWorkflow = (options: RunUploadWorkflowOptions) =>
     // One `@expo/fingerprint` run shared by the `fingerprint` runtime-version
     // policy and the recorded hash below.
     const fingerprint = yield* Effect.cached(
-      runFingerprintForPlatform(projectRoot, options.platform),
+      runFingerprintForPlatform({ projectRoot, platform: options.platform, envVars }),
     );
     const { appMeta, runtimeVersion, hasExpoConfig } = yield* resolveUploadMeta({
       projectType,

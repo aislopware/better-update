@@ -20,7 +20,8 @@ const exitCodeStub = () => {
       argv: [],
       platform: "linux",
       cwd: Effect.succeed("/"),
-      // @effect-diagnostics-next-line effect/effectSucceedWithVoid:off -- getEnv's interface returns Effect<string | undefined>; undefined is the success value, Effect.void breaks the Layer.succeed typecheck
+      // getEnv's interface returns Effect<string | undefined>; undefined is the success value,
+      // Effect.void breaks the Layer.succeed typecheck
       getEnv: () => Effect.succeed(undefined),
       homeDirectory: Effect.succeed("/"),
       userName: Effect.succeed("test"),
@@ -79,6 +80,23 @@ describe("exitWith (OutputMode-aware error emission)", () => {
       };
       expect(parsed.error.hint).toBe("Run `better-update credentials configure`.");
     }).pipe(Effect.provide(Layer.mergeAll(makeOutputModeLayer(true), runtime.layer, commandName)));
+  });
+
+  it.effect("human mode prints the hint after the message, then the detail", () => {
+    const runtime = exitCodeStub();
+    return Effect.gen(function* () {
+      const failure = {
+        tag: "MissingCredentialsError",
+        message: "No iOS build credentials for com.example.app.",
+        hint: "Run `better-update credentials generate` first.",
+      };
+      yield* exitWith(5, failure);
+      yield* exitWith(5, { ...failure, detail: "ios is live" });
+      expect(yield* TestConsole.errorLines).toStrictEqual([
+        `${failure.message}\n${failure.hint}`,
+        `${failure.message}\n${failure.hint}\nios is live`,
+      ]);
+    }).pipe(Effect.provide(Layer.mergeAll(makeOutputModeLayer(false), runtime.layer, commandName)));
   });
 
   it.effect("human mode prints the plain message on stderr, no envelope", () => {

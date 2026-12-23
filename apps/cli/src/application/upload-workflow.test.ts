@@ -11,6 +11,7 @@ import { ChildProcessSpawner } from "effect/process";
 import { ArtifactNotFoundError, BuildProfileError } from "../lib/exit-codes";
 import { makeInteractiveModeLayer } from "../lib/interactive-mode";
 import { OutputModeLive } from "../lib/output-mode";
+import { scriptedSpawner, stubSpawner } from "../lib/test-spawner";
 import { failureError } from "../lib/test-utils";
 import { ApiClientService } from "../services/api-client";
 import { CliRuntime } from "../services/cli-runtime";
@@ -164,18 +165,6 @@ const makePresignedUploadLayer = (
   put: PresignedUploadClient["Service"]["putToPresignedUrl"] = () => Effect.void,
 ) => Layer.succeed(PresignedUploadClient, { putToPresignedUrl: put });
 
-// Stub CommandExecutor returning empty stdout for every command.
-// Replaces NodeServices.layer's executor so the workflow's `bunx @expo/fingerprint`
-// invocation does not actually shell out (the tempdir fixture is not a real
-// Expo project, so the install + fetch would hang past the test timeout).
-// `readGitContext` already wraps every git command in `catchAll`, so empty
-// stdout produces all-undefined fields. `runFingerprintForPlatform` JSON-parses
-// the empty string and fails, which the workflow likewise swallows into
-// `undefined`.
-const stubCommandExecutorLayer = Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, {
-  string: () => Effect.succeed(""),
-} as unknown as ChildProcessSpawner.ChildProcessSpawner["Service"]);
-
 // pullEnvVars only unlocks the vault when the project has env vars (the stub
 // returns none), so these satisfy the type without ever being invoked.
 const stubVaultLayer = Layer.mergeAll(
@@ -196,10 +185,15 @@ const makeCliRuntimeLayer = (cwd: string) =>
     getEnv: (name: string) => Effect.sync(() => process.env[name]),
     homeDirectory: Effect.succeed(cwd),
     userName: Effect.succeed("test"),
-    commandEnvironment: () => Effect.succeed({}),
+    commandEnvironment: (overrides = {}) => Effect.succeed(overrides),
     setExitCode: () => Effect.void,
   });
 
+// The default spawner prints nothing for every command, so `bunx @expo/fingerprint`
+// is never really started (the temp dir is no Expo project). `readGitContext` maps
+// empty output to undefined fields, and the fingerprint fails to parse, which the
+// workflow swallows into an absent hash.
+//
 // Run the workflow after process.chdir(projectDir) so @expo/config can locate
 // the fixture's package.json + app.json via the project root. Restore cwd and
 // clean the temp dir in a finalizer so test failures do not leak state across
@@ -209,6 +203,7 @@ const runWorkflow = (
   api: ApiClient,
   options: Parameters<typeof runUploadWorkflow>[0],
   put?: PresignedUploadClient["Service"]["putToPresignedUrl"],
+  spawner = stubSpawner(""),
 ) => {
   const originalCwd = process.cwd();
   process.chdir(project.dir);
@@ -220,7 +215,7 @@ const runWorkflow = (
         makeCliRuntimeLayer(project.dir),
         NodeServices.layer,
         OutputModeLive,
-        stubCommandExecutorLayer,
+        Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
         stubVaultLayer,
       ),
     ),
@@ -458,6 +453,43 @@ describe(runUploadWorkflow, () => {
       // App metadata still comes from the profile override, not the config.
       expect(payload()?.["bundleId"]).toBe("com.example.upload");
       expect(payload()?.["buildNumber"]).toBe("42");
+    }),
+  );
+
+  it.effect("hashes with the profile's env, as the native build did", () =>
+    Effect.gen(function* () {
+      const project = setupProject({
+        appJson: { expo: { ...baseAppJson.expo, runtimeVersion: { policy: "fingerprint" } } },
+        easJson: {
+          build: {
+            production: {
+              ...baseEasJson.build.production,
+              env: { API_URL: "https://api.example.com" },
+            },
+          },
+        },
+      });
+      const { api, payload } = reserveCapture();
+
+      yield* runWorkflow(
+        project,
+        api,
+        {
+          platform: "ios",
+          profileName: "production",
+          artifactPath: project.artifactPath,
+          message: undefined,
+        },
+        undefined,
+        scriptedSpawner(({ command, env }) => ({
+          stdout: command === "bunx" ? `{"hash":"hash of ${env["API_URL"]}"}` : "",
+        })),
+      );
+
+      expect(payload()).toMatchObject({
+        runtimeVersion: "hash of https://api.example.com",
+        fingerprintHash: "hash of https://api.example.com",
+      });
     }),
   );
 

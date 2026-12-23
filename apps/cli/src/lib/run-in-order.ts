@@ -65,3 +65,17 @@ export const runInOrder = <Item, Live, Result, Err, Req>(params: {
       ),
     );
   });
+
+/**
+ * Wrap the one request that puts `what` live. On an interruption (Ctrl-C) while
+ * it is in flight, the server may have applied it already: nothing is marked live
+ * yet and no error follows, so say it here.
+ */
+export const noteIfInterrupted =
+  (what: string) =>
+  <Value, Err, Req>(request: Effect.Effect<Value, Err, Req>): Effect.Effect<Value, Err, Req> =>
+    Effect.onInterrupt(request, () =>
+      Console.error(
+        `Interrupted before the server confirmed it: ${what} may already be live. Check with \`better-update update list\`.`,
+      ),
+    );

@@ -1,4 +1,4 @@
-import { Console, Effect } from "effect";
+import { Console, Data, Effect } from "effect";
 
 import { MinVersionCheck } from "../services/min-version-check";
 import { installCommand } from "./distribution";
@@ -14,23 +14,31 @@ const formatBlock = (current: string, requireAbove: string, command: string): st
     "",
   ].join("\n");
 
+/** The server has retired this CLI version. */
+export class CliRetiredError extends Data.TaggedError("CliRetiredError")<{
+  readonly message: string;
+}> {}
+
 /**
- * Enforce the server-published version killswitch. Resolves `true` (and prints
- * an upgrade notice to stderr) when the running version is NOT strictly newer
- * than the server's `requireCliVersionAbove` threshold — the caller then exits
- * non-zero, hard-blocking every command. Resolves `false` when the version is
- * allowed OR the threshold could not be resolved (server unreachable, no cache):
- * the gate fails OPEN so an outage never bricks an otherwise-current CLI.
+ * Enforce the server-published version killswitch. Fails (and prints an upgrade
+ * notice to stderr) when the running version is NOT strictly newer than the
+ * server's `requireCliVersionAbove` threshold — the caller then exits non-zero,
+ * hard-blocking every command. Passes when the version is allowed OR the
+ * threshold could not be resolved (server unreachable, no cache): the gate fails
+ * OPEN so an outage never bricks an otherwise-current CLI.
  */
 export const enforceMinVersion = (
   currentVersion: string,
-): Effect.Effect<boolean, never, MinVersionCheck> =>
+): Effect.Effect<void, CliRetiredError, MinVersionCheck> =>
   Effect.gen(function* () {
     const minVersionCheck = yield* MinVersionCheck;
     const requireAbove = yield* minVersionCheck.requireVersionAbove;
     if (requireAbove === undefined || isNewerVersion(currentVersion, requireAbove)) {
-      return false;
+      return;
     }
-    yield* Console.error(formatBlock(currentVersion, requireAbove, installCommand()));
-    return true;
+    const command = installCommand();
+    yield* Console.error(formatBlock(currentVersion, requireAbove, command));
+    yield* new CliRetiredError({
+      message: `This server requires a CLI version newer than ${requireAbove}, and this is ${currentVersion}. Upgrade it: ${command}`,
+    });
   });

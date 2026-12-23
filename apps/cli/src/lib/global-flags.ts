@@ -66,14 +66,18 @@ export interface GlobalFlagToken {
   readonly span: 1 | 2;
 }
 
-const BOOLEAN_VALUES: Readonly<Record<string, boolean>> = { true: true, false: false };
+/** Every spelling the Effect CLI parser reads as a boolean; it does not export its list. */
+const BOOLEAN_VALUES: ReadonlyMap<string, boolean> = new Map([
+  ...["true", "yes", "on", "1", "y"].map((token) => [token, true] as const),
+  ...["false", "no", "off", "0", "n"].map((token) => [token, false] as const),
+]);
 
 const booleanValue = (token: string | undefined): boolean | undefined =>
-  token === undefined ? undefined : BOOLEAN_VALUES[token];
+  token === undefined ? undefined : BOOLEAN_VALUES.get(token);
 
 /**
  * Describe the global flag starting at `args[index]`, mirroring every spelling
- * the parser accepts: `--x`, `--no-x`, `--x=true|false`, `--x true|false`, and
+ * the parser accepts: `--x`, `--no-x`, `--x=<boolean>`, `--x <boolean>`, and
  * `--log-level <level>` / `--log-level=<level>`. Undefined when the token is
  * not a global flag. Shared by the pre-parse JSON detection and the envelope
  * command-name walk so both agree with the parser about which tokens are
@@ -84,7 +88,7 @@ export const globalFlagAt = (
   index: number,
 ): GlobalFlagToken | undefined => {
   const token = args[index];
-  if (token === undefined || !token.startsWith("--")) {
+  if (!token?.startsWith("--")) {
     return undefined;
   }
   const [rawName, inlineValue] = token.slice(2).split("=", 2);

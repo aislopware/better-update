@@ -42,19 +42,17 @@ export const ConfigStoreLive = Layer.effect(
     const readConfig = fs.readFileString(configFile).pipe(
       Effect.orElseSucceed(() => ""),
       Effect.flatMap((content) =>
-        content.length === 0
-          ? Effect.void
-          : Effect.try({
-              try: (): unknown => JSON.parse(content),
-              catch: (cause) =>
-                new ConfigStoreParseError({
-                  message: "Config file contains invalid JSON",
-                  cause,
-                }),
-            }).pipe(
-              Effect.map((parsed) => (isRecord(parsed) ? parsed : undefined)),
-              Effect.orElseSucceed(() => undefined),
-            ),
+        Effect.try({
+          try: (): unknown => JSON.parse(content),
+          catch: (cause) =>
+            new ConfigStoreParseError({
+              message: "Config file contains invalid JSON",
+              cause,
+            }),
+        }).pipe(
+          Effect.map((parsed) => (isRecord(parsed) ? parsed : undefined)),
+          Effect.orElseSucceed(() => undefined),
+        ),
       ),
     );
     const resolveBaseUrl = Effect.gen(function* () {

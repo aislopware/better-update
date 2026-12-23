@@ -1,8 +1,10 @@
 import { BunServices } from "@effect/platform-bun";
-import { Layer } from "effect";
-import { FetchHttpClient } from "effect/http";
+import { Effect, Layer } from "effect";
+import { FetchHttpClient, HttpClient } from "effect/http";
 
 import { GlobalFlagsLayer } from "./lib/global-flags";
+import { PromptTerminalLive } from "./lib/prompt-terminal";
+import { explainTransportFailure } from "./lib/transport-failure";
 import { ApiClientLive } from "./services/api-client";
 import { AppleAuthLive } from "./services/apple-auth";
 import { AppleSessionStoreLive } from "./services/apple-session-store";
@@ -20,7 +22,21 @@ import { UpdateAssetUploaderLive } from "./services/update-asset-uploader";
 import { VaultCacheLive } from "./services/vault-cache";
 import { VersionCheckLive } from "./services/version-check";
 
-const CliPlatformLayer = Layer.mergeAll(CliRuntimeLive, BunServices.layer, FetchHttpClient.layer);
+/** `fetch`, whose failed connections say why. */
+const HttpClientLive = Layer.effect(
+  HttpClient.HttpClient,
+  HttpClient.HttpClient.pipe(
+    Effect.map(
+      HttpClient.transform((attempt) => Effect.mapError(attempt, explainTransportFailure)),
+    ),
+  ),
+).pipe(Layer.provide(FetchHttpClient.layer));
+
+const CliPlatformLayer = Layer.mergeAll(
+  CliRuntimeLive,
+  PromptTerminalLive.pipe(Layer.provideMerge(BunServices.layer)),
+  HttpClientLive,
+);
 const CliStoreLayer = Layer.mergeAll(
   AuthStoreLive,
   ConfigStoreLive,

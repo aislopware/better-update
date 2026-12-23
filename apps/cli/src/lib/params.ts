@@ -1,6 +1,8 @@
 import { Option, Schema } from "effect";
 import { Argument, Flag } from "effect/cli";
 
+import { RolloutPercentage } from "./cli-schemas";
+
 /**
  * Optional flag flattened to `undefined` when absent. The application layer
  * models "not provided" as `undefined` (it feeds `compact()` and optional
@@ -57,6 +59,18 @@ export const optionalNonNegativeIntFlag = (
 ): Flag.Flag<number | undefined> =>
   Flag.String(name).pipe(
     Flag.withSchema(NonNegativeInt),
+    Flag.withDescription(description),
+    optionalFlag,
+  );
+
+/**
+ * `--rollout-percentage <1-100>`, `undefined` when absent. An empty value (an
+ * unset CI variable) is refused rather than read as "not passed", which would
+ * mean 100%.
+ */
+export const rolloutPercentageFlag = (description: string): Flag.Flag<number | undefined> =>
+  Flag.String("rollout-percentage").pipe(
+    Flag.withSchema(Schema.NumberFromString.pipe(Schema.decodeTo(RolloutPercentage))),
     Flag.withDescription(description),
     optionalFlag,
   );

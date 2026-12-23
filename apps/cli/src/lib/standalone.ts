@@ -6,3 +6,15 @@
  */
 export const isStandaloneBinary = (): boolean =>
   import.meta.filename.includes("$bunfs") || import.meta.filename.includes("~BUN");
+
+/**
+ * The command that starts this CLI again with `args`. Inside the compiled single binary
+ * `process.execPath` IS the CLI, so no entry file is passed; under `bun src/index.ts`
+ * (dev) the entry file has to be repeated.
+ */
+export const selfCommand = (
+  args: readonly string[],
+): { readonly command: string; readonly args: readonly string[] } => ({
+  command: process.execPath,
+  args: isStandaloneBinary() ? args : [...process.argv.slice(1, 2), ...args],
+});

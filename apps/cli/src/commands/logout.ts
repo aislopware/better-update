@@ -1,10 +1,10 @@
 import { Effect } from "effect";
 import { Command, Flag } from "effect/cli";
 
+import { runLogout } from "../application/logout";
 import { printHuman } from "../lib/output";
 import { runCommand } from "../lib/run-command";
 import { AppleSessionStore } from "../services/apple-session-store";
-import { AuthStore } from "../services/auth-store";
 
 export const logoutCommand = Command.make(
   "logout",
@@ -16,17 +16,15 @@ export const logoutCommand = Command.make(
   },
   Effect.fn(
     function* (args) {
-      const authStore = yield* AuthStore;
-      yield* authStore.clearToken;
-      yield* printHuman("Logged out. Auth token removed.");
+      const serverSessionEnded = yield* runLogout;
       const clearedApple = args.all;
       if (clearedApple) {
         const appleStore = yield* AppleSessionStore;
         yield* appleStore.clearAllSessions;
         yield* printHuman("Cleared Apple Developer sessions.");
       }
-      return { loggedOut: true, clearedAppleSession: clearedApple };
+      return { loggedOut: true, serverSessionEnded, clearedAppleSession: clearedApple };
     },
     runCommand({ json: "value" }),
   ),
-).pipe(Command.withDescription("Remove the stored auth token"));
+).pipe(Command.withDescription("End this CLI login and remove the stored auth token"));

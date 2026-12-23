@@ -7,7 +7,9 @@ export const loginCommand = Command.make(
   "login",
   {
     "api-key": Flag.Boolean("api-key").pipe(
-      Flag.withDescription("Paste a session token manually instead of opening the browser"),
+      Flag.withDescription(
+        "Paste the token of another CLI login instead of opening the browser (for machines without one). Only a token from a CLI login works; in CI use BETTER_UPDATE_ROBOT",
+      ),
       Flag.withDefault(false),
     ),
   },

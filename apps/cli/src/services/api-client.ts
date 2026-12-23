@@ -1,9 +1,18 @@
 import { ManagementApi } from "@better-update/api";
-import { Context, Effect, Layer, Option, Schedule, Schema } from "effect";
-import { Headers, HttpClient, HttpClientRequest } from "effect/http";
+import { Context, Effect, Layer, Option, Predicate, Ref, Schedule, Schema } from "effect";
+import { FetchHttpClient, Headers, HttpClient, HttpClientRequest } from "effect/http";
 import { HttpApiClient } from "effect/http-api";
 
 import { AuthRequiredError, LoginError, OrgError } from "../lib/exit-codes";
+import { formatCause } from "../lib/format-error";
+import { nameServerAnswer } from "../lib/server-error";
+import {
+  canSendAgain,
+  explainApiFailure,
+  isRepeatable,
+  reportTimeout,
+  withRequestTimeout,
+} from "../lib/transport-failure";
 import { AuthStore } from "./auth-store";
 import { ConfigStore } from "./config-store";
 
@@ -48,37 +57,93 @@ export const apiClient: Effect.Effect<ApiClient, AuthRequiredError, ApiClientSer
   // eslint-disable-next-line unicorn/no-array-method-this-argument -- Effect.flatMap, not Array.prototype.flatMap; the second arg is a continuation, not a thisArg
   Effect.flatMap(ApiClientService, ({ get }) => get);
 
-// Retry transient client-side failures (DNS hiccup, broken connection, TLS
-// handshake reset, fetch timeout) so a flaky network doesn't sink a multi-
-// minute build after staging + pod install. Scoped to `errors-only` so 5xx
-// response statuses are NOT retried — POST handlers may have side-effected
-// before the response failed.
-const RETRY_TRANSIENT_OPTIONS = {
-  mode: "errors-only",
-  times: 4,
-  schedule: Schedule.exponential("500 millis", 2),
-} as const;
+/** Minted by the server for `credentials robot create` (auth/constants.ts there). */
+const ROBOT_TOKEN_PREFIX = "bu_robot_";
+const isRobotToken = (token: string) => token.startsWith(ROBOT_TOKEN_PREFIX);
+const LOGIN_COMMAND = "better-update login";
 
-// A 401 from an auth route means the stored session token no longer works —
-// surface it as AuthRequiredError so the runEffect boundary offers a re-login.
-const SESSION_EXPIRED = "Your session is no longer valid. Run `better-update login`.";
+/**
+ * The server answered 401 to `token`: exit 3, and a login prompt when prompts
+ * are allowed. Signing in replaces a session but never a robot token, so that
+ * one is marked to skip the prompt.
+ */
+const tokenRefused = (token: string, reason: string): AuthRequiredError => {
+  if (isRobotToken(token)) {
+    return new AuthRequiredError({
+      message: `The server refused the robot token (${reason}). Check BETTER_UPDATE_ROBOT, or create a new robot with \`better-update credentials robot create\`.`,
+      robotToken: true,
+    });
+  }
+  return new AuthRequiredError({
+    message: reason.includes(LOGIN_COMMAND)
+      ? reason
+      : `Your login is no longer valid (${reason}). Run \`${LOGIN_COMMAND}\`.`,
+  });
+};
+
+const isUnauthorized = (error: unknown): error is { readonly message: string } =>
+  Predicate.isTagged(error, "Unauthorized") &&
+  "message" in error &&
+  typeof error.message === "string";
+
+/** One kept open through a long build may be dead by now, and a write gets no second try. */
+const onFreshConnection = Effect.provideService(FetchHttpClient.RequestInit, { keepalive: false });
+
+/**
+ * Bounds each attempt, and repeats one that a flaky network broke (DNS hiccup,
+ * dropped connection, timeout) so that it does not sink a multi-minute build.
+ * A write whose answer was lost is not repeated, since the server may have
+ * applied it, unless a second one changes nothing. Neither is an error response.
+ */
+const withRequestPolicy = (httpClient: HttpClient.HttpClient): HttpClient.HttpClient =>
+  httpClient.pipe(
+    withRequestTimeout,
+    HttpClient.transform((attempt, request) =>
+      (isRepeatable(request) ? attempt : onFreshConnection(attempt)).pipe(
+        Effect.tapError(reportTimeout),
+        Effect.retry({
+          while: canSendAgain,
+          times: 4,
+          schedule: Schedule.exponential("500 millis", 2),
+        }),
+        Effect.mapError(explainApiFailure),
+      ),
+    ),
+  );
 
 export const ApiClientLive = Layer.effect(
   ApiClientService,
   Effect.gen(function* () {
-    const clientService = yield* HttpClient.HttpClient;
+    const httpClient = withRequestPolicy(yield* HttpClient.HttpClient);
     const authStore = yield* AuthStore;
     const configStore = yield* ConfigStore;
-    const retryingClient = HttpClient.retryTransient(clientService, RETRY_TRANSIENT_OPTIONS);
+
+    // Building the client walks every endpoint, and a publish asks for it once
+    // per asset. Keyed by what it was built from, so a login takes effect.
+    const lastBuilt = yield* Ref.make<
+      { readonly token: string; readonly baseUrl: string; readonly api: ApiClient } | undefined
+    >(undefined);
 
     return {
       get: Effect.gen(function* () {
         const token = yield* authStore.getToken;
         const baseUrl = yield* configStore.getBaseUrl;
-        return yield* HttpApiClient.make(ManagementApi, {
+        const last = yield* Ref.get(lastBuilt);
+        if (last?.token === token && last.baseUrl === baseUrl) {
+          return last.api;
+        }
+        const api = yield* HttpApiClient.make(ManagementApi, {
           transformClient: HttpClient.mapRequest(HttpClientRequest.bearerToken(token)),
+          // The endpoint types keep saying `Unauthorized`; the tag never arrives.
+          transformResponse: Effect.catch((error) =>
+            isUnauthorized(error)
+              ? Effect.fail(tokenRefused(token, error.message))
+              : Effect.flatMap(nameServerAnswer(error), Effect.fail),
+          ),
           baseUrl,
-        }).pipe(Effect.provideService(HttpClient.HttpClient, retryingClient));
+        }).pipe(Effect.provideService(HttpClient.HttpClient, httpClient));
+        yield* Ref.set(lastBuilt, { token, baseUrl, api });
+        return api;
       }),
 
       // The browser hands the CLI a Better Auth one-time token; exchange it at
@@ -96,14 +161,14 @@ export const ApiClientLive = Layer.effect(
               () => new LoginError({ message: "Could not encode the login request." }),
             ),
           );
-          const response = yield* retryingClient
-            .execute(request)
-            .pipe(
-              Effect.mapError(
-                (cause) =>
-                  new LoginError({ message: `Could not reach the login server: ${String(cause)}` }),
-              ),
-            );
+          const response = yield* httpClient.execute(request).pipe(
+            Effect.mapError(
+              (cause) =>
+                new LoginError({
+                  message: `Could not reach the login server: ${formatCause(cause)}`,
+                }),
+            ),
+          );
           if (response.status < 200 || response.status >= 300) {
             return yield* new LoginError({
               message: `Login token exchange failed (HTTP ${response.status}). Run \`better-update login\` again.`,
@@ -125,15 +190,16 @@ export const ApiClientLive = Layer.effect(
         const request = HttpClientRequest.get(`${baseUrl}/api/auth/organization/list`).pipe(
           HttpClientRequest.bearerToken(token),
         );
-        const response = yield* retryingClient
+        const response = yield* httpClient
           .execute(request)
           .pipe(
             Effect.mapError(
-              (cause) => new OrgError({ message: `Could not reach the server: ${String(cause)}` }),
+              (cause) =>
+                new OrgError({ message: `Could not reach the server: ${formatCause(cause)}` }),
             ),
           );
         if (response.status === 401) {
-          return yield* new AuthRequiredError({ message: SESSION_EXPIRED });
+          return yield* tokenRefused(token, "Invalid session");
         }
         if (response.status < 200 || response.status >= 300) {
           return yield* new OrgError({
@@ -165,16 +231,16 @@ export const ApiClientLive = Layer.effect(
               () => new OrgError({ message: "Could not encode the switch request." }),
             ),
           );
-          const response = yield* retryingClient
+          const response = yield* httpClient
             .execute(request)
             .pipe(
               Effect.mapError(
                 (cause) =>
-                  new OrgError({ message: `Could not reach the server: ${String(cause)}` }),
+                  new OrgError({ message: `Could not reach the server: ${formatCause(cause)}` }),
               ),
             );
           if (response.status === 401) {
-            return yield* new AuthRequiredError({ message: SESSION_EXPIRED });
+            return yield* tokenRefused(token, "Invalid session");
           }
           if (response.status < 200 || response.status >= 300) {
             return yield* new OrgError({

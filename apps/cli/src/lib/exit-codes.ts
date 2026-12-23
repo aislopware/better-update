@@ -4,6 +4,8 @@ import { Data } from "effect";
 
 export class AuthRequiredError extends Data.TaggedError("AuthRequiredError")<{
   readonly message: string;
+  /** Set when signing in cannot fix it: the refused credential is a robot token. */
+  readonly robotToken?: true;
 }> {}
 
 export class LoginError extends Data.TaggedError("LoginError")<{
@@ -12,6 +14,12 @@ export class LoginError extends Data.TaggedError("LoginError")<{
 
 export class OrgError extends Data.TaggedError("OrgError")<{
   readonly message: string;
+}> {}
+
+/** An answer the API does not declare: a 429, a 5xx, or a proxy's own error. */
+export class ServerError extends Data.TaggedError("ServerError")<{
+  readonly message: string;
+  readonly status: number;
 }> {}
 
 export class ProjectNotLinkedError extends Data.TaggedError("ProjectNotLinkedError")<{
@@ -162,5 +170,9 @@ export class CodesignError extends Data.TaggedError("CodesignError")<{
 }> {}
 
 export class NotarizationError extends Data.TaggedError("NotarizationError")<{
+  readonly message: string;
+}> {}
+
+export class PlistError extends Data.TaggedError("PlistError")<{
   readonly message: string;
 }> {}

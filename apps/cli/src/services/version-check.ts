@@ -73,11 +73,18 @@ export const VersionCheckLive = Layer.effect(
         if (latest === undefined) {
           return undefined;
         }
-        yield* fs.makeDirectory(cacheDir, { recursive: true });
-        yield* fs.writeFileString(
-          cacheFile,
-          `${JSON.stringify({ latest, checkedAt: Date.now() }, null, 2)}\n`,
-        );
+        // Best effort: a home that cannot be written must not drop the answer.
+        yield* fs
+          .makeDirectory(cacheDir, { recursive: true })
+          .pipe(
+            Effect.andThen(
+              fs.writeFileString(
+                cacheFile,
+                `${JSON.stringify({ latest, checkedAt: Date.now() }, null, 2)}\n`,
+              ),
+            ),
+            Effect.ignore,
+          );
         return latest;
       }).pipe(
         Effect.timeout(timeoutMs),

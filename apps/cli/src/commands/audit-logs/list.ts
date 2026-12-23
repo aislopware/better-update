@@ -1,9 +1,11 @@
 import { AuditLogResourceType, csvList } from "@better-update/api";
+import { compact } from "@better-update/type-guards";
 import { Effect, Schema } from "effect";
 import { Command, Flag } from "effect/cli";
 
+import { collectCursor } from "../../lib/drain-cursor";
 import { InvalidArgumentError } from "../../lib/exit-codes";
-import { printList } from "../../lib/output";
+import { printHuman, printList } from "../../lib/output";
 import { optionalFlag, positiveIntFlag } from "../../lib/params";
 import { runCommand } from "../../lib/run-command";
 import { apiClient } from "../../services/api-client";
@@ -25,8 +27,18 @@ export const listCommand = Command.make(
       Flag.withDescription("Filter by resource type (comma-separated for multiple)"),
       optionalFlag,
     ),
-    from: Flag.String("from").pipe(Flag.withDescription("ISO timestamp lower bound"), optionalFlag),
-    to: Flag.String("to").pipe(Flag.withDescription("ISO timestamp upper bound"), optionalFlag),
+    from: Flag.String("from").pipe(
+      Flag.withDescription(
+        "Lower bound: an ISO 8601 date or datetime, UTC unless it has an offset",
+      ),
+      optionalFlag,
+    ),
+    to: Flag.String("to").pipe(
+      Flag.withDescription(
+        "Upper bound: an ISO 8601 date or datetime, UTC unless it has an offset",
+      ),
+      optionalFlag,
+    ),
     limit: positiveIntFlag("limit", { description: "Max rows", defaultValue: 100 }),
   },
   Effect.fn(function* (args) {
@@ -37,14 +49,16 @@ export const listCommand = Command.make(
       ? yield* parseResourceTypes(args["resource-type"])
       : undefined;
 
-    const { items } = yield* api["audit-logs"].list({
-      query: {
-        ...(resourceType ? { resourceType } : {}),
-        ...(args.from ? { from: args.from } : {}),
-        ...(args.to ? { to: args.to } : {}),
-        limit,
-      },
-    });
+    const { items, hasMore } = yield* collectCursor(limit, (page) =>
+      api["audit-logs"].list({
+        query: {
+          ...(resourceType ? { resourceType } : {}),
+          ...(args.from ? { from: args.from } : {}),
+          ...(args.to ? { to: args.to } : {}),
+          ...compact(page),
+        },
+      }),
+    );
 
     yield* printList(
       ["ID", "Action", "Resource Type", "Resource ID", "Actor", "Source", "Created"],
@@ -59,5 +73,10 @@ export const listCommand = Command.make(
       ]),
       "No audit log entries found.",
     );
+    if (hasMore) {
+      yield* printHuman(
+        `Showing the newest ${String(items.length)} entries; older ones exist. Raise --limit to see them.`,
+      );
+    }
   }, runCommand()),
 ).pipe(Command.withDescription("List audit log entries"));

@@ -1,3 +1,5 @@
+import { runInNewContext } from "node:vm";
+
 import { Effect } from "effect";
 
 import {
@@ -7,12 +9,37 @@ import {
   createBrowserLoginSession,
 } from "./browser-login";
 
+describe("callback page script", () => {
+  it("posts the token below the path it was served from", async () => {
+    const posts: string[] = [];
+    const script = CALLBACK_PAGE.slice(
+      CALLBACK_PAGE.indexOf("<script>") + "<script>".length,
+      CALLBACK_PAGE.indexOf("</script>"),
+    );
+    runInNewContext(script, {
+      URLSearchParams,
+      document: { title: "", getElementById: () => null },
+      window: {
+        location: { hash: "#token=one_time", pathname: "/callback/nonce" },
+        history: { replaceState: () => undefined },
+      },
+      fetch: async (url: string, init: { readonly body: string }) => {
+        posts.push(`${url} ${init.body}`);
+        return Response.json({ ok: true });
+      },
+    });
+    expect(posts).toStrictEqual(['/callback/nonce/token {"token":"one_time"}']);
+  });
+});
+
 describe(createBrowserLoginSession, () => {
   it("serves the callback page HTML", async () => {
     const session = createBrowserLoginSession({ timeoutMs: 1000 });
 
     try {
-      const response = await session.handleRequest(new Request("http://127.0.0.1/callback"));
+      const response = await session.handleRequest(
+        new Request(`http://127.0.0.1${session.callbackPath}`),
+      );
       const html = await response.text();
 
       expect(response.status).toBe(200);
@@ -29,7 +56,7 @@ describe(createBrowserLoginSession, () => {
 
     try {
       const response = await session.handleRequest(
-        new Request("http://127.0.0.1/callback/token", {
+        new Request(`http://127.0.0.1${session.callbackPath}/token`, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ token: "bu_secret_123" }),
@@ -43,12 +70,41 @@ describe(createBrowserLoginSession, () => {
     }
   });
 
+  it("serves only its own unguessable path", async () => {
+    const session = createBrowserLoginSession({ timeoutMs: 50 });
+    const other = createBrowserLoginSession({ timeoutMs: 50 });
+    // What another page in the browser can send without a preflight.
+    const crossSitePost = {
+      method: "POST",
+      headers: { "content-type": "text/plain", origin: "https://other.example.com" },
+      body: JSON.stringify({ token: "foreign_token" }),
+    };
+
+    try {
+      expect(session.callbackPath).not.toBe(other.callbackPath);
+      const responses = await Promise.all(
+        ["/callback/token", `${other.callbackPath}/token`].map(async (requestPath) =>
+          session.handleRequest(new Request(`http://127.0.0.1${requestPath}`, crossSitePost)),
+        ),
+      );
+      expect(responses.map((response) => response.status)).toStrictEqual([404, 404]);
+      const page = await session.handleRequest(new Request("http://127.0.0.1/callback"));
+      expect(page.status).toBe(404);
+
+      const error = await Effect.runPromise(Effect.flip(session.waitForToken));
+      expect(error).toBeInstanceOf(BrowserLoginTimeoutError);
+    } finally {
+      session.dispose();
+      other.dispose();
+    }
+  });
+
   it("rejects invalid callback payloads", async () => {
     const session = createBrowserLoginSession({ timeoutMs: 50 });
 
     try {
       const response = await session.handleRequest(
-        new Request("http://127.0.0.1/callback/token", {
+        new Request(`http://127.0.0.1${session.callbackPath}/token`, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ token: "" }),

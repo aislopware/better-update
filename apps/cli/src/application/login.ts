@@ -1,43 +1,18 @@
+import { isRecord } from "@better-update/type-guards";
 import { Console, Effect } from "effect";
-import { ChildProcess } from "effect/process";
-
-import type { ChildProcessSpawner } from "effect/process";
+import { HttpClient, HttpClientRequest } from "effect/http";
 
 import { createBrowserLoginServer } from "../lib/browser-login";
-import { runExitCode } from "../lib/child-process";
+import { LoginError } from "../lib/exit-codes";
+import { formatCause } from "../lib/format-error";
+import { openUrl } from "../lib/open-url";
 import { printHuman } from "../lib/output";
 import { promptPassword, requireInteractive } from "../lib/prompts";
+import { withRequestTimeout } from "../lib/transport-failure";
 import { ApiClientService } from "../services/api-client";
 import { AuthStore } from "../services/auth-store";
 import { CliRuntime } from "../services/cli-runtime";
 import { ConfigStore } from "../services/config-store";
-
-const buildOpenBrowserCommand = (platform: NodeJS.Platform, url: string) => {
-  if (platform === "darwin") {
-    return ChildProcess.make("open", [url]);
-  }
-  if (platform === "win32") {
-    return ChildProcess.make("cmd", ["/c", "start", "", url]);
-  }
-  return ChildProcess.make("xdg-open", [url]);
-};
-
-const openBrowser = (
-  url: string,
-): Effect.Effect<void, never, CliRuntime | ChildProcessSpawner.ChildProcessSpawner> =>
-  Effect.gen(function* () {
-    const runtime = yield* CliRuntime;
-    const command = buildOpenBrowserCommand(runtime.platform, url);
-
-    const opened = yield* runExitCode(command).pipe(
-      Effect.map((code) => code === 0),
-      Effect.orElseSucceed(() => false),
-    );
-
-    if (!opened) {
-      yield* Console.log(`Open this URL manually:\n${url}`);
-    }
-  });
 
 const browserLogin = Effect.scoped(
   Effect.gen(function* () {
@@ -59,8 +34,10 @@ const browserLogin = Effect.scoped(
     const loginUrl = `${webUrl}/auth/cli-login?callbackUrl=${encodeURIComponent(loginServer.callbackUrl)}`;
 
     yield* Console.log("Opening browser for better-update login...");
+    yield* Console.log(`If it does not open, visit:\n${loginUrl}`);
     yield* Console.log("");
-    yield* openBrowser(loginUrl);
+    const runtime = yield* CliRuntime;
+    yield* openUrl(loginUrl, runtime.platform);
 
     const oneTimeToken = yield* loginServer.waitForToken;
     const apiClientService = yield* ApiClientService;
@@ -71,12 +48,56 @@ const browserLogin = Effect.scoped(
   }),
 );
 
+/** Fails unless the management API accepts `token`, so a useless one is never saved. */
+const checkPastedToken = (token: string) =>
+  Effect.gen(function* () {
+    const client = withRequestTimeout(yield* HttpClient.HttpClient);
+    const configStore = yield* ConfigStore;
+    const baseUrl = yield* configStore.getBaseUrl;
+    const response = yield* client
+      .execute(
+        HttpClientRequest.get(`${baseUrl}/api/me`).pipe(HttpClientRequest.bearerToken(token)),
+      )
+      .pipe(
+        Effect.mapError(
+          (cause) =>
+            new LoginError({
+              message: `Could not check the token with the server: ${formatCause(cause)}`,
+            }),
+        ),
+      );
+    if (response.status === 401) {
+      return yield* new LoginError({
+        message:
+          "The server refused this token, so it was not saved. Paste the token from another CLI login (`~/.better-update/auth.json` there); a browser session token does not work. In CI, use a robot token (BETTER_UPDATE_ROBOT).",
+      });
+    }
+    if (response.status === 403) {
+      const body = yield* response.json.pipe(Effect.orElseSucceed(() => undefined));
+      const reason = isRecord(body) ? body["message"] : undefined;
+      if (typeof reason === "string" && reason.length > 0) {
+        return yield* new LoginError({
+          message: `The server accepted this token but refused access: ${reason}. It was not saved.`,
+        });
+      }
+    }
+    if (response.status < 200 || response.status >= 300) {
+      return yield* new LoginError({
+        message: `Could not check the token (HTTP ${String(response.status)}), so it was not saved.`,
+      });
+    }
+    return undefined;
+  });
+
 const manualLogin = Effect.gen(function* () {
   yield* requireInteractive("Session token prompt");
-  yield* printHuman("Log in to better-update by pasting a session token");
+  yield* printHuman(
+    "Log in to better-update by pasting the session token of another CLI login (~/.better-update/auth.json there)",
+  );
   yield* printHuman("");
 
-  const token = yield* promptPassword("Paste your session token:");
+  const token = (yield* promptPassword("Paste your session token:")).trim();
+  yield* checkPastedToken(token);
   const authStore = yield* AuthStore;
   yield* authStore.saveToken(token);
   yield* Console.log("");

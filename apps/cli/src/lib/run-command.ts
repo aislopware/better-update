@@ -1,10 +1,12 @@
 import { Console, Effect } from "effect";
 
 import { runLogin } from "../application/login";
+import { isAuthError } from "./auth-errors";
 import { handleCommandErrors } from "./command-errors";
 import { activeCommandName } from "./command-output";
 import { makeSuccessEnvelope, serializeEnvelope } from "./envelope";
 import { InteractiveMode } from "./interactive-mode";
+import { printingToStderr } from "./output";
 import { OutputMode } from "./output-mode";
 
 import type { CliRuntime } from "../services/cli-runtime";
@@ -32,15 +34,10 @@ export interface RunCommandOptions<Value> {
 
 export type CommandServices = InteractiveMode | OutputMode | CliRuntime | LoginRequirements;
 
-const isAuthRequiredError = (error: unknown): boolean =>
-  typeof error === "object" &&
-  error !== null &&
-  "_tag" in error &&
-  error._tag === "AuthRequiredError";
-
 /**
  * Retry `effect` once through `login` when it fails with `AuthRequiredError`
- * and prompts are allowed. Only a BARE `AuthRequiredError` qualifies: a
+ * and prompts are allowed, unless a robot token was refused: login cannot
+ * replace that one. Only a BARE `AuthRequiredError` qualifies: a
  * failure wrapped in `PartialCompletionError` (the command already changed
  * something, e.g. a publish with iOS live) is never retried, since re-running
  * would repeat that work.
@@ -53,7 +50,7 @@ export const retryOnceAfterLogin = <Value, Err, Req, LoginErr, LoginReq>(
     Effect.catch((error) =>
       Effect.gen(function* () {
         const mode = yield* InteractiveMode;
-        if (!mode.allow || !isAuthRequiredError(error)) {
+        if (!mode.allow || !isAuthError(error) || error.robotToken === true) {
           return yield* Effect.fail(error);
         }
         yield* login;
@@ -68,12 +65,15 @@ const withAutoLogin = <Value, Err, Req>(
 ): Effect.Effect<Value, Err | LoginFailure, Req | InteractiveMode | LoginRequirements> =>
   retryOnceAfterLogin(
     effect,
-    Effect.gen(function* () {
-      yield* Console.log("");
-      yield* Console.log("Authentication required.");
-      yield* runLogin({ manualApiKey: false });
-      yield* Console.log("");
-    }),
+    // On stderr, because stdout belongs to the command, whose output may be redirected.
+    printingToStderr(
+      Effect.gen(function* () {
+        yield* Console.log("");
+        yield* Console.log("Authentication required.");
+        yield* runLogin({ manualApiKey: false });
+        yield* Console.log("");
+      }),
+    ),
   );
 
 /**
