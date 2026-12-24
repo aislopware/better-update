@@ -3,6 +3,10 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.6.6](https://gitlab.jmango360.com/mobile/better-update/-/compare/%40better-update%2Foxlint-config%400.6.5...%40better-update%2Foxlint-config%400.6.6) (2026-12-24)
+
+**Note:** Version bump only for package @better-update/oxlint-config
+
 ## [0.6.5](https://gitlab.jmango360.com/mobile/better-update/-/compare/%40better-update%2Foxlint-config%400.6.4...%40better-update%2Foxlint-config%400.6.5) (2026-10-30)
 
 **Note:** Version bump only for package @better-update/oxlint-config

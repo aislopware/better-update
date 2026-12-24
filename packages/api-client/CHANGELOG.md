@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.41.3](https://gitlab.jmango360.com/mobile/better-update/-/compare/%40better-update%2Fapi-client%400.41.2...%40better-update%2Fapi-client%400.41.3) (2026-12-24)
+
+### Bug Fixes
+
+* **api:** tighten the request schemas and describe every refusal ([63e6b43](https://gitlab.jmango360.com/mobile/better-update/-/commit/63e6b43c5d215deeeb179457f33a45bcf02a9b48))
+
 ## [0.41.2](https://gitlab.jmango360.com/mobile/better-update/-/compare/%40better-update%2Fapi-client%400.41.1...%40better-update%2Fapi-client%400.41.2) (2026-10-30)
 
 **Note:** Version bump only for package @better-update/api-client

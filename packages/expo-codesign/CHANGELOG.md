@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.1.20](https://gitlab.jmango360.com/mobile/better-update/-/compare/%40better-update%2Fexpo-codesign%400.1.19...%40better-update%2Fexpo-codesign%400.1.20) (2026-12-24)
+
+### Bug Fixes
+
+* **packages:** harden the crypto, dotenv and protocol helpers ([4afd721](https://gitlab.jmango360.com/mobile/better-update/-/commit/4afd72188141ae140b5e8d45dbcd292150ecc0dc))
+
 ## [0.1.19](https://gitlab.jmango360.com/mobile/better-update/-/compare/%40better-update%2Fexpo-codesign%400.1.18...%40better-update%2Fexpo-codesign%400.1.19) (2026-10-30)
 
 **Note:** Version bump only for package @better-update/expo-codesign

@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.89.3](https://github.com/aislopware/better-update/compare/%40better-update%2Fweb%400.89.2...%40better-update%2Fweb%400.89.3) (2026-12-24)
+
+### Bug Fixes
+
+* **web:** repair forms, dialogs and session handling ([b28fad5](https://github.com/aislopware/better-update/commit/b28fad58f5f9bbc67c33352c0cfe3849b2ff739e))
+
 ## [0.89.2](https://github.com/aislopware/better-update/compare/%40better-update%2Fweb%400.89.1...%40better-update%2Fweb%400.89.2) (2026-12-01)
 
 **Note:** Version bump only for package @better-update/web

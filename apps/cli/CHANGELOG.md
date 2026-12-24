@@ -3,6 +3,40 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.93.0](https://github.com/aislopware/better-update/compare/%40better-update%2Fcli%400.92.0...%40better-update%2Fcli%400.93.0) (2026-12-24)
+
+### ⚠ BREAKING CHANGES
+
+* **cli:** --json prints exactly one document for each command. In `builds install-link` read
+  artifactUrl, installUrl and expires. An error answer such as 429 or 5xx has the tag ServerError
+  instead of Unknown.
+* **cli:** `app-store privacy` needs an Apple ID session, and neither it nor `app-review`
+  accepts --asc-api-key-id.
+* **cli:** `build` and `update publish` stop when `git status` fails, for example with
+  "dubious ownership" in a container. Fix the checkout or pass --allow-dirty.
+* **cli:** `credentials sync pull` takes only what is configured for the project. When several
+  credentials match in CI, it exits 5 and writes nothing.
+* **cli:** `fingerprint compare` has no hasSources, and `fingerprint generate` prints no
+  source contents.
+* **cli:** `submit` exits 5 when no iOS upload credentials are configured.
+* **cli:** `update republish` by branch or channel refuses when the newest update was pulled
+  to 0%.
+* **cli:** a version from eas.json that cannot be applied safely leaves the Android files
+  alone with a warning.
+* **cli:** the fingerprint matches the one expo-updates computes in the app. For some projects
+  the runtime version changes, so start their next publish as a small rollout.
+
+### Bug Fixes
+
+* **cli:** accept an artifact that Linux dates just before the build ([ace4ac0](https://github.com/aislopware/better-update/commit/ace4ac0217404b139cf7ab5cead5c6a16f2e98b6))
+* **cli:** correct App Store Connect and submission commands ([cc35a4b](https://github.com/aislopware/better-update/commit/cc35a4b1c6e90c11d1aa3c07dca41351361aa39d))
+* **cli:** import TestFlight testers through Apple's public API ([b1c06c5](https://github.com/aislopware/better-update/commit/b1c06c5d1c0da502fff5700041b81312c88df5e0))
+* **cli:** keep the project unchanged while building ([e8d2f9e](https://github.com/aislopware/better-update/commit/e8d2f9e2019db8a7d08c2593e3a4338c44406c78))
+* **cli:** make requests, exit codes and JSON output dependable ([0289771](https://github.com/aislopware/better-update/commit/0289771c5a79ee06b400d0941a66e34a1728ac7d))
+* **cli:** publish, patch and roll back the right update ([20d8d66](https://github.com/aislopware/better-update/commit/20d8d66d364443ca9d0db29e25758b0046ce5f9e))
+* **cli:** stop guessing which credentials belong to a project ([a88e64f](https://github.com/aislopware/better-update/commit/a88e64f8267948365c3d11fc742e58bad2b121a2))
+* **cli:** write env files that every reader understands ([6b0fb1c](https://github.com/aislopware/better-update/commit/6b0fb1ce32c0aa24e860934cc3f4f6f415d64e6f))
+
 ## [0.92.0](https://github.com/aislopware/better-update/compare/%40better-update%2Fcli%400.91.3...%40better-update%2Fcli%400.92.0) (2026-12-02)
 
 ### Features

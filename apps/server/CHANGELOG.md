@@ -3,6 +3,41 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.73.0](https://github.com/aislopware/better-update/compare/%40better-update%2Fserver%400.72.3...%40better-update%2Fserver%400.73.0) (2026-12-24)
+
+### ⚠ BREAKING CHANGES
+
+* **server:** a branch served by a protected channel is protected too. Developers and developer
+  robots can no longer publish to it, republish to it, or upload source maps for its updates.
+* **server:** a CLI login has its own session. Everyone runs `better-update login` once, and a
+  browser token or a copied auth.json no longer works in CI.
+* **server:** a rollout can be changed only on the update that devices receive now.
+* **server:** an asset upload must send contentChecksum, and its hash must match the content.
+* **server:** an environment cannot be renamed while variables use it, because the rename made
+  their values unreadable.
+* **server:** only an organization admin or owner can delete a credential shared with all
+  projects.
+* **server:** only an owner or a superadmin can remove an admin, and a new account needs an
+  email address that its provider has verified.
+* **server:** reading branches, channels and updates needs Reporter on the project.
+* **server:** the id in a signed manifest is the id of the update, so promoting a signed update
+  needs a new signature.
+* **server:** the raw /api/auth/organization/* routes that change members and invitations
+  answer 404. Use /api/invitations, /api/members and /api/organization.
+* **server:** the server refuses CLI 0.82.1 and older.
+* **server:** vault access needs Developer or higher on a project, or an organization admin.
+
+### Bug Fixes
+
+* **server:** close raw organization routes and give CLI logins their own session ([bd933a5](https://github.com/aislopware/better-update/commit/bd933a5829b1a99201992bee84674af7699b5f38))
+* **server:** make publishing, promotion and rollouts safe ([430ec27](https://github.com/aislopware/better-update/commit/430ec27b692ac14c5786d37872e3230f0676ecfd))
+* **server:** protect vault access and shared credentials ([efed7f9](https://github.com/aislopware/better-update/commit/efed7f90982f446e2390b0a7a690c68977c8e482))
+* **server:** repair builds, desktop feeds, devices and submissions ([36d9475](https://github.com/aislopware/better-update/commit/36d9475d8a51931751c3df3b8d2ed67afdb449d3))
+
+### Performance Improvements
+
+* **server:** add indexes and clean up stored data ([b201727](https://github.com/aislopware/better-update/commit/b201727596acf2458ccfa0966604c4d364b0183a))
+
 ## [0.72.3](https://github.com/aislopware/better-update/compare/%40better-update%2Fserver%400.72.2...%40better-update%2Fserver%400.72.3) (2026-12-02)
 
 ### Performance Improvements

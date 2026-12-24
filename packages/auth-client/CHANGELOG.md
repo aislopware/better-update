@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.8.7](https://gitlab.jmango360.com/mobile/better-update/-/compare/%40better-update%2Fauth-client%400.8.6...%40better-update%2Fauth-client%400.8.7) (2026-12-24)
+
+### Bug Fixes
+
+* **api:** tighten the request schemas and describe every refusal ([63e6b43](https://gitlab.jmango360.com/mobile/better-update/-/commit/63e6b43c5d215deeeb179457f33a45bcf02a9b48))
+
 ## [0.8.6](https://gitlab.jmango360.com/mobile/better-update/-/compare/%40better-update%2Fauth-client%400.8.5...%40better-update%2Fauth-client%400.8.6) (2026-10-30)
 
 **Note:** Version bump only for package @better-update/auth-client

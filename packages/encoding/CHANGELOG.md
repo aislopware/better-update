@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.0.29](https://gitlab.jmango360.com/mobile/better-update/-/compare/%40better-update%2Fencoding%400.0.28...%40better-update%2Fencoding%400.0.29) (2026-12-24)
+
+### Bug Fixes
+
+* **packages:** harden the crypto, dotenv and protocol helpers ([4afd721](https://gitlab.jmango360.com/mobile/better-update/-/commit/4afd72188141ae140b5e8d45dbcd292150ecc0dc))
+
 ## [0.0.28](https://gitlab.jmango360.com/mobile/better-update/-/compare/%40better-update%2Fencoding%400.0.27...%40better-update%2Fencoding%400.0.28) (2026-10-30)
 
 **Note:** Version bump only for package @better-update/encoding
